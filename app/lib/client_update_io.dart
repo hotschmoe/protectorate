@@ -114,11 +114,12 @@ Future<({String text, bool ok})?> lastInstall(String running) async {
     final version = rec['version'] as String? ?? 'the new version';
     final status = rec['status'] as int?;
     final message = rec['message'] as String? ?? '';
-    if (rec['version'] == running) {
-      return (text: 'Updated to $version', ok: true);
+    // 0 is Android's success. An installing app older than the record leaves only the status.
+    if (status == 0 || rec['version'] == running) {
+      return (text: 'Updated to $running', ok: true);
     }
-    // 0 is success and -1 is waiting for the owner's confirmation: neither is a final failure.
-    if (status != null && status != 0 && status != -1) {
+    // -1 is waiting for the owner's confirmation, not a final failure.
+    if (status != null && status != -1) {
       return (
         text:
             'The update to $version failed: ${message.isEmpty ? 'status $status' : message}',
