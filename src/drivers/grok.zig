@@ -16,6 +16,7 @@ pub const Grok = struct {
     effort: ?[]const u8 = null,
     effective_model: ?[]const u8 = null,
     effective_effort: ?[]const u8 = null,
+    context_window: ?u64 = null,
     resume_id: ?[]const u8 = null,
     supervised: bool = false,
     session_id: ?[]const u8 = null,
@@ -100,6 +101,19 @@ pub const Grok = struct {
         }
         if (model) |id| self.effective_model = try a.dupe(u8, id);
         self.effective_effort = if (effort) |level| try a.dupe(u8, level) else null;
+        if (json_util.value_array(models, "availableModels")) |avail| {
+            const want_id = self.effective_model orelse model;
+            for (avail) |entry| {
+                const mid = json_util.value_str(entry, "modelId") orelse continue;
+                if (want_id != null and !std.mem.eql(u8, mid, want_id.?)) continue;
+                if (json_util.value_object(entry, "_meta")) |meta| {
+                    if (json_util.value_u64(meta, "totalContextTokens")) |cw| {
+                        self.context_window = cw;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     pub fn on_line(self: *Grok, arena: std.mem.Allocator, line: []const u8, out: *proto.Out) !void {
@@ -191,7 +205,12 @@ pub const Grok = struct {
                 } else {
                     const reason = json_util.value_str(result, "stopReason") orelse "end_turn";
                     const stop: proto.Stop = if (std.mem.eql(u8, reason, "cancelled")) .cancelled else .end_turn;
-                    try out.emit(.{ .turn_settled = .{ .stop = stop, .native_stop = try out.alloc.dupe(u8, reason) } });
+                    const usage = extract_prompt_usage(result, self.context_window);
+                    try out.emit(.{ .turn_settled = .{
+                        .stop = stop,
+                        .native_stop = try out.alloc.dupe(u8, reason),
+                        .usage = usage,
+                    } });
                 }
                 self.turn_active = false;
                 self.turn_request_id = null;
@@ -267,12 +286,37 @@ pub const Grok = struct {
             const st = json_util.value_str(u, "status") orelse "";
             if (std.mem.eql(u8, st, "completed") or std.mem.eql(u8, st, "failed")) {
                 const id = json_util.value_str(u, "toolCallId") orelse "";
-                const res = json_util.value_str(u, "title") orelse st;
+                var status: proto.ToolStatus = if (std.mem.eql(u8, st, "failed")) .failed else .completed;
+                var out_txt: ?[]const u8 = null;
+                if (json_util.value_object(u, "rawOutput")) |ro| {
+                    if (json_util.value_i64(ro, "exit_code")) |ec| {
+                        if (ec != 0 and status == .completed) status = .failed;
+                    }
+                    out_txt = json_util.value_nonempty_str(ro, "output_for_prompt") orelse
+                        json_util.value_nonempty_str(ro, "output");
+                }
+                if (out_txt == null) {
+                    if (json_util.value_array(u, "content")) |carr| {
+                        for (carr) |item| {
+                            if (json_util.value_object(item, "content")) |inner| {
+                                if (json_util.value_nonempty_str(inner, "text")) |t| {
+                                    out_txt = t;
+                                    break;
+                                }
+                            } else if (json_util.value_nonempty_str(item, "text")) |t| {
+                                out_txt = t;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const raw_res = out_txt orelse json_util.value_str(u, "title") orelse st;
+                const bo = try proto.bounded_output(out.alloc, raw_res);
                 try out.emit(.{ .tool_result = .{
                     .id = try out.alloc.dupe(u8, id),
-                    .status = if (std.mem.eql(u8, st, "failed")) .failed else .completed,
-                    .output = try out.alloc.dupe(u8, res),
-                    .truncated = false,
+                    .status = status,
+                    .output = bo.text,
+                    .truncated = bo.truncated,
                 } });
             }
         }
@@ -317,3 +361,16 @@ pub const Grok = struct {
         }, null);
     }
 };
+
+fn extract_prompt_usage(result: std.json.Value, context_window: ?u64) proto.Usage {
+    const meta = json_util.value_object(result, "_meta") orelse return .{ .context_window = context_window };
+    const u = json_util.value_object(meta, "usage") orelse meta;
+    return .{
+        .input = json_util.value_u64(u, "inputTokens") orelse 0,
+        .output = json_util.value_u64(u, "outputTokens") orelse 0,
+        .cache_read = json_util.value_u64(u, "cachedReadTokens") orelse 0,
+        .cache_write = json_util.value_u64(u, "cacheCreationTokens") orelse 0,
+        .context_tokens = json_util.value_u64(meta, "totalTokens") orelse json_util.value_u64(u, "totalTokens"),
+        .context_window = context_window,
+    };
+}

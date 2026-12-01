@@ -150,6 +150,43 @@ pub const DeclaredStatus = enum {
     pub fn from_wire(s: []const u8) ?DeclaredStatus {
         return std.meta.stringToEnum(DeclaredStatus, s);
     }
+
+    /// Parse an explicit `Status: done|blocked|continuing` line from a turn's final assistant text.
+    /// Returns the last explicit declaration found so summary/sign-off lines take precedence.
+    pub fn parse_from_text(text: []const u8) ?DeclaredStatus {
+        var found: ?DeclaredStatus = null;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw_line| {
+            var line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            // Strip leading markdown list/quote/heading/emphasis markers.
+            while (line.len > 0 and (line[0] == '-' or line[0] == '*' or line[0] == '#' or line[0] == '>' or line[0] == '`' or line[0] == '_' or line[0] == ' ')) {
+                line = line[1..];
+            }
+            if (line.len < 7) continue;
+            if (!std.ascii.eqlIgnoreCase(line[0..6], "status")) continue;
+            var rest = line[6..];
+            while (rest.len > 0 and (rest[0] == '*' or rest[0] == '_' or rest[0] == '`' or rest[0] == ' ')) {
+                rest = rest[1..];
+            }
+            if (rest.len == 0 or (rest[0] != ':' and rest[0] != '=')) continue;
+            rest = rest[1..];
+            while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t' or rest[0] == '*' or rest[0] == '_' or rest[0] == '`')) {
+                rest = rest[1..];
+            }
+            var end: usize = 0;
+            while (end < rest.len and std.ascii.isAlphabetic(rest[end])) : (end += 1) {}
+            const word = rest[0..end];
+            if (std.ascii.eqlIgnoreCase(word, "done")) {
+                found = .done;
+            } else if (std.ascii.eqlIgnoreCase(word, "blocked")) {
+                found = .blocked;
+            } else if (std.ascii.eqlIgnoreCase(word, "continuing")) {
+                found = .continuing;
+            }
+        }
+        return found;
+    }
 };
 
 pub const Claim = enum {

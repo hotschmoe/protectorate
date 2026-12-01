@@ -90,6 +90,9 @@ Reference guides live in the Protectorate repository under `docs/guides/`:
 - A child sleeve notifies its parent on turn settle (`[child report from <name>] turn=N status=...`).
   Root sleeves do not auto-mail Envoy on settle; check progress with `sleeve wait <s> --until idle`
   and `sleeve transcript <s>`, or instruct sleeves to mail `$PROTECTORATE_ENVOY` when blocked or done.
+- When you spawn or message a sleeve with `--until-done N`, tell it to end its final reply with
+  `Status: done` or `Status: blocked` on its own line so the hub stops auto-continuing immediately
+  instead of burning remaining turns.
 - A node job that changes a machine (updates, installs, reboots) is `job run --maintenance`; it
   always waits for owner approval in D9 turns.
 - When you finish a request, reply with a short summary: what was done, where (sleeve, branch),

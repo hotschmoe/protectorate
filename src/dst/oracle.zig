@@ -720,8 +720,21 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         try cx.on_line(a, "{\"id\":3,\"result\":{\"turn\":{\"id\":\"tu-1\"}}}", &out);
         try cx.on_line(a, "{\"method\":\"turn/started\",\"params\":{}}", &out);
         try cx.on_line(a, "{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m1\",\"delta\":\"ok\"}}", &out);
-        try cx.on_line(a, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}", &out);
+        try cx.on_line(a, "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"total\":{\"totalTokens\":14857,\"inputTokens\":14852,\"cachedInputTokens\":12288,\"cacheWriteInputTokens\":0,\"outputTokens\":5},\"last\":{\"totalTokens\":14857},\"modelContextWindow\":272000}}}", &out);
+        try cx.on_line(a, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\",\"durationMs\":412}}}", &out);
         tiger.assert(!cx.turn_active);
+        var saw_cx_usage = false;
+        for (out.events.items) |ev| {
+            if (ev.entry == .turn_settled) {
+                const ts = ev.entry.turn_settled;
+                if (ts.usage.input == 14852 and ts.usage.output == 5 and ts.usage.cache_read == 12288 and
+                    ts.usage.context_tokens == 14857 and ts.usage.context_window == 272000 and ts.duration_ms == 412)
+                {
+                    saw_cx_usage = true;
+                }
+            }
+        }
+        tiger.assert(saw_cx_usage);
     }
 
     // 3. Pi RPC initialize -> prompt -> settle, abort via agent_end, willRetry, provider-without-model.
@@ -780,7 +793,30 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         tiger.assert(out.writes.items.len == 1);
         tiger.assert(std.mem.indexOf(u8, out.writes.items[0].json_line, "\"clientCapabilities\":{}") != null);
         try gr.on_line(a, "{\"id\":1,\"result\":{}}", &out);
-        try gr.on_line(a, "{\"id\":2,\"result\":{\"sessionId\":\"gs-1\"}}", &out);
+        try gr.on_line(a, "{\"id\":2,\"result\":{\"sessionId\":\"gs-1\",\"models\":{\"currentModelId\":\"grok-4.7\",\"availableModels\":[{\"modelId\":\"grok-4.7\",\"_meta\":{\"totalContextTokens\":256000}}]}}}", &out);
+        try gr.send_user("gr-1", "run", null, &out);
+        try gr.on_line(a, "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"status\":\"completed\",\"rawOutput\":{\"output_for_prompt\":\"exit: 1\\nfail-out\\n\",\"exit_code\":1}}}}", &out);
+        try gr.on_line(a, "{\"id\":3,\"result\":{\"stopReason\":\"end_turn\",\"_meta\":{\"totalTokens\":18199,\"usage\":{\"inputTokens\":36282,\"outputTokens\":66,\"cachedReadTokens\":20224,\"cacheCreationTokens\":0}}}}", &out);
+        var saw_gr_tool = false;
+        var saw_gr_usage = false;
+        for (out.events.items) |ev| {
+            switch (ev.entry) {
+                .tool_result => |tr| {
+                    if (std.mem.eql(u8, tr.id, "tc-1") and tr.status == .failed and std.mem.indexOf(u8, tr.output, "fail-out") != null) {
+                        saw_gr_tool = true;
+                    }
+                },
+                .turn_settled => |ts| {
+                    if (ts.usage.input == 36282 and ts.usage.output == 66 and ts.usage.cache_read == 20224 and
+                        ts.usage.context_tokens == 18199 and ts.usage.context_window == 256000)
+                    {
+                        saw_gr_usage = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        tiger.assert(saw_gr_tool and saw_gr_usage);
 
         const garbage = [_][]const u8{
             "",
@@ -1430,6 +1466,63 @@ fn run_transition_gating_and_bounds_oracle(gpa: std.mem.Allocator) !void {
     var decoded = try snapshot.decode_state(gpa, snap);
     defer decoded.deinit();
     tiger.assert(try st.state_hash(gpa) == try decoded.state_hash(gpa));
+
+    // DeclaredStatus text parsing + sleeve mail `from` attribution + `--until-done` halt on blocked/done.
+    tiger.assert(model.DeclaredStatus.parse_from_text("All checks green.\nStatus: done\n") == .done);
+    tiger.assert(model.DeclaredStatus.parse_from_text("- **Status:** `blocked` (missing token)") == .blocked);
+    tiger.assert(model.DeclaredStatus.parse_from_text("Status: continuing\nFinished.\nStatus: done") == .done);
+    tiger.assert(model.DeclaredStatus.parse_from_text("The status of the build is fine.") == null);
+
+    var sl_st = state.State.init(gpa);
+    defer sl_st.deinit();
+    var sl_seq: u64 = 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .sleeve_created = .{
+        .sleeve_id = "sl-u",
+        .name = "worker",
+        .role = .root,
+        .path = "/tmp/ws",
+        .workspace_id = "ws-u",
+        .layout = .shared,
+        .until_done = 4,
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .provisioned = .{ .sleeve_id = "sl-u" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .launched = .{
+        .sleeve_id = "sl-u",
+        .g = 1,
+        .harness = .codex,
+        .mode = .headless,
+        .model_name = "gpt",
+        .provider = "openai",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .session_bound = .{ .sleeve_id = "sl-u", .g = 1, .native_id = "n1" } } }, &intents));
+    sl_seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-u",
+        .request_id = "mail-1",
+        .from = "sleeve:kerf-fix",
+        .kind = .mail,
+        .mode = .queue,
+        .text = "hi",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(intents.items.len == 1 and intents.items[0] == .deliver_prompt);
+    tiger.assert(std.mem.eql(u8, intents.items[0].deliver_prompt.from, "sleeve:kerf-fix"));
+
+    // Settling with declared_status = .blocked stops `--until-done` immediately (no ud-* continuation).
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-u",
+        .g = 1,
+        .turn_end = .end_turn,
+        .declared_status = .blocked,
+    } } }, &intents));
+    tiger.assert(sl_st.sleeves.get("sl-u").?.until_done_left == 0);
+    for (intents.items) |it| tiger.assert(it != .deliver_prompt);
 }
 
 pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {

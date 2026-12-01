@@ -438,7 +438,7 @@ pub fn dispatch(
                     caller_name = try a.dupe(u8, csl.name);
                 }
                 rt.state_mu.unlock(rt.io);
-                from = caller_name;
+                from = try std.fmt.allocPrint(a, "sleeve:{s}", .{caller_name});
                 msg_kind = .mail;
                 msg_text = try std.fmt.allocPrint(a, "[from sleeve {s}]\n{s}", .{ caller_name, req.text });
             },
@@ -1347,48 +1347,7 @@ fn map_lease_state(st: msg.LeaseState) schema.LeaseState {
 }
 
 fn extract_envoy_reply(arena: std.mem.Allocator, rt: *runtime.Runtime, request_id: ?[]const u8) []const u8 {
-    const tx = rt.transcripts.read(arena, "envoy", 0, null) catch return "";
-    if (tx.entries.len == 0) return "";
-    var start_idx: usize = 0;
-    if (request_id) |want_id| {
-        if (want_id.len > 0) {
-            var k = tx.entries.len;
-            while (k > 0) {
-                k -= 1;
-                switch (tx.entries[k].entry) {
-                    .user_message => |um| {
-                        if (std.mem.eql(u8, um.request_id, want_id)) {
-                            start_idx = k + 1;
-                            break;
-                        }
-                    },
-                    else => {},
-                }
-            }
-        }
-    } else {
-        var k = tx.entries.len;
-        while (k > 0) {
-            k -= 1;
-            switch (tx.entries[k].entry) {
-                .turn_started => {
-                    start_idx = k + 1;
-                    break;
-                },
-                else => {},
-            }
-        }
-    }
-    var out: std.ArrayList(u8) = .empty;
-    for (tx.entries[start_idx..]) |ce| {
-        switch (ce.entry) {
-            .assistant_text => |at| {
-                out.appendSlice(arena, at.text) catch {};
-            },
-            else => {},
-        }
-    }
-    return out.items;
+    return rt.transcripts.extract_reply(arena, "envoy", request_id) catch "";
 }
 
 fn parse_registration(reg: []const u8) ?struct { name: []const u8, hex: [64]u8 } {

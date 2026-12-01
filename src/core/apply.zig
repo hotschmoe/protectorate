@@ -313,7 +313,7 @@ fn apply_event(
             fence_sleeve_approvals(st, sl.id, inc.g + 1);
             if (e.declared_status) |ds| {
                 sl.last_status = ds;
-                if (ds == .done) sl.until_done_left = 0;
+                if (ds == .done or ds == .blocked) sl.until_done_left = 0;
             }
             if (sl.role == .child and sl.owed_continuations > 0) {
                 sl.owed_continuations -= 1;
@@ -1057,7 +1057,7 @@ fn maybe_deliver_next(
             .sleeve_id = sl.id,
             .g = inc.g,
             .request_id = first.request_id,
-            .from = if (first.kind == .agent_mail) first.from else "owner",
+            .from = if (first.from.len > 0) first.from else "owner",
             .text = text,
             .steer = false,
         } });

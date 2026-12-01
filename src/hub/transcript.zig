@@ -187,6 +187,84 @@ pub const TranscriptStore = struct {
         };
     }
 
+    /// Extract the assistant reply text for `request_id` (or the latest turn if null),
+    /// scanning backwards from EOF so long transcripts stay O(current turn) and never truncate
+    /// at the 500-entry `read` page limit. Deduplicates `delta: true` vs `delta: false` chunks.
+    pub fn extract_reply(
+        self: *TranscriptStore,
+        arena: std.mem.Allocator,
+        sleeve_id: []const u8,
+        request_id: ?[]const u8,
+    ) ![]const u8 {
+        const fe = try self.get_or_open(sleeve_id);
+        fe.mu.lockUncancelable(self.io);
+        defer fe.mu.unlock(self.io);
+
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, fe.path, arena, .limited(64 << 20)) catch return "";
+        if (raw.len == 0) return "";
+
+        var rev_entries: std.ArrayList(schema.ChatEntry) = .empty;
+        var found_anchor = false;
+        var pos: usize = raw.len;
+        while (pos > 0) {
+            const nl = std.mem.lastIndexOfScalar(u8, raw[0..pos], '\n');
+            const line_start = if (nl) |idx| idx + 1 else 0;
+            const tr = std.mem.trim(u8, raw[line_start..pos], " \t\r");
+            pos = nl orelse 0;
+            if (tr.len == 0) continue;
+
+            // Fast pre-filter before full JSON decode when scanning past reasoning/tool frames.
+            const is_anchor_or_text =
+                std.mem.find(u8, tr, "\"assistant_text\"") != null or
+                std.mem.find(u8, tr, "\"user_message\"") != null or
+                std.mem.find(u8, tr, "\"turn_started\"") != null;
+            if (!is_anchor_or_text) continue;
+
+            const ce = schema.decode_arena(schema.ChatEntry, arena, tr) catch continue;
+            if (request_id) |want_id| {
+                if (want_id.len > 0) {
+                    if (ce.entry == .user_message and std.mem.eql(u8, ce.entry.user_message.request_id, want_id)) {
+                        found_anchor = true;
+                        break;
+                    }
+                } else if (ce.entry == .turn_started) {
+                    found_anchor = true;
+                    break;
+                }
+            } else if (ce.entry == .turn_started) {
+                found_anchor = true;
+                break;
+            }
+            if (ce.entry == .assistant_text) {
+                try rev_entries.append(arena, ce);
+            }
+        }
+
+        if (request_id) |want_id| {
+            if (want_id.len > 0 and !found_anchor) return "";
+        }
+        if (rev_entries.items.len == 0) return "";
+
+        var has_final = false;
+        for (rev_entries.items) |ce| {
+            if (!ce.entry.assistant_text.delta) {
+                has_final = true;
+                break;
+            }
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        var i = rev_entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const at = rev_entries.items[i].entry.assistant_text;
+            if (has_final and at.delta) continue;
+            if (has_final and out.items.len > 0) try out.appendSlice(arena, "\n\n");
+            try out.appendSlice(arena, at.text);
+        }
+        return out.items;
+    }
+
     pub fn path_for(self: *TranscriptStore, arena: std.mem.Allocator, sleeve_id: []const u8) ![]u8 {
         return std.fmt.allocPrint(arena, "{s}/{s}.jsonl", .{ self.dir_path, sleeve_id });
     }

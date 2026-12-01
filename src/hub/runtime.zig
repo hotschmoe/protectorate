@@ -111,6 +111,7 @@ const DriverHandle = struct {
     sess: *d_session.Session,
     guard: s_exec.ProcessGuard = .{},
     turn_id: u64 = 0,
+    turn_status: ?model.DeclaredStatus = null,
     unknown_tool_calls: u64 = 0,
     harness: model.Harness,
     memory_max_bytes: ?u64 = null,
@@ -1562,6 +1563,7 @@ pub const Runtime = struct {
             },
             .turn_started => |ts| {
                 dh.turn_id += 1;
+                dh.turn_status = null;
                 self.commit(.{ .turn_started = .{
                     .sleeve_id = dh.sleeve_id,
                     .g = dh.g,
@@ -1573,6 +1575,11 @@ pub const Runtime = struct {
                 if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
             },
             .assistant_text => |at| {
+                if (!at.delta) {
+                    if (model.DeclaredStatus.parse_from_text(at.text)) |ds| {
+                        dh.turn_status = ds;
+                    }
+                }
                 const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
                     .assistant_text = .{
                         .id = at.id,
@@ -1651,26 +1658,18 @@ pub const Runtime = struct {
                     .selection = self.rank_guardrail_targets(arena.allocator(), dh.sleeve_id, dh.g) catch
                         event.QuotaSelection{ .reason = "quota selection unavailable" },
                 } else null;
-                self.commit(.{ .turn_settled = .{
-                    .sleeve_id = dh.sleeve_id,
-                    .g = dh.g,
-                    .turn_end = end_m,
-                    .context_tokens = ts.usage.context_tokens orelse 0,
-                    .context_window = ts.usage.context_window orelse 0,
-                    .quota_handoff = pending,
-                } }) catch |err| {
-                    std.log.warn("settling turn for {s}: {s}", .{ dh.sleeve_id, @errorName(err) });
-                    return;
-                };
-                if (dh.harness == .pi_local and ts.usage.output > 0) {
-                    if (ts.duration_ms) |dur_ms| {
-                        if (dur_ms > 0) {
-                            const tps_x10 = (ts.usage.output *| 10_000) / dur_ms;
-                            if (tps_x10 > 0) self.local_tok_per_sec_x10.store(tps_x10, .release);
-                        }
-                    }
-                }
-                if (handoff) |cause| dh.publish_exit(.{ .cause = cause });
+                const declared_status = dh.turn_status;
+                dh.turn_status = null;
+                const turn_status_schema: ?schema.TurnStatus = if (declared_status) |ds| .{
+                    .turn = dh.turn_id,
+                    .state = switch (ds) {
+                        .done => .done,
+                        .continuing => .continuing,
+                        .blocked => .blocked,
+                    },
+                } else null;
+                // Record turn_settled in the transcript before commit so any auto-delivered
+                // next turn (`--until-done` or queued mail) always lands strictly after it.
                 const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
                     .turn_settled = .{
                         .stop = switch (ts.stop) {
@@ -1691,9 +1690,32 @@ pub const Runtime = struct {
                             .context_window = ts.usage.context_window,
                         },
                         .duration_ms = ts.duration_ms,
+                        .status = turn_status_schema,
                     },
                 }) catch null;
                 if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
+
+                self.commit(.{ .turn_settled = .{
+                    .sleeve_id = dh.sleeve_id,
+                    .g = dh.g,
+                    .turn_end = end_m,
+                    .declared_status = declared_status,
+                    .context_tokens = ts.usage.context_tokens orelse 0,
+                    .context_window = ts.usage.context_window orelse 0,
+                    .quota_handoff = pending,
+                } }) catch |err| {
+                    std.log.warn("settling turn for {s}: {s}", .{ dh.sleeve_id, @errorName(err) });
+                    return;
+                };
+                if (dh.harness == .pi_local and ts.usage.output > 0) {
+                    if (ts.duration_ms) |dur_ms| {
+                        if (dur_ms > 0) {
+                            const tps_x10 = (ts.usage.output *| 10_000) / dur_ms;
+                            if (tps_x10 > 0) self.local_tok_per_sec_x10.store(tps_x10, .release);
+                        }
+                    }
+                }
+                if (handoff) |cause| dh.publish_exit(.{ .cause = cause });
             },
             .approval_request => |ar| {
                 self.commit(.{ .approval_requested = .{
@@ -2853,7 +2875,8 @@ pub const Runtime = struct {
             .is_d9 = true,
             .timeout_ms = @intCast(wait_secs * 1_000),
         } });
-        self.record_hub_event(.approval, "d9", "envoy", summary, .warn);
+        const ev_text = std.fmt.allocPrint(arena, "{s}: {s}", .{ app_id, summary }) catch summary;
+        self.record_hub_event(.approval, "d9", "envoy", ev_text, .warn);
 
         var cursor: u64 = 0;
         while (true) {

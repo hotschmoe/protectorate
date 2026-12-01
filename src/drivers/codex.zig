@@ -38,6 +38,8 @@ pub const Codex = struct {
     turn_active: bool = false,
     turn_started: bool = false,
     interrupt_wanted: bool = false,
+    turn_usage: proto.Usage = .{},
+    context_window: ?u64 = null,
     next_id: u64 = 1,
     pending_rpc: std.AutoHashMapUnmanaged(u64, RpcKind) = .empty,
     approvals: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -255,11 +257,25 @@ pub const Codex = struct {
             if (!self.turn_started) {
                 self.turn_started = true;
                 self.turn_active = true;
+                self.turn_usage = .{};
                 try out.emit(.{ .turn_started = .{
                     .request_id = self.turn_request_id,
                     .native_turn_id = self.turn_native,
                 } });
             }
+        } else if (std.mem.eql(u8, method, "thread/tokenUsage/updated")) {
+            const tu = json_util.value_get(p, "tokenUsage") orelse return;
+            if (json_util.value_u64(tu, "modelContextWindow")) |cw| self.context_window = cw;
+            const last = json_util.value_get(tu, "last") orelse json_util.value_get(tu, "total") orelse return;
+            const total = json_util.value_get(tu, "total") orelse last;
+            self.turn_usage = .{
+                .input = json_util.value_u64(total, "inputTokens") orelse 0,
+                .output = json_util.value_u64(total, "outputTokens") orelse 0,
+                .cache_read = json_util.value_u64(total, "cachedInputTokens") orelse 0,
+                .cache_write = json_util.value_u64(total, "cacheWriteInputTokens") orelse 0,
+                .context_tokens = json_util.value_u64(last, "totalTokens"),
+                .context_window = self.context_window,
+            };
         } else if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
             const id = json_util.value_str(p, "itemId") orelse "msg";
             const d = json_util.value_str(p, "delta") orelse "";
@@ -318,9 +334,12 @@ pub const Codex = struct {
                 .@"error"
             else
                 .end_turn;
+            const duration_ms = json_util.value_u64(turn, "durationMs");
             try out.emit(.{ .turn_settled = .{
                 .stop = stop,
                 .native_stop = try out.alloc.dupe(u8, status),
+                .usage = self.turn_usage,
+                .duration_ms = duration_ms,
             } });
             self.turn_active = false;
             self.turn_started = false;
