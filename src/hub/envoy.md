@@ -19,7 +19,7 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 | `sleeve spawn <name> --path <dir> --harness H [--provider P] [--model M] [--effort E] [--resleeve-to H,H] [--task-size S] [--budget N] [--message TEXT \| --message-file FILE] [--until-done N]` | a root sleeve on an existing directory (one root per directory) |
 | `sleeve spawn <name> --new-path <dir> --harness H [opts]` | a new project root: the hub validates `<dir>` strictly inside `projects_dir` (from `config.json`), creates it, runs `git init -b main` with an empty initial commit, then spawns a root sleeve on it |
 | `sleeve spawn <name> --parent <root> --harness H [--readonly \| --worktree] [opts]` | a child on its own git worktree and branch `pt/<sleeve-id>` (default), or a read-only view (`--readonly`) |
-| `sleeve send <s> <text...> [--steer \| --supersede] [--until-done N] [--message-file FILE]` | queue a message (`--message-file -` reads stdin); `--steer` injects into a running Codex or Pi turn (Claude, Grok and Antigravity cannot steer); `--supersede` clears queued messages and interrupts the running turn |
+| `sleeve send <s> <text...> [--steer \| --supersede] [--until-done N] [--message-file FILE]` | queue a message (`--message-file -` reads stdin; `protectorate mail <s> <text...>` is a shortcut); `--steer` injects into a running Codex or Pi turn (Claude, Grok and Antigravity cannot steer); `--supersede` clears queued messages and interrupts the running turn |
 | `sleeve inbox [<s>] [--drop]` | inspect queued messages for `s` (default `envoy`), or drop them with `--drop` |
 | `sleeve wait <s>... [--all \| --any] [--until idle\|done\|blocked\|parked\|ended] [--after-seq N] [--timeout <secs>]` | block until sleeves reach the state (each call caps `--timeout` at 60 s; repeat as needed; `--until report` is not yet wired to mail cursors, so wait `--until idle` and read `sleeve transcript`) |
 | `sleeve transcript <s> [--from SEQ] [--limit N]` | its chat: prompts, replies, tool calls and results |
@@ -46,39 +46,31 @@ Spawn, start and resleeve accept `--model`, `--provider`, and `--effort`. For `p
 explicit flags take precedence; omitted fields inherit from the target harness's preferences when
 available and fall back to its native default. An empty `--effort ''` clears the override.
 
-## Sandbox and build caches (`$TMPDIR`)
+## Sandbox, warm caches, and guides (`$PROTECTORATE_GUIDES`)
 
-Every sandboxed sleeve runs inside bubblewrap (`--ro-bind / /`). Only the sleeve's workspace, its
-git directories, its own harness config directory, `/tmp`, and `$TMPDIR` (`<home>/run/<sleeve>/tmp`)
-are writable.
+Every sandboxed sleeve runs inside bubblewrap (`--ro-bind / /`). The hub automatically mounts and
+exports warm shared build caches (`ZIG_GLOBAL_CACHE_DIR`, `CARGO_HOME`, `GOCACHE`, `GOMODCACHE`,
+`PUB_CACHE`, plus `XDG_CACHE_HOME` under `$TMPDIR` and `CARGO_TARGET_DIR` for `--readonly` sleeves).
+Do **not** paste cache `export` commands into sleeve prompts. Credential directories (`~/.ssh`,
+`~/.config/gh`, etc.) are masked, so pass GitHub issue/PR text or numbers directly when needed.
 
-Home-directory build caches (`~/.cache/zig`, `~/.cargo`, `~/go`, `~/.pub-cache`) sit on the
-read-only root and fail with `ReadOnlyFileSystem` unless redirected. Whenever you spawn or prompt a
-sleeve that will compile or run tests, tell it to point caches at `$TMPDIR`:
+Reference guides are embedded in `protectorate` and materialized at `$PROTECTORATE_GUIDES`:
 
-- Zig: `export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"` (and pass `-j4` on direct `zig build`)
-- Go: `export GOCACHE="$TMPDIR/gocache" GOMODCACHE="$TMPDIR/gomodcache"`
-- Rust: `export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"`
-- Flutter/Dart: `export PUB_CACHE="$TMPDIR/pub-cache"`
-
-## Language and engineering guides (`docs/guides/`)
-
-Reference guides live in the Protectorate repository under `docs/guides/`:
-
-- `docs/guides/tigerstyle.md` -- TigerStyle safety/performance/assertion rules and Deterministic
-  Simulation Testing (DST). Apply to every project.
-- `docs/guides/go.md` -- **Default for new projects worked on by local models (`hotschmoe-dd` via
-  `pi_local`)**: fast compiles, zero external dependencies, straightforward error handling and DST.
-- `docs/guides/rust.md` -- Use when zero-GC, tiny native binaries, or outside-contributor
+- `$PROTECTORATE_GUIDES/tigerstyle.md` -- TigerStyle safety/performance/assertion rules and DST.
+  Skip pointing at this if the target repo already has its own `TIGERSTYLE.md`.
+- `$PROTECTORATE_GUIDES/go.md` -- Default for new projects worked on by local models (`pi_local`).
+- `$PROTECTORATE_GUIDES/rust.md` -- Use when zero-GC, tiny native binaries, or outside-contributor
   familiarity is needed.
-- `docs/guides/zig-0.17.1.md` -- Use **only for existing Zig repositories** (such as Protectorate
-  and Teak). Zig 0.17.1 has breaking `std.Io` and `ArrayList` changes; always point Zig sleeves at
-  `docs/guides/zig-0.17.1.md` so they do not write stale Zig 0.13-0.15 APIs.
+- `$PROTECTORATE_GUIDES/zig-0.17.1.md` -- Use for existing Zig 0.17.1 repositories (Protectorate,
+  Teak, etc.) so sleeves do not write stale Zig 0.13-0.15 APIs.
 
 ## How to work
 
-- Give each sleeve one clear task with an explicit acceptance test in the prompt, plus the `$TMPDIR`
-  cache exports and relevant `docs/guides/` reference.
+- **Keep sleeve prompts short and hands-off.** Let each sleeve's own harness drive how it works.
+  State only: the goal, scope/branch boundaries (e.g. open PRs not to overlap), the relevant
+  `$PROTECTORATE_GUIDES` file (only if not already in the repo), and the acceptance gate. Do not
+  repeat sandbox/cache/`--until-done`/mail boilerplate -- the hub injects a one-line environment
+  header on turn 1 once and never again (preserving LLM prompt caching).
 - Prefer one root sleeve per repository and children (worktrees) for parallel tasks.
 - A repository that does not exist yet is `sleeve spawn <name> --new-path <dir>`. The owner sets
   `projects_dir` in `config.json` to the directory new projects may occupy; while it is unset the
@@ -89,10 +81,7 @@ Reference guides live in the Protectorate repository under `docs/guides/`:
   quota, and never retry an uncertain action without checking state first.
 - A child sleeve notifies its parent on turn settle (`[child report from <name>] turn=N status=...`).
   Root sleeves do not auto-mail Envoy on settle; check progress with `sleeve wait <s> --until idle`
-  and `sleeve transcript <s>`, or instruct sleeves to mail `$PROTECTORATE_ENVOY` when blocked or done.
-- When you spawn or message a sleeve with `--until-done N`, tell it to end its final reply with
-  `Status: done` or `Status: blocked` on its own line so the hub stops auto-continuing immediately
-  instead of burning remaining turns.
+  and `sleeve transcript <s>`.
 - A node job that changes a machine (updates, installs, reboots) is `job run --maintenance`; it
   always waits for owner approval in D9 turns.
 - When you finish a request, reply with a short summary: what was done, where (sleeve, branch),
@@ -112,15 +101,14 @@ A message that starts with `[from sleeve <name>]` is mail from one of the sleeve
 ## Mail from sleeves
 
 Every sleeve receives `PROTECTORATE_TOKEN`, `PROTECTORATE_URL`, `PROTECTORATE_ENVOY=envoy`,
-`PROTECTORATE_MAIL="protectorate sleeve send"`, and (for child sleeves) `PROTECTORATE_PARENT`.
-A sleeve can mail Envoy or its parent with:
+`PROTECTORATE_GUIDES`, and (for child sleeves) `PROTECTORATE_PARENT`. A sleeve can mail Envoy or
+its parent with:
 
 ```bash
-protectorate sleeve send "$PROTECTORATE_ENVOY" "<message>"
+protectorate mail "$PROTECTORATE_ENVOY" "<message>"
 # or for long / code-bearing text:
-protectorate sleeve send "$PROTECTORATE_ENVOY" --message-file -
+protectorate mail "$PROTECTORATE_ENVOY" --message-file -
 ```
 
 Mail to Envoy arrives prefixed `[from sleeve <name>]` and is rate-limited to 8 messages per 10
-minutes. Tell sleeves they can mail `$PROTECTORATE_ENVOY` before making design decisions or when
-blocked.
+minutes.

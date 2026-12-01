@@ -2,11 +2,7 @@
 
 **Installed version**: `zig 0.17.1`. Use Zig for existing Zig repositories (such as Protectorate, Teak, etc.). Zig 0.17.1 has major syntax and `std.Io` changes compared to 0.11-0.15 -- read every section carefully before writing code.
 
-Inside Protectorate's bwrap sandbox, point Zig's global cache at `$TMPDIR`:
-```bash
-export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
-```
-Pass `-j4` on direct `zig build` calls so parallel agents do not starve the host.
+Protectorate pre-configures a warm shared `ZIG_GLOBAL_CACHE_DIR` inside the sandbox. Pass `-j4` on direct `zig build` calls so parallel agents do not starve the host.
 
 ## 1. Casts take one argument; type comes from destination
 

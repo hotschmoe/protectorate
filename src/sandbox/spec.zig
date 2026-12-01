@@ -40,6 +40,7 @@ pub const SandboxSpec = struct {
     git_mounts: []const Mount = &.{},
     extra_ro: []const []const u8 = &.{},
     extra_rw: []const []const u8 = &.{},
+    always_rw: []const []const u8 = &.{},
     masks: []const Mount = &.{},
     env_allow: []const []const u8 = &default_env_allow_keys,
     env_set: []const EnvVar = &.{},
@@ -155,6 +156,10 @@ pub fn build_mounts(gpa: std.mem.Allocator, spec: SandboxSpec) BuildError![]Moun
     for (spec.extra_rw) |p| {
         if (!is_clean_abs(p)) return error.InvalidPath;
         try list.append(gpa, .{ .path = p, .kind = if (spec.readonly) .ro else .rw });
+    }
+    for (spec.always_rw) |p| {
+        if (!is_clean_abs(p)) return error.InvalidPath;
+        try list.append(gpa, .{ .path = p, .kind = .rw });
     }
 
     for (spec.masks) |m| {

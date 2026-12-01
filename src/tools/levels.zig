@@ -170,7 +170,8 @@ fn is_external_import(name: []const u8) bool {
     return std.mem.eql(u8, name, "std") or
         std.mem.eql(u8, name, "builtin") or
         std.mem.eql(u8, name, "build_options") or
-        std.mem.eql(u8, name, "web_assets");
+        std.mem.eql(u8, name, "web_assets") or
+        std.mem.eql(u8, name, "guides_assets");
 }
 
 fn resolve_rel_path(gpa: std.mem.Allocator, from_file: []const u8, import_str: []const u8) ![]const u8 {

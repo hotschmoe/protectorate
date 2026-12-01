@@ -10,10 +10,7 @@
   ```bash
   go build -ldflags="-s -w" -o <bin> .
   ```
-- Inside Protectorate's bwrap sandbox, point caches at `$TMPDIR`:
-  ```bash
-  export GOCACHE="$TMPDIR/gocache" GOMODCACHE="$TMPDIR/gomodcache"
-  ```
+- Protectorate pre-configures warm shared `GOCACHE` and `GOMODCACHE` inside the sandbox.
 - Verify with `go vet ./...` and your deterministic simulator / real-binary e2e gate.
 
 ## 2. Go TigerStyle Notes

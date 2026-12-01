@@ -51,6 +51,9 @@ pub fn build(b: *std.Build) void {
     const web_assets_mod = b.createModule(.{
         .root_source_file = web_out_dir.path(b, "assets.zig"),
     });
+    const guides_assets_mod = b.createModule(.{
+        .root_source_file = b.path("docs/guides/embed.zig"),
+    });
 
     const hub_mod = b.createModule(.{
         .root_source_file = b.path("src/main_hub.zig"),
@@ -60,6 +63,7 @@ pub fn build(b: *std.Build) void {
     });
     hub_mod.addOptions("build_options", build_options);
     hub_mod.addImport("web_assets", web_assets_mod);
+    hub_mod.addImport("guides_assets", guides_assets_mod);
 
     const hub_exe = b.addExecutable(.{
         .name = "protectorate",
@@ -140,6 +144,9 @@ pub fn build(b: *std.Build) void {
         const r_web = b.createModule(.{
             .root_source_file = web_out_dir.path(b, "assets.zig"),
         });
+        const r_guides = b.createModule(.{
+            .root_source_file = b.path("docs/guides/embed.zig"),
+        });
 
         const r_hub_mod = b.createModule(.{
             .root_source_file = b.path("src/main_hub.zig"),
@@ -149,6 +156,7 @@ pub fn build(b: *std.Build) void {
         });
         r_hub_mod.addOptions("build_options", build_options);
         r_hub_mod.addImport("web_assets", r_web);
+        r_hub_mod.addImport("guides_assets", r_guides);
         const r_hub = b.addExecutable(.{
             .name = "protectorate",
             .root_module = r_hub_mod,

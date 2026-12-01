@@ -185,6 +185,12 @@ pub fn dispatch_cli(init: std.process.Init, arena: std.mem.Allocator) !Action {
     if (std.mem.eql(u8, sub, "sleeve") and pos.items.len >= 2) {
         return .{ .exit = try cmd_sleeve(arena, init, &cl, pos.items[1..], json_out) };
     }
+    if (std.mem.eql(u8, sub, "mail") and pos.items.len >= 2) {
+        var mail_args: std.ArrayList([]const u8) = .empty;
+        try mail_args.append(arena, "send");
+        try mail_args.appendSlice(arena, pos.items[1..]);
+        return .{ .exit = try cmd_sleeve(arena, init, &cl, mail_args.items, json_out) };
+    }
     if (std.mem.eql(u8, sub, "node") and pos.items.len >= 2) {
         return .{ .exit = try cmd_node(arena, init.io, &cl, pos.items[1..], json_out) };
     }
@@ -1876,6 +1882,7 @@ fn print_usage(io: std.Io) !void {
         \\                                interrupt <id> | stop <id> | rm <id> | start <id> [opts] | resleeve <id> --harness <h> [opts] |
         \\                                takeover <id> | attach <id> | transcript <id> [opts] | wait <id>... [opts] | push <id> [opts])
         \\                    spawn and resleeve selection: [--model <id>] [--provider <provider>] [--effort <level>]
+        \\  protectorate [--json] mail <id> <text> [--message-file <path>] (alias for sleeve send)
         \\  protectorate [--json] node (list | show <n> | set <n> --jobs any|owner|none [--note <txt>] | join-token |
         \\                              add <reg> | approve <id> [--name <n>] [--fingerprint <fp>] | rename <n> <new> | rm <n> | update [opts])
         \\  protectorate [--json] job (list [--node <n>] [--limit <k>] | get <id> | run [opts] -- <argv...> | cancel <id> | logs <id> [opts] | artifact <id> <path> [--out <f>])

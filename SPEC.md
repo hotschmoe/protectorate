@@ -200,9 +200,9 @@ is given a token inside its sandbox, so per-sleeve `pc1.` capabilities are not i
   messaged the sleeve counts all of its past upward mail. The owner's or Envoy's wait counts
   mail to the parent or to Envoy. A parent's wait
   counts only mail to that parent. A wait on Envoy is invalid, because Envoy never sends as a
-  sleeve. A newly spawned sleeve's first prompt names `$PROTECTORATE_PARENT` (when it has one),
-  `$PROTECTORATE_ENVOY` and `$PROTECTORATE_MAIL`, and a resleeve repeats them in the continuation
-  brief.
+  sleeve. A newly spawned sleeve's first turn (and never subsequent turns, to preserve prompt
+  caching) gets a one-line `[protectorate]` environment header naming its sleeve, parent (if any),
+  writable paths, `$PROTECTORATE_GUIDES`, `protectorate mail`, and `--until-done` status format.
 - **Turn reports.** When a sleeve settles an owner turn that Envoy or its parent opened, the core
   asks for a report and the hub journals it (`Report`), queued to that party as mail from the
   sleeve with request id `report:<sleeve>:<turn>`, once per turn. Code writes it from the

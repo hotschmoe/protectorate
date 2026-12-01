@@ -270,17 +270,19 @@ A sleeve runs with a cleared environment: `PATH`, `LANG`, `LANGUAGE`, `LC_ALL`, 
 `COLORTERM`, `TZ`, `USER`, `LOGNAME`, `SHELL`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
 `NODE_EXTRA_CA_CERTS`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` are copied from the hub's environment,
 `HOME` is the owner's home, `TMPDIR`, `TEMP` and `TMP` point to `<home>/run/<sleeve id>/tmp`, and the
-hub adds `PROTECTORATE_SLEEVE`, `PROTECTORATE_WORKSPACE`, `PROTECTORATE_ENVOY`, `PROTECTORATE_URL`,
-`PROTECTORATE_JOB_ID` (and `PROTECTORATE_TOKEN` for Envoy only).
+hub adds `PROTECTORATE_SLEEVE`, `PROTECTORATE_WORKSPACE`, `PROTECTORATE_ENVOY`, `PROTECTORATE_GUIDES`,
+`PROTECTORATE_URL`, `PROTECTORATE_JOB_ID`, and a sleeve-scoped `PROTECTORATE_TOKEN` (Envoy gets the
+envoy token). Under the sandbox, the hub also pre-configures warm shared build caches under
+`<home>/cache/` (`ZIG_GLOBAL_CACHE_DIR`, `CARGO_HOME`, `GOCACHE`, `GOMODCACHE`, `PUB_CACHE`), sets
+`XDG_CACHE_HOME` under `TMPDIR`, and sets `CARGO_TARGET_DIR` under `TMPDIR` for `--readonly` sleeves.
 
 - The toolchains are whatever is on the hub's `PATH`. The hub service gets the `PATH` of the shell that
   ran `install.sh` (written into the unit), which is often thinner than your login shell's: put
   Zig, Go, Flutter and the like on it, or reinstall from a shell that has them. There is no
-  `sleeve_path` setting and the hub sets no `CARGO_HOME`, `GOCACHE` or `PUB_CACHE`.
-- With bubblewrap the host root is read-only, so only the workspace, the sleeve's own harness
-  directory, its git directories and `TMPDIR` are writable. A build that wants to write caches under
-  `~/.cargo`, `~/go` or `~/.cache` fails there; point the tool at `TMPDIR` (for example `CARGO_HOME`
-  or `GOCACHE`) or run the hub with `--no-sandbox`. The Landlock fallback allows writes to the same
+  `sleeve_path` setting.
+- With bubblewrap the host root is read-only, so only the workspace (when writable), `<home>/cache/`,
+  the sleeve's own harness directory, its git directories and `TMPDIR` are writable. Host home caches
+  (`~/.cargo`, `~/go`, `~/.cache`) stay untouched. The Landlock fallback allows writes to the same
   places.
 - Credential paths (`~/.ssh`, `~/.config/gh`, `~/.aws`, `~/.gnupg`, `~/.docker`, `~/.kube`, other
   harnesses' directories and similar) are masked. The hub's own home is not masked.
@@ -398,6 +400,8 @@ mode on it, so make it private (`chmod 700`).
 | `history/` | the history index | no: derived, rebuilt from the logs |
 | `releases/` | staged hub releases, `current` and `previous` links, `probation.json` | no: re-downloadable; keep it if you want to roll back |
 | `clients/<version>/` | the release's app builds | no |
+| `cache/` | warm shared build caches (`zig`, `cargo`, `go-build`, `go-mod`, `pub`) mounted rw into sandboxes | no |
+| `guides/` | version-stamped language and engineering guides (`$PROTECTORATE_GUIDES`) | no: refreshed from the binary on start |
 | `run/<sleeve id>/tmp` | each sleeve's `TMPDIR` | no |
 
 Workspaces stay in your own directories; the hub writes nothing into a worked-on repo except the

@@ -72,6 +72,8 @@ pub const HubHome = struct {
     briefs_path: []const u8,
     releases_path: []const u8,
     clients_path: []const u8,
+    cache_path: []const u8,
+    guides_path: []const u8,
 
     mu: std.Io.Mutex = .init,
     hub_keypair: noise.KeyPair,
@@ -118,8 +120,26 @@ pub const HubHome = struct {
         errdefer gpa.free(releases_path);
         const clients_path = try std.fs.path.join(gpa, &.{ root_path, "clients" });
         errdefer gpa.free(clients_path);
+        const cache_path = try std.fs.path.join(gpa, &.{ root_path, "cache" });
+        errdefer gpa.free(cache_path);
+        const guides_path = try std.fs.path.join(gpa, &.{ root_path, "guides" });
+        errdefer gpa.free(guides_path);
 
-        for ([_][]const u8{ "journal", "transcripts", "history", "artifacts", "briefs", "releases", "clients" }) |sub| {
+        for ([_][]const u8{
+            "journal",
+            "transcripts",
+            "history",
+            "artifacts",
+            "briefs",
+            "releases",
+            "clients",
+            "guides",
+            "cache/zig",
+            "cache/cargo",
+            "cache/go-build",
+            "cache/go-mod",
+            "cache/pub",
+        }) |sub| {
             try root_dir.createDirPath(io, sub);
         }
 
@@ -136,6 +156,8 @@ pub const HubHome = struct {
             .briefs_path = briefs_path,
             .releases_path = releases_path,
             .clients_path = clients_path,
+            .cache_path = cache_path,
+            .guides_path = guides_path,
             .hub_keypair = undefined,
             .owner_token = "",
             .envoy_token = "",
@@ -156,6 +178,8 @@ pub const HubHome = struct {
         self.gpa.free(self.briefs_path);
         self.gpa.free(self.releases_path);
         self.gpa.free(self.clients_path);
+        self.gpa.free(self.cache_path);
+        self.gpa.free(self.guides_path);
         self.gpa.free(self.owner_token);
         self.gpa.free(self.envoy_token);
         self.gpa.free(self.hub_secret_hex);

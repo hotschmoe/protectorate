@@ -30,6 +30,7 @@ const brief = @import("brief.zig");
 const git = @import("git.zig");
 const fleet = @import("fleet.zig");
 const model_catalog = @import("model_catalog.zig");
+const guides_assets = @import("guides_assets");
 const gauge = @import("../net/gauge.zig");
 
 const log_mirror_max: u64 = 1024 * 1024;
@@ -38,6 +39,8 @@ const no_driver_exit = std.math.maxInt(u8);
 const envoy_md = @embedFile("envoy.md");
 const envoy_stamp_prefix = "<!-- protectorate-envoy-version: ";
 const envoy_stamp_suffix = " -->\n";
+const guide_stamp_prefix = "<!-- protectorate-guide-version: ";
+const guide_stamp_suffix = " -->\n";
 
 pub const spawn_harnesses = [_]model.Harness{ .claude, .codex, .grok, .pi_local };
 
@@ -107,6 +110,9 @@ const DriverExit = packed struct(u8) {
 const DriverHandle = struct {
     g: u64,
     sleeve_id: []const u8,
+    sleeve_name: []const u8,
+    parent_name: ?[]const u8 = null,
+    readonly: bool = false,
     rt: *Runtime,
     sess: *d_session.Session,
     guard: s_exec.ProcessGuard = .{},
@@ -116,7 +122,8 @@ const DriverHandle = struct {
     harness: model.Harness,
     memory_max_bytes: ?u64 = null,
     oom_notice_pending: bool = false,
-    memory_prompt_pending: std.atomic.Value(bool) = .init(false),
+    include_env_context: bool = false,
+    startup_context_pending: std.atomic.Value(bool) = .init(false),
     interrupt_exit: std.atomic.Value(bool) = .init(false),
     pending_exit: std.atomic.Value(u8) = .init(no_driver_exit),
     quota_exit_cause: std.atomic.Value(u8) = .init(no_driver_exit),
@@ -245,6 +252,7 @@ pub const Runtime = struct {
 
         var hh = try home.HubHome.open(gpa, io, home_path, opts.dev_token_override);
         errdefer hh.deinit();
+        sync_guides(io, gpa, hh.guides_path);
 
         const running_release = u_store.current_release(gpa, io, hh.releases_path);
         errdefer if (running_release) |tag| gpa.free(tag);
@@ -1013,10 +1021,10 @@ pub const Runtime = struct {
                 if (dh) |h| {
                     defer self.release_driver(h);
                     if (h.g == dp.g) {
-                        const with_memory_note = h.memory_prompt_pending.swap(false, .acq_rel);
-                        const text = if (with_memory_note) memory_prompt(ia, h, dp.text) catch dp.text else dp.text;
+                        const with_startup_ctx = h.startup_context_pending.swap(false, .acq_rel);
+                        const text = if (with_startup_ctx) startup_context_prompt(ia, h, dp.text) catch dp.text else dp.text;
                         h.sess.send_user(dp.request_id, text, if (dp.steer) "" else null) catch |err| {
-                            if (with_memory_note) h.memory_prompt_pending.store(true, .release);
+                            if (with_startup_ctx) h.startup_context_pending.store(true, .release);
                             self.record_hub_event(.sleeve, "driver", dp.sleeve_id, @errorName(err), .warn);
                             return;
                         };
@@ -1150,15 +1158,38 @@ pub const Runtime = struct {
         }
     }
 
-    fn memory_prompt(arena: std.mem.Allocator, h: *const DriverHandle, text: []const u8) ![]const u8 {
-        const advice = "Ask Envoy if you need more memory. The owner can raise sleeve_memory_max_overrides.";
-        const oom_note = if (h.oom_notice_pending) "The previous incarnation was killed after a scope OOM. " else "";
-        if (h.memory_max_bytes) |limit| {
-            return std.fmt.allocPrint(arena, "{s}This incarnation's memory limit is {d} bytes. {s}\n\n{s}", .{
-                oom_note, limit, advice, text,
-            });
+    fn startup_context_prompt(arena: std.mem.Allocator, h: *const DriverHandle, text: []const u8) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, "[protectorate]");
+        if (h.include_env_context) {
+            try out.appendSlice(arena, " sleeve=");
+            try out.appendSlice(arena, h.sleeve_name);
+            if (h.parent_name) |pn| {
+                try out.appendSlice(arena, " parent=");
+                try out.appendSlice(arena, pn);
+            }
+            if (h.readonly) {
+                try out.appendSlice(arena, " | writable: $TMPDIR, build caches (workspace is read-only)");
+            } else {
+                try out.appendSlice(arena, " | writable: workspace, $TMPDIR, build caches");
+            }
+            try out.appendSlice(arena, " | guides: $PROTECTORATE_GUIDES | mail: `protectorate mail envoy \"<msg>\"` | end `--until-done` with `Status: done` or `Status: blocked`");
         }
-        return std.fmt.allocPrint(arena, "{s}{s}\n\n{s}", .{ oom_note, advice, text });
+        if (h.memory_max_bytes) |limit| {
+            const mib = limit / (1024 * 1024);
+            const seg = try std.fmt.allocPrint(arena, "{s}mem_limit={d} MiB", .{
+                if (h.include_env_context) " | " else " ",
+                mib,
+            });
+            try out.appendSlice(arena, seg);
+        }
+        if (h.oom_notice_pending) {
+            try out.appendSlice(arena, if (h.include_env_context or h.memory_max_bytes != null) " | " else " ");
+            try out.appendSlice(arena, "Previous incarnation was OOM-killed; mail Envoy if you need more memory.");
+        }
+        try out.appendSlice(arena, "\n\n");
+        try out.appendSlice(arena, text);
+        return out.items;
     }
 
     fn launch_driver(self: *Runtime, li: anytype) !void {
@@ -1210,6 +1241,30 @@ pub const Runtime = struct {
         };
     }
 
+    pub fn sync_guides(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8) void {
+        tiger.assert(dir_path.len > 0);
+        std.Io.Dir.cwd().createDirPath(io, dir_path) catch return;
+        const stamp = std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ guide_stamp_prefix, version.version, guide_stamp_suffix }) catch return;
+        defer gpa.free(stamp);
+
+        for (guides_assets.all) |guide| {
+            const p = std.fs.path.join(gpa, &.{ dir_path, guide.name }) catch continue;
+            defer gpa.free(p);
+            const should_write = blk: {
+                const existing = std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(256 * 1024)) catch break :blk true;
+                defer gpa.free(existing);
+                if (std.mem.startsWith(u8, existing, stamp)) break :blk false;
+                if (std.mem.startsWith(u8, existing, guide_stamp_prefix)) break :blk true;
+                break :blk false;
+            };
+            if (should_write) {
+                const stamped = std.mem.concat(gpa, u8, &.{ stamp, guide.body }) catch continue;
+                defer gpa.free(stamped);
+                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = stamped }) catch {};
+            }
+        }
+    }
+
     pub fn sync_envoy_docs(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8) void {
         tiger.assert(dir_path.len > 0);
         std.Io.Dir.cwd().createDirPath(io, dir_path) catch return;
@@ -1243,6 +1298,7 @@ pub const Runtime = struct {
         const process_tag = try std.fmt.allocPrint(a, "sleeve-{d}-{s}-{d}", .{ self.started_at_ms, li.sleeve_id, li.g });
 
         var sl_path: []const u8 = "";
+        var sl_name: []const u8 = li.sleeve_id;
         var sl_layout: model.Layout = .shared;
         var is_envoy = false;
         var parent_name: ?[]const u8 = null;
@@ -1254,6 +1310,7 @@ pub const Runtime = struct {
             const sl = self.core_state.sleeves.get(li.sleeve_id) orelse return error.NotFound;
             if (li.g <= sl.next_g) return error.InvalidState;
             sl_path = try a.dupe(u8, sl.path);
+            sl_name = try a.dupe(u8, sl.name);
             sl_layout = sl.layout;
             is_envoy = (sl.role == .envoy);
             if (sl.parent_id) |pid| {
@@ -1311,23 +1368,46 @@ pub const Runtime = struct {
             self.hub_home.envoy_token
         else
             try self.hub_home.ensure_sleeve_token(a, li.sleeve_id);
+        const guides_path = std.Io.Dir.cwd().realPathFileAlloc(self.io, self.hub_home.guides_path, a) catch self.hub_home.guides_path;
         try child_env.put("PROTECTORATE_SLEEVE", li.sleeve_id);
         try child_env.put("PROTECTORATE_WORKSPACE", sl_path);
         try child_env.put("PROTECTORATE_ENVOY", "envoy");
-        try child_env.put("PROTECTORATE_MAIL", "protectorate sleeve send");
+        try child_env.put("PROTECTORATE_GUIDES", guides_path);
         if (parent_name) |pn| try child_env.put("PROTECTORATE_PARENT", pn);
         try child_env.put("PROTECTORATE_JOB_ID", process_tag);
         try child_env.put("PROTECTORATE_URL", hub_url);
         try child_env.put("PROTECTORATE_TOKEN", sleeve_token);
         if (!self.no_sandbox) {
-            const sleeve_tmp = try std.fs.path.join(a, &.{ self.hub_home.root_path, "run", li.sleeve_id, "tmp" });
-            try std.Io.Dir.cwd().createDirPath(self.io, sleeve_tmp);
+            const sleeve_tmp_raw = try std.fs.path.join(a, &.{ self.hub_home.root_path, "run", li.sleeve_id, "tmp" });
+            try std.Io.Dir.cwd().createDirPath(self.io, sleeve_tmp_raw);
+            const sleeve_tmp = std.Io.Dir.cwd().realPathFileAlloc(self.io, sleeve_tmp_raw, a) catch sleeve_tmp_raw;
+            const xdg_cache = try std.fs.path.join(a, &.{ sleeve_tmp, "cache" });
+            try std.Io.Dir.cwd().createDirPath(self.io, xdg_cache);
+            const cargo_target: ?[]const u8 = if (sl_layout == .readonly) blk: {
+                const ct = try std.fs.path.join(a, &.{ sleeve_tmp, "target" });
+                try std.Io.Dir.cwd().createDirPath(self.io, ct);
+                break :blk ct;
+            } else null;
+            const cache_root = std.Io.Dir.cwd().realPathFileAlloc(self.io, self.hub_home.cache_path, a) catch self.hub_home.cache_path;
+            const zig_cache = try std.fs.path.join(a, &.{ cache_root, "zig" });
+            const cargo_home = try std.fs.path.join(a, &.{ cache_root, "cargo" });
+            const go_cache = try std.fs.path.join(a, &.{ cache_root, "go-build" });
+            const go_mod_cache = try std.fs.path.join(a, &.{ cache_root, "go-mod" });
+            const pub_cache = try std.fs.path.join(a, &.{ cache_root, "pub" });
+
             for (s_spec.stripped_nested_env_keys) |k| {
                 _ = child_env.swapRemove(k);
             }
             try child_env.put("TMPDIR", sleeve_tmp);
             try child_env.put("TEMP", sleeve_tmp);
             try child_env.put("TMP", sleeve_tmp);
+            try child_env.put("XDG_CACHE_HOME", xdg_cache);
+            try child_env.put("ZIG_GLOBAL_CACHE_DIR", zig_cache);
+            try child_env.put("CARGO_HOME", cargo_home);
+            try child_env.put("GOCACHE", go_cache);
+            try child_env.put("GOMODCACHE", go_mod_cache);
+            try child_env.put("PUB_CACHE", pub_cache);
+            if (cargo_target) |ct| try child_env.put("CARGO_TARGET_DIR", ct);
 
             if (builtin.os.tag == .linux) {
                 guard_mode = if (self.bwrap_ok) .bwrap else if (self.landlock_ok) .landlock else .none;
@@ -1349,7 +1429,8 @@ pub const Runtime = struct {
                     const host_home = self.env.get("HOME");
 
                     var masks: std.ArrayList(s_spec.Mount) = .empty;
-                    var extra_rw: std.ArrayList([]const u8) = .empty;
+                    var always_rw: std.ArrayList([]const u8) = .empty;
+                    try always_rw.append(a, cache_root);
                     if (host_home) |hh| {
                         const def_masks = try s_spec.default_masks(a, hh);
                         const keep_rel: []const u8 = switch (li.harness) {
@@ -1362,7 +1443,7 @@ pub const Runtime = struct {
                         for (def_masks) |m| {
                             const tail = std.fs.path.basename(m.path);
                             if (std.mem.eql(u8, tail, keep_rel)) {
-                                try extra_rw.append(a, m.path);
+                                try always_rw.append(a, m.path);
                                 continue;
                             }
                             if (std.Io.Dir.cwd().statFile(self.io, m.path, .{})) |_| {
@@ -1395,14 +1476,21 @@ pub const Runtime = struct {
                         .{ .key = "TMPDIR", .value = sleeve_tmp },
                         .{ .key = "TEMP", .value = sleeve_tmp },
                         .{ .key = "TMP", .value = sleeve_tmp },
+                        .{ .key = "XDG_CACHE_HOME", .value = xdg_cache },
+                        .{ .key = "ZIG_GLOBAL_CACHE_DIR", .value = zig_cache },
+                        .{ .key = "CARGO_HOME", .value = cargo_home },
+                        .{ .key = "GOCACHE", .value = go_cache },
+                        .{ .key = "GOMODCACHE", .value = go_mod_cache },
+                        .{ .key = "PUB_CACHE", .value = pub_cache },
                         .{ .key = "PROTECTORATE_SLEEVE", .value = li.sleeve_id },
                         .{ .key = "PROTECTORATE_WORKSPACE", .value = sl_path },
                         .{ .key = "PROTECTORATE_ENVOY", .value = "envoy" },
-                        .{ .key = "PROTECTORATE_MAIL", .value = "protectorate sleeve send" },
+                        .{ .key = "PROTECTORATE_GUIDES", .value = guides_path },
                         .{ .key = "PROTECTORATE_URL", .value = hub_url },
                         .{ .key = "PROTECTORATE_JOB_ID", .value = process_tag },
                         .{ .key = "PROTECTORATE_TOKEN", .value = sleeve_token },
                     });
+                    if (cargo_target) |ct| try env_set.append(a, .{ .key = "CARGO_TARGET_DIR", .value = ct });
                     if (parent_name) |pn| try env_set.append(a, .{ .key = "PROTECTORATE_PARENT", .value = pn });
                     if (claude_effort) |level| try env_set.append(a, .{ .key = "CLAUDE_CODE_EFFORT_LEVEL", .value = level });
                     if (memory_env) |value| try env_set.append(a, .{ .key = "PROTECTORATE_MEMORY_MAX", .value = value });
@@ -1413,7 +1501,7 @@ pub const Runtime = struct {
                         .host_home = null,
                         .runtime_dir = sleeve_tmp,
                         .git_mounts = git_mounts,
-                        .extra_rw = extra_rw.items,
+                        .always_rw = always_rw.items,
                         .masks = masks.items,
                         .env_set = env_set.items,
                     };
@@ -1425,17 +1513,26 @@ pub const Runtime = struct {
         errdefer self.gpa.destroy(dh);
         const sid_dup = try self.gpa.dupe(u8, li.sleeve_id);
         errdefer self.gpa.free(sid_dup);
+        const sname_dup = try self.gpa.dupe(u8, sl_name);
+        errdefer self.gpa.free(sname_dup);
+        const pname_dup: ?[]const u8 = if (parent_name) |pn| try self.gpa.dupe(u8, pn) else null;
+        errdefer if (pname_dup) |pn| self.gpa.free(pn);
 
+        const include_env_context = !is_envoy and li.resume_id == null;
         dh.* = .{
             .g = li.g,
             .sleeve_id = sid_dup,
+            .sleeve_name = sname_dup,
+            .parent_name = pname_dup,
+            .readonly = (sl_layout == .readonly),
             .rt = self,
             .harness = li.harness,
             .sess = undefined,
             .guard = guard,
             .memory_max_bytes = applied_limit,
             .oom_notice_pending = oom_notice_pending,
-            .memory_prompt_pending = .init(!is_envoy and (oom_notice_pending or (li.g == 1 and applied_limit != null))),
+            .include_env_context = include_env_context,
+            .startup_context_pending = .init(include_env_context or (!is_envoy and oom_notice_pending)),
         };
         guard = .{};
         errdefer dh.guard.deinit();
@@ -1524,6 +1621,8 @@ pub const Runtime = struct {
             if (observed.cause == .oom and !requested) self.record_sleeve_oom(dh);
         }
         dh.guard.deinit();
+        if (dh.parent_name) |pn| self.gpa.free(pn);
+        self.gpa.free(dh.sleeve_name);
         self.gpa.free(dh.sleeve_id);
         self.gpa.destroy(dh);
     }

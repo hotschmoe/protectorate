@@ -922,22 +922,32 @@ fn run_misc_oracle(gpa: std.mem.Allocator) !void {
     const spec_ok = sbox.SandboxSpec{
         .workspace = "/home/alice/repo",
         .readonly = true,
+        .extra_rw = &.{"/home/alice/extra"},
+        .always_rw = &.{"/home/alice/.local/share/protectorate/cache"},
         .masks = masks,
         .git_mounts = &.{.{ .path = "/home/alice/repo/.git", .kind = .ro }},
     };
     const argv = try sbox.build_bwrap_argv(gpa, spec_ok, &.{ "pi", "--mode", "rpc" });
     defer gpa.free(argv);
     var saw_ro_ws = false;
+    var saw_ro_extra = false;
+    var saw_rw_cache = false;
     for (argv, 0..) |arg, idx| {
         if (std.mem.eql(u8, arg, "/home/alice/repo") and idx > 0 and std.mem.eql(u8, argv[idx - 1], "--ro-bind")) {
             saw_ro_ws = true;
         }
-        // Readonly spec must not emit --bind for workspace.
+        // Readonly spec must not emit --bind for workspace or extra_rw.
         if (std.mem.eql(u8, arg, "/home/alice/repo") and idx > 0) {
             tiger.assert(!std.mem.eql(u8, argv[idx - 1], "--bind"));
         }
+        if (std.mem.eql(u8, arg, "/home/alice/extra") and idx > 0 and std.mem.eql(u8, argv[idx - 1], "--ro-bind")) {
+            saw_ro_extra = true;
+        }
+        if (std.mem.eql(u8, arg, "/home/alice/.local/share/protectorate/cache") and idx > 0 and std.mem.eql(u8, argv[idx - 1], "--bind")) {
+            saw_rw_cache = true;
+        }
     }
-    tiger.assert(saw_ro_ws);
+    tiger.assert(saw_ro_ws and saw_ro_extra and saw_rw_cache);
 
     var saw_gemini_mask = false;
     for (masks) |m| {

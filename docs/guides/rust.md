@@ -14,10 +14,7 @@
   codegen-units = 1
   strip = "symbols"
   ```
-- Inside Protectorate's bwrap sandbox, point Cargo caches at `$TMPDIR`:
-  ```bash
-  export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
-  ```
+- Protectorate pre-configures a warm shared `CARGO_HOME` inside the sandbox (and `CARGO_TARGET_DIR` under `$TMPDIR` for `--readonly` sleeves).
 - Build release binary with `cargo build --release`.
 
 ## 2. Rust TigerStyle Notes
