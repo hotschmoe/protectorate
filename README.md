@@ -37,8 +37,7 @@ src/       the program; every file has a tier (L0-L5) checked by src/tools/level
   dst/ tools/                                         VOPR simulator, codegen, web packer, level checker
 app/       Flutter client (desktop, Android, web); app/lib/api/api.g.dart is generated
 scripts/   installers, release.sh, zig-e2e.sh, app-e2e.sh
-docs/      install.md, operate.md, srcmd/ (notes per module group), design/ and sessions/ (historical)
-go/        old headscale and tsnet glue, kept for reference; not built or used
+docs/      install.md, operate.md, guides/ (TigerStyle, Go, Rust, Zig), srcmd/ (notes per module group), design/ and sessions/ (historical)
 ```
 
 ## Build and test

@@ -35,6 +35,9 @@ const gauge = @import("../net/gauge.zig");
 const log_mirror_max: u64 = 1024 * 1024;
 const status_failures_max: u8 = 5;
 const no_driver_exit = std.math.maxInt(u8);
+const envoy_md = @embedFile("envoy.md");
+const envoy_stamp_prefix = "<!-- protectorate-envoy-version: ";
+const envoy_stamp_suffix = " -->\n";
 
 pub const spawn_harnesses = [_]model.Harness{ .claude, .codex, .grok, .pi_local };
 
@@ -181,6 +184,7 @@ pub const Runtime = struct {
     cached_quotas_arena: std.heap.ArenaAllocator,
     model_catalog: model_catalog.Cache = .{},
     quotas_remote_polled: std.atomic.Value(bool) = .init(false),
+    local_tok_per_sec_x10: std.atomic.Value(u64) = .init(0),
     restore_error: ?[]const u8 = null,
     /// The release this process started as (current.txt at open) and the lock that keeps an update from
     /// changing the release between the check and the write when the hub marks itself healthy.
@@ -612,7 +616,7 @@ pub const Runtime = struct {
     pub fn copy_cached_quotas(self: *Runtime, arena: std.mem.Allocator) ![]schema.Quota {
         self.meta_mu.lockUncancelable(self.io);
         defer self.meta_mu.unlock(self.io);
-        return quotas_to_schema(arena, self.cached_quotas);
+        return quotas_to_schema(arena, self.cached_quotas, self.local_tok_per_sec_x10.load(.acquire));
     }
 
     fn workspace_root(self: *Runtime, sleeve: state.SleeveState) state.SleeveState {
@@ -782,7 +786,7 @@ pub const Runtime = struct {
         self.record_hub_event_at(.sleeve, source, record.sleeve_id, text, .info, at_ms, publish);
     }
 
-    fn quotas_to_schema(arena: std.mem.Allocator, src: []const q_select.Quota) ![]schema.Quota {
+    fn quotas_to_schema(arena: std.mem.Allocator, src: []const q_select.Quota, local_tps_x10: u64) ![]schema.Quota {
         const out = try arena.alloc(schema.Quota, src.len);
         for (src, out) |q, *dest| {
             const windows = try arena.alloc(schema.QuotaWindow, q.windows.len);
@@ -794,6 +798,10 @@ pub const Runtime = struct {
                     .length_ms = if (w.length_ms) |l| @intCast(l) else null,
                 };
             }
+            const note = if (q.subscription == .local and q.reading == .ok and local_tps_x10 > 0)
+                try std.fmt.allocPrint(arena, "{s}; {d}.{d} tok/s", .{ q.note, local_tps_x10 / 10, local_tps_x10 % 10 })
+            else
+                try arena.dupe(u8, q.note);
             dest.* = .{
                 .subscription = switch (q.subscription) {
                     .claude => .claude,
@@ -822,7 +830,7 @@ pub const Runtime = struct {
                     .reset_available_count = if (cr.reset_available_count) |count| @as(u64, count) else null,
                     .per_hour = cr.per_hour,
                 } else null,
-                .note = try arena.dupe(u8, q.note),
+                .note = note,
             };
         }
         return out;
@@ -876,7 +884,7 @@ pub const Runtime = struct {
         if (poll_remote) {
             self.quotas_remote_polled.store(true, .release);
         }
-        const pub_qs = quotas_to_schema(pub_arena_st.allocator(), out) catch &.{};
+        const pub_qs = quotas_to_schema(pub_arena_st.allocator(), out, self.local_tok_per_sec_x10.load(.acquire)) catch &.{};
         self.meta_mu.unlock(self.io);
 
         for (pub_qs) |pq| {
@@ -937,6 +945,7 @@ pub const Runtime = struct {
 
         switch (ev) {
             .node_approved, .node_removed, .node_renamed => self.fleet_srv.publish_peers(),
+            .removed => |r| self.hub_home.revoke_sleeve_token(r.sleeve_id),
             else => {},
         }
         self.publish_event_updates(ia, ev);
@@ -1191,6 +1200,32 @@ pub const Runtime = struct {
         };
     }
 
+    pub fn sync_envoy_docs(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8) void {
+        tiger.assert(dir_path.len > 0);
+        std.Io.Dir.cwd().createDirPath(io, dir_path) catch return;
+        const stamp = std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ envoy_stamp_prefix, version.version, envoy_stamp_suffix }) catch return;
+        defer gpa.free(stamp);
+        const stamped = std.mem.concat(gpa, u8, &.{ stamp, envoy_md }) catch return;
+        defer gpa.free(stamped);
+
+        for ([_][]const u8{ "CLAUDE.md", "AGENTS.md" }) |fname| {
+            const instr_p = std.fs.path.join(gpa, &.{ dir_path, fname }) catch continue;
+            defer gpa.free(instr_p);
+            const should_write = blk: {
+                const existing = std.Io.Dir.cwd().readFileAlloc(io, instr_p, gpa, .limited(256 * 1024)) catch break :blk true;
+                defer gpa.free(existing);
+                if (std.mem.startsWith(u8, existing, stamp)) break :blk false;
+                if (std.mem.startsWith(u8, existing, envoy_stamp_prefix)) break :blk true;
+                // Upgrade legacy hub-written unstamped envoy.md files without clobbering custom user docs.
+                if (std.mem.startsWith(u8, existing, "# Envoy\n")) break :blk true;
+                break :blk false;
+            };
+            if (should_write) {
+                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = instr_p, .data = stamped }) catch {};
+            }
+        }
+    }
+
     fn spawn_driver(self: *Runtime, li: anytype, effort: ?[]const u8) !*DriverHandle {
         var arena_st = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_st.deinit();
@@ -1200,6 +1235,7 @@ pub const Runtime = struct {
         var sl_path: []const u8 = "";
         var sl_layout: model.Layout = .shared;
         var is_envoy = false;
+        var parent_name: ?[]const u8 = null;
         var configured_limit: ?u64 = null;
         var oom_notice_pending = false;
         {
@@ -1210,8 +1246,16 @@ pub const Runtime = struct {
             sl_path = try a.dupe(u8, sl.path);
             sl_layout = sl.layout;
             is_envoy = (sl.role == .envoy);
+            if (sl.parent_id) |pid| {
+                if (self.core_state.sleeves.get(pid)) |psl| {
+                    parent_name = try a.dupe(u8, psl.name);
+                }
+            }
             configured_limit = self.hub_home.config.sleeve_memory_limit(sl.name);
             oom_notice_pending = sl.oom_notice_pending;
+        }
+        if (is_envoy) {
+            sync_envoy_docs(self.io, self.gpa, sl_path);
         }
 
         var applied_limit: ?u64 = null;
@@ -1253,14 +1297,18 @@ pub const Runtime = struct {
         _ = child_env.swapRemove("PROTECTORATE_MEMORY_MAX");
         const memory_env = if (configured_limit) |limit| try std.fmt.allocPrint(a, "{d}", .{limit}) else null;
         if (memory_env) |value| try child_env.put("PROTECTORATE_MEMORY_MAX", value);
+        const sleeve_token = if (is_envoy)
+            self.hub_home.envoy_token
+        else
+            try self.hub_home.ensure_sleeve_token(a, li.sleeve_id);
         try child_env.put("PROTECTORATE_SLEEVE", li.sleeve_id);
         try child_env.put("PROTECTORATE_WORKSPACE", sl_path);
         try child_env.put("PROTECTORATE_ENVOY", "envoy");
+        try child_env.put("PROTECTORATE_MAIL", "protectorate sleeve send");
+        if (parent_name) |pn| try child_env.put("PROTECTORATE_PARENT", pn);
         try child_env.put("PROTECTORATE_JOB_ID", process_tag);
         try child_env.put("PROTECTORATE_URL", hub_url);
-        if (is_envoy) {
-            try child_env.put("PROTECTORATE_TOKEN", self.hub_home.envoy_token);
-        }
+        try child_env.put("PROTECTORATE_TOKEN", sleeve_token);
         if (!self.no_sandbox) {
             const sleeve_tmp = try std.fs.path.join(a, &.{ self.hub_home.root_path, "run", li.sleeve_id, "tmp" });
             try std.Io.Dir.cwd().createDirPath(self.io, sleeve_tmp);
@@ -1340,12 +1388,12 @@ pub const Runtime = struct {
                         .{ .key = "PROTECTORATE_SLEEVE", .value = li.sleeve_id },
                         .{ .key = "PROTECTORATE_WORKSPACE", .value = sl_path },
                         .{ .key = "PROTECTORATE_ENVOY", .value = "envoy" },
+                        .{ .key = "PROTECTORATE_MAIL", .value = "protectorate sleeve send" },
                         .{ .key = "PROTECTORATE_URL", .value = hub_url },
                         .{ .key = "PROTECTORATE_JOB_ID", .value = process_tag },
+                        .{ .key = "PROTECTORATE_TOKEN", .value = sleeve_token },
                     });
-                    if (is_envoy) {
-                        try env_set.append(a, .{ .key = "PROTECTORATE_TOKEN", .value = self.hub_home.envoy_token });
-                    }
+                    if (parent_name) |pn| try env_set.append(a, .{ .key = "PROTECTORATE_PARENT", .value = pn });
                     if (claude_effort) |level| try env_set.append(a, .{ .key = "CLAUDE_CODE_EFFORT_LEVEL", .value = level });
                     if (memory_env) |value| try env_set.append(a, .{ .key = "PROTECTORATE_MEMORY_MAX", .value = value });
 
@@ -1605,6 +1653,14 @@ pub const Runtime = struct {
                     std.log.warn("settling turn for {s}: {s}", .{ dh.sleeve_id, @errorName(err) });
                     return;
                 };
+                if (dh.harness == .pi_local and ts.usage.output > 0) {
+                    if (ts.duration_ms) |dur_ms| {
+                        if (dur_ms > 0) {
+                            const tps_x10 = (ts.usage.output *| 10_000) / dur_ms;
+                            if (tps_x10 > 0) self.local_tok_per_sec_x10.store(tps_x10, .release);
+                        }
+                    }
+                }
                 if (handoff) |cause| dh.publish_exit(.{ .cause = cause });
                 const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
                     .turn_settled = .{
@@ -2482,7 +2538,7 @@ pub const Runtime = struct {
                 });
             }
             try ev_list.appendSlice(arena, self.hub_events.items);
-            q_list = try quotas_to_schema(arena, self.cached_quotas);
+            q_list = try quotas_to_schema(arena, self.cached_quotas, self.local_tok_per_sec_x10.load(.acquire));
         }
 
         return .{

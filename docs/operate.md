@@ -66,10 +66,12 @@ sleeve push <sleeve> [--remote R] [--branch B] [--force]
 
 A sleeve is named by its id or its name.
 
-- **spawn** with `--path DIR` makes a root sleeve on an existing directory (a missing one is refused).
-  A path that overlaps another live sleeve's claim is refused. With `--new-path DIR` the hub creates
-  the directory if it is missing and claims it; it does not `git init` it, and there is no
-  `projects_dir` check yet. With `--parent SLEEVE` it makes a child of that root: its own git worktree
+- **spawn** with `--path DIR` makes a root sleeve on an existing directory (a missing one is refused;
+  the app UI can also start a root sleeve on an existing directory).
+  A path that overlaps another live sleeve's claim is refused. With `--new-path DIR` the hub validates
+  that `DIR` is a new path strictly inside `projects_dir` from `config.json` (no `.`/`..`, no symlinks
+  under `projects_dir`, not inside the hub home; refused when `projects_dir` is unset), creates it,
+  runs `git init -b main` with one empty commit, and claims it as a root. With `--parent SLEEVE` it makes a child of that root: its own git worktree
   at `<home>/worktrees/<id>` on branch `pt/<id>` by default, or a read-only view of the root with
   `--readonly`. A root has at most 8 live children. `--harness` defaults to `claude`.
   `--resleeve-to` is the ordered list of harnesses a quota or auth failure moves the sleeve to (at
@@ -79,7 +81,8 @@ A sleeve is named by its id or its name.
 - **send** queues a message, delivered at the next turn boundary; `--steer` sends it into the
   current turn instead; `--supersede` drops the queued messages and interrupts the running turn
   before queueing the new one. `prompt` is another name for `send`. Called with the Envoy token the
-  message is mail from Envoy; any other caller sends as the owner. There are no sleeve-to-sleeve
+  message is mail from Envoy; called with a sleeve's `PROTECTORATE_TOKEN` it is mail prefixed
+  `[from sleeve <name>]`; any other caller sends as the owner. There are no sleeve-to-sleeve
   routing rules yet (REVISIT, "Scopes are coarse"). The reply says whether it was queued and the
   queue length.
 - **--until-done N** (on spawn, send or start): when a turn ends normally with nothing queued, the
@@ -321,7 +324,10 @@ hub probation [--retry-rollback]
 `SHA256SUMS`, stages it in `<home>/releases/<version>/`, points `releases/current` at it
 (`releases/previous` keeps the old one) and writes `releases/probation.json`. It also fetches the
 release's app builds into `<home>/clients/<version>/`. It does not restart the hub: restart the unit
-(`systemctl --user restart protectorate.service`). `--check` only reports what it would do;
+(`systemctl --user restart protectorate.service`). Keeping `~/.local/bin/protectorate` as a symlink
+to `<home>/releases/current/protectorate` (`ln -sfn ~/.local/share/protectorate/releases/current/protectorate ~/.local/bin/protectorate`)
+keeps the CLI version in lockstep with `hub update` automatically; a standalone copy in `~/.local/bin`
+will skew behind the running hub. `--check` only reports what it would do;
 `--version` can name a release that is already staged; `--rollback` points `current` back at
 `previous`, again without a restart.
 

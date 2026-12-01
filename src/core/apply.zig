@@ -574,6 +574,9 @@ pub fn apply(
             }
             const layout = sl.layout;
             const path = sl.path;
+            if (sl.inc) |inc| {
+                try intents.append(gpa, .{ .kill_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
+            }
             sl.quota_launch = null;
             sl.lifecycle = .removed;
             sl.park_reason = .removed;

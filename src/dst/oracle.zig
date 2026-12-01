@@ -672,6 +672,13 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         var out = drv_proto.Out.init(a, 2);
         try cx.start(&out);
         try cx.on_line(a, "{\"id\":1,\"result\":{}}", &out);
+        var saw_danger_sandbox = false;
+        for (out.writes.items) |wr| {
+            if (std.mem.findPos(u8, wr.json_line, 0, "\"sandbox\":\"danger-full-access\"") != null) {
+                saw_danger_sandbox = true;
+            }
+        }
+        tiger.assert(saw_danger_sandbox);
         try cx.on_line(a, "{\"id\":2,\"result\":{\"thread\":{\"id\":\"th-1\"}}}", &out);
         try cx.send_user("r-1", "test", null, &out);
         try cx.on_line(a, "{\"id\":3,\"result\":{\"turn\":{\"id\":\"tu-1\"}}}", &out);
@@ -681,20 +688,52 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         tiger.assert(!cx.turn_active);
     }
 
-    // 3. Pi RPC initialize -> prompt -> settle + malformed line resilience.
+    // 3. Pi RPC initialize -> prompt -> settle, abort via agent_end, willRetry, provider-without-model.
     {
-        var pi = drv_pi.Pi{ .session_id = "pi-1", .provider = "hotschmoe-local" };
+        const pi_no_model_argv = try drv_pi.Pi.build_argv(a, .{
+            .harness = .pi_local,
+            .program = "pi",
+            .cwd = "/tmp/ws",
+            .provider = "hotschmoe-local",
+            .model = null,
+        });
+        for (pi_no_model_argv) |arg| tiger.assert(!std.mem.eql(u8, arg, "--provider"));
+
+        var pi = drv_pi.Pi{ .harness = .pi_local, .session_id = "pi-1", .provider = "hotschmoe-local" };
         var out = drv_proto.Out.init(a, 3);
         try pi.start(&out);
-        try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-1\",\"success\":true,\"data\":{\"sessionId\":\"pi-real\",\"model\":{\"id\":\"hotschmoe-dd\",\"provider\":\"hotschmoe-local\"}}}", &out);
+        try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-1\",\"success\":true,\"data\":{\"sessionId\":\"pi-real\",\"model\":{\"id\":\"hotschmoe-dd\",\"provider\":\"hotschmoe-local\",\"contextWindow\":200000}}}", &out);
         try pi.send_user("pr-1", "ping", null, &out);
         try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-2\",\"success\":true}", &out);
         try pi.on_line(a, "{\"type\":\"agent_start\"}", &out);
         try pi.on_line(a, "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", &out);
         try pi.on_line(a, "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"pong\"}}", &out);
-        try pi.on_line(a, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":5,\"output\":1,\"totalTokens\":6}}}", &out);
+        try pi.on_line(a, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"durationMs\":250,\"usage\":{\"input\":5,\"output\":10,\"totalTokens\":15}}}", &out);
+        try pi.on_line(a, "{\"type\":\"agent_end\",\"willRetry\":true}", &out);
+        tiger.assert(pi.turn != null);
         try pi.on_line(a, "{\"type\":\"agent_settled\",\"aborted\":false}", &out);
         tiger.assert(pi.turn == null);
+
+        // Second turn: aborted via message_end + agent_end followed by agent_settled must settle once as cancelled.
+        const ev_before = out.events.items.len;
+        try pi.send_user("pr-2", "abort me", null, &out);
+        try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-3\",\"success\":true}", &out);
+        try pi.on_line(a, "{\"type\":\"agent_start\"}", &out);
+        try pi.on_line(a, "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", &out);
+        try pi.on_line(a, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"aborted\",\"usage\":{\"input\":0,\"output\":0,\"totalTokens\":0}}}", &out);
+        try pi.on_line(a, "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"stopReason\":\"aborted\"}]}", &out);
+        try pi.on_line(a, "{\"type\":\"agent_settled\",\"aborted\":true}", &out);
+        tiger.assert(pi.turn == null);
+        var settled_count: usize = 0;
+        var saw_cancelled = false;
+        for (out.events.items[ev_before..]) |ev| {
+            if (ev.entry == .turn_settled) {
+                settled_count += 1;
+                if (ev.entry.turn_settled.stop == .cancelled) saw_cancelled = true;
+            }
+        }
+        tiger.assert(settled_count == 1);
+        tiger.assert(saw_cancelled);
     }
 
     // 4. Grok ACP + arbitrary corrupted lines across all 4 drivers.

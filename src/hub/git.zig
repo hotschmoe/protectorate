@@ -77,6 +77,31 @@ pub fn current_branch(gpa: std.mem.Allocator, io: std.Io, workdir: []const u8) !
     return revision(gpa, io, .current_branch, workdir, &.{ "rev-parse", "--abbrev-ref", "HEAD" });
 }
 
+pub fn init_project_repo(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    const init_res = try git_process.run(gpa, io, .init_repo, dir_path, &.{ "init", "-b", "main" }, 16 * 1024);
+    defer gpa.free(init_res.stdout);
+    defer gpa.free(init_res.stderr);
+    if (!init_res.term.success()) return error.GitInitFailed;
+
+    const cfg_name = try revision(gpa, io, .config_get, dir_path, &.{ "config", "--get", "user.name" });
+    defer if (cfg_name) |v| gpa.free(v);
+    const cfg_email = try revision(gpa, io, .config_get, dir_path, &.{ "config", "--get", "user.email" });
+    defer if (cfg_email) |v| gpa.free(v);
+
+    const name_arg = try std.fmt.allocPrint(gpa, "user.name={s}", .{cfg_name orelse "protectorate"});
+    defer gpa.free(name_arg);
+    const email_arg = try std.fmt.allocPrint(gpa, "user.email={s}", .{cfg_email orelse "protectorate@localhost"});
+    defer gpa.free(email_arg);
+
+    const commit_res = try git_process.run(gpa, io, .commit_empty, dir_path, &.{
+        "-c", name_arg, "-c", email_arg, "commit", "--allow-empty", "-m", "Initial commit",
+    }, 16 * 1024);
+    defer gpa.free(commit_res.stdout);
+    defer gpa.free(commit_res.stderr);
+    if (!commit_res.term.success()) return error.GitCommitFailed;
+}
+
 pub fn push(
     arena: std.mem.Allocator,
     io: std.Io,

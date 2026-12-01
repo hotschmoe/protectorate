@@ -156,6 +156,7 @@ pub const Session = struct {
                 .supervised = cfg.permission == .supervised,
             } },
             .pi_vendor, .pi_local => .{ .pi = .{
+                .harness = cfg.harness,
                 .session_id = sess_id,
                 .model = mod_d,
                 .provider = prov_d,

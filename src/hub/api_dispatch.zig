@@ -16,8 +16,6 @@ const git = @import("git.zig");
 const fleet = @import("fleet.zig");
 const runtime = @import("runtime.zig");
 
-const envoy_md = @embedFile("envoy.md");
-
 fn expand_tilde_alloc(a: std.mem.Allocator, home_opt: ?[]const u8, p: []const u8) ![]const u8 {
     var trimmed = std.mem.trim(u8, p, " \t\r\n");
     while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') {
@@ -51,7 +49,7 @@ fn err_json(gpa: std.mem.Allocator, code: schema.ErrorCode, message: []const u8)
     };
 }
 
-fn provider_error(harness: schema.Harness, provider: ?[]const u8) ?[]const u8 {
+fn provider_error(harness: schema.Harness, provider: ?[]const u8, model_name: ?[]const u8) ?[]const u8 {
     const id = provider orelse return null;
     if (id.len == 0) return null;
     return switch (harness) {
@@ -61,8 +59,112 @@ fn provider_error(harness: schema.Harness, provider: ?[]const u8) ?[]const u8 {
             null,
         .antigravity => if (std.mem.eql(u8, id, "gemini")) null else "Antigravity provider must be gemini",
         .grok => "Select a configured Grok provider by its custom --model ID",
+        .pi_local, .pi_vendor => if (model_name == null or model_name.?.len == 0)
+            "Pi --provider requires --model"
+        else
+            null,
         else => null,
     };
+}
+
+fn path_within(child: []const u8, parent: []const u8) bool {
+    if (std.mem.eql(u8, child, parent)) return true;
+    if (std.mem.eql(u8, parent, "/")) return true;
+    if (child.len <= parent.len) return false;
+    return std.mem.startsWith(u8, child, parent) and child[parent.len] == '/';
+}
+
+fn is_valid_rel_subpath(rel: []const u8) bool {
+    if (rel.len == 0 or rel[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    var count: usize = 0;
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        count += 1;
+    }
+    return count > 0;
+}
+
+const NewPathOutcome = union(enum) {
+    ok: []const u8,
+    err: struct { code: schema.ErrorCode, msg: []const u8 },
+};
+
+fn resolve_new_project_path(
+    a: std.mem.Allocator,
+    rt: *runtime.Runtime,
+    raw_input: []const u8,
+) !NewPathOutcome {
+    const cfg_pd_raw = rt.hub_home.config.projects_dir orelse
+        return .{ .err = .{ .code = .invalid, .msg = "projects_dir is not configured in config.json" } };
+    const cfg_pd_trimmed = std.mem.trim(u8, cfg_pd_raw, " \t\r\n");
+    if (cfg_pd_trimmed.len == 0) {
+        return .{ .err = .{ .code = .invalid, .msg = "projects_dir is not configured in config.json" } };
+    }
+    const cfg_pd = try expand_tilde_alloc(a, rt.env.get("HOME"), cfg_pd_trimmed);
+    if (std.mem.eql(u8, cfg_pd, "/")) {
+        return .{ .err = .{ .code = .invalid, .msg = "projects_dir cannot be /" } };
+    }
+    const real_pd = std.Io.Dir.cwd().realPathFileAlloc(rt.io, cfg_pd, a) catch {
+        return .{ .err = .{ .code = .invalid, .msg = "the hub cannot see projects_dir" } };
+    };
+    if (std.mem.eql(u8, real_pd, "/")) {
+        return .{ .err = .{ .code = .invalid, .msg = "projects_dir cannot be /" } };
+    }
+
+    var req_trimmed = std.mem.trim(u8, raw_input, " \t\r\n");
+    while (req_trimmed.len > 1 and req_trimmed[req_trimmed.len - 1] == '/') {
+        req_trimmed = req_trimmed[0 .. req_trimmed.len - 1];
+    }
+    if (req_trimmed.len == 0) {
+        return .{ .err = .{ .code = .invalid, .msg = "new_path must not be empty" } };
+    }
+
+    const rel_sub: []const u8 = blk: {
+        if (req_trimmed[0] == '~' or req_trimmed[0] == '/') {
+            const expanded = try expand_tilde_alloc(a, rt.env.get("HOME"), req_trimmed);
+            if (expanded.len > cfg_pd.len and std.mem.startsWith(u8, expanded, cfg_pd) and expanded[cfg_pd.len] == '/') {
+                break :blk expanded[cfg_pd.len + 1 ..];
+            }
+            if (expanded.len > real_pd.len and std.mem.startsWith(u8, expanded, real_pd) and expanded[real_pd.len] == '/') {
+                break :blk expanded[real_pd.len + 1 ..];
+            }
+            return .{ .err = .{ .code = .invalid, .msg = "new_path must be strictly inside projects_dir" } };
+        }
+        break :blk req_trimmed;
+    };
+
+    if (!is_valid_rel_subpath(rel_sub)) {
+        return .{ .err = .{ .code = .invalid, .msg = "new_path must not contain . or .. components" } };
+    }
+
+    // Verify no symlink exists along any component under projects_dir and target does not already exist.
+    var cur: []const u8 = real_pd;
+    var seg_it = std.mem.splitScalar(u8, rel_sub, '/');
+    while (seg_it.next()) |seg| {
+        const next_p = try std.fs.path.join(a, &.{ cur, seg });
+        var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().readLink(rt.io, next_p, &link_buf)) |_| {
+            return .{ .err = .{ .code = .invalid, .msg = "new_path must not traverse a symlink under projects_dir" } };
+        } else |_| {}
+        cur = next_p;
+    }
+
+    const real_hub = std.Io.Dir.cwd().realPathFileAlloc(rt.io, rt.hub_home.root_path, a) catch rt.hub_home.root_path;
+    if (path_within(cur, real_hub)) {
+        return .{ .err = .{ .code = .invalid, .msg = "new_path cannot be inside the hub home" } };
+    }
+
+    if (std.Io.Dir.cwd().statFile(rt.io, cur, .{})) |_| {
+        return .{ .err = .{ .code = .conflict, .msg = "path already exists; use --path to adopt it" } };
+    } else |_| {}
+    if (std.Io.Dir.cwd().openDir(rt.io, cur, .{})) |dval| {
+        var d = dval;
+        d.close(rt.io);
+        return .{ .err = .{ .code = .conflict, .msg = "path already exists; use --path to adopt it" } };
+    } else |_| {}
+
+    return .{ .ok = cur };
 }
 
 pub fn dispatch(
@@ -134,7 +236,7 @@ pub fn dispatch(
         if (req.harness == .unknown or req.task_size == .unknown) return err_json(rt.gpa, .invalid, "unknown harness or task size");
         const caller = principal.?;
         if (req.task_size != null and caller == .sleeve) return err_json(rt.gpa, .forbidden, "task size requires owner or Envoy scope");
-        if (provider_error(req.harness, req.provider)) |message| return err_json(rt.gpa, .invalid, message);
+        if (provider_error(req.harness, req.provider, req.model)) |message| return err_json(rt.gpa, .invalid, message);
         var parent_sid: ?[]const u8 = null;
         var parent_path: ?[]const u8 = null;
         if (req.parent_id) |raw_pid| {
@@ -157,11 +259,29 @@ pub fn dispatch(
             rt.state_mu.unlock(rt.io);
             if (dup_envoy) return err_json(rt.gpa, .conflict, "envoy sleeve already exists");
         }
+        if (req.new_path != null) {
+            if (caller == .sleeve) return err_json(rt.gpa, .forbidden, "sleeves cannot create new project roots");
+            if (parent_sid != null or is_envoy) return err_json(rt.gpa, .invalid, "--new-path creates a new root sleeve only");
+            rt.state_mu.lockUncancelable(rt.io);
+            var dup_name = false;
+            var sit = rt.core_state.sleeves.iterator();
+            while (sit.next()) |e| {
+                const sl = e.value_ptr.*;
+                if (sl.lifecycle != .removed and std.mem.eql(u8, sl.name, req.name)) {
+                    dup_name = true;
+                    break;
+                }
+            }
+            rt.state_mu.unlock(rt.io);
+            if (dup_name) return err_json(rt.gpa, .conflict, "sleeve name already in use");
+        }
+
         const raw_base_path: []const u8 = if (req.path) |p|
             try expand_tilde_alloc(a, rt.env.get("HOME"), p)
-        else if (req.new_path) |p|
-            try expand_tilde_alloc(a, rt.env.get("HOME"), p)
-        else if (parent_path) |p|
+        else if (req.new_path) |p| switch (try resolve_new_project_path(a, rt, p)) {
+            .ok => |resolved| resolved,
+            .err => |e| return err_json(rt.gpa, e.code, e.msg),
+        } else if (parent_path) |p|
             p
         else if (is_envoy)
             try std.fs.path.join(a, &.{ rt.hub_home.root_path, "envoy" })
@@ -169,15 +289,7 @@ pub fn dispatch(
             return err_json(rt.gpa, .invalid, "path or --parent required");
 
         if (is_envoy) {
-            try std.Io.Dir.cwd().createDirPath(rt.io, raw_base_path);
-            for ([_][]const u8{ "CLAUDE.md", "AGENTS.md" }) |fname| {
-                const instr_p = try std.fs.path.join(a, &.{ raw_base_path, fname });
-                if (std.Io.Dir.cwd().statFile(rt.io, instr_p, .{})) |_| {} else |_| {
-                    std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = instr_p, .data = envoy_md }) catch {};
-                }
-            }
-        } else if (req.new_path != null) {
-            try std.Io.Dir.cwd().createDirPath(rt.io, raw_base_path);
+            runtime.Runtime.sync_envoy_docs(rt.io, rt.gpa, raw_base_path);
         } else if (req.path != null and parent_sid == null) {
             var d = std.Io.Dir.cwd().openDir(rt.io, raw_base_path, .{}) catch {
                 return err_json(rt.gpa, .invalid, "path does not exist");
@@ -196,6 +308,14 @@ pub fn dispatch(
 
         if (rt.gate_d9(a, principal, .spawn_sleeve, req.name)) |_| {} else |err| {
             return map_d9_err(rt.gpa, err);
+        }
+        var created_new_project = false;
+        if (req.new_path != null) {
+            git.init_project_repo(rt.gpa, rt.io, raw_base_path) catch |err| {
+                std.Io.Dir.cwd().deleteTree(rt.io, raw_base_path) catch {};
+                return err_json(rt.gpa, .internal, @errorName(err));
+            };
+            created_new_project = true;
         }
         const sid = if (is_envoy) "envoy" else try rt.gen_id(a, "slv");
         const ws_id = if (is_envoy) "ws-envoy" else try rt.gen_id(a, "ws");
@@ -223,7 +343,10 @@ pub fn dispatch(
             .branch = sl_branch,
             .budget_limit = req.budget,
             .until_done = req.until_done orelse 0,
-        } }) catch |err| return map_commit_err(rt.gpa, err);
+        } }) catch |err| {
+            if (created_new_project) std.Io.Dir.cwd().deleteTree(rt.io, raw_base_path) catch {};
+            return map_commit_err(rt.gpa, err);
+        };
 
         var targets: [model.max_targets]model.Harness = undefined;
         targets[0] = harness;
@@ -269,10 +392,12 @@ pub fn dispatch(
         const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
         var targets: [model.max_targets]model.Harness = undefined;
         var target_len: u8 = 1;
+        var envoy_dir: ?[]const u8 = null;
         {
             rt.state_mu.lockUncancelable(rt.io);
             defer rt.state_mu.unlock(rt.io);
             const sl = rt.core_state.sleeves.get(sid) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+            if (sl.role == .envoy) envoy_dir = try a.dupe(u8, sl.path);
             const primary = if (sl.target_len > 0) sl.targets[0] else .claude;
             targets[0] = if (req.target) |h| runtime.schema_to_model_harness(h) else if (sl.inc) |inc| inc.harness else primary;
             for (sl.targets[1..@max(sl.target_len, 1)]) |h| {
@@ -280,7 +405,8 @@ pub fn dispatch(
                 target_len += 1;
             }
         }
-        if (provider_error(runtime.model_to_schema_harness(targets[0]), req.provider)) |message| return err_json(rt.gpa, .invalid, message);
+        if (provider_error(runtime.model_to_schema_harness(targets[0]), req.provider, req.model)) |message| return err_json(rt.gpa, .invalid, message);
+        if (envoy_dir) |ed| runtime.Runtime.sync_envoy_docs(rt.io, rt.gpa, ed);
         rt.commit(.{ .start_requested = .{
             .sleeve_id = sid,
             .targets = targets,
@@ -297,13 +423,34 @@ pub fn dispatch(
         const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
         const rid = try rt.gen_id(a, "req");
         const mode: model.SendMode = if (req.delivery == .steer) .steer else .queue;
+        var from: []const u8 = "owner";
+        var msg_kind: model.MsgKind = .prompt;
+        var msg_text: []const u8 = req.text;
+        if (principal) |p| switch (p) {
+            .envoy => {
+                from = "envoy";
+                msg_kind = .mail;
+            },
+            .sleeve => |caller_sid| {
+                var caller_name: []const u8 = caller_sid;
+                rt.state_mu.lockUncancelable(rt.io);
+                if (rt.core_state.sleeves.get(caller_sid)) |csl| {
+                    caller_name = try a.dupe(u8, csl.name);
+                }
+                rt.state_mu.unlock(rt.io);
+                from = caller_name;
+                msg_kind = .mail;
+                msg_text = try std.fmt.allocPrint(a, "[from sleeve {s}]\n{s}", .{ caller_name, req.text });
+            },
+            .owner, .device => {},
+        };
         rt.commit(.{ .prompt_enqueued = .{
             .sleeve_id = sid,
             .request_id = rid,
-            .from = if (principal != null and principal.? == .envoy) "envoy" else "owner",
-            .kind = if (principal != null and principal.? == .envoy) .mail else .prompt,
+            .from = from,
+            .kind = msg_kind,
             .mode = mode,
-            .text = req.text,
+            .text = msg_text,
             .supersede = req.supersede,
             .until_done = req.until_done,
         } }) catch |err| return map_commit_err(rt.gpa, err);
@@ -337,8 +484,17 @@ pub fn dispatch(
     } else if (std.mem.eql(u8, method, "Resleeve")) {
         const req = schema.decode_arena(schema.ResleeveRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         if (req.target == .unknown) return err_json(rt.gpa, .invalid, "unknown harness");
-        if (provider_error(req.target, req.provider)) |message| return err_json(rt.gpa, .invalid, message);
+        if (provider_error(req.target, req.provider, req.model)) |message| return err_json(rt.gpa, .invalid, message);
         const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        var envoy_dir: ?[]const u8 = null;
+        {
+            rt.state_mu.lockUncancelable(rt.io);
+            if (rt.core_state.sleeves.get(sid)) |sl| {
+                if (sl.role == .envoy) envoy_dir = try a.dupe(u8, sl.path);
+            }
+            rt.state_mu.unlock(rt.io);
+        }
+        if (envoy_dir) |ed| runtime.Runtime.sync_envoy_docs(rt.io, rt.gpa, ed);
         rt.commit(.{ .resleeve_requested = .{
             .sleeve_id = sid,
             .harness = runtime.schema_to_model_harness(req.target),

@@ -52,8 +52,7 @@ src/           the Zig program; main_*.zig are entry points (hub, node, vopr, le
   (every file has a tier L0-L5 and a group in src/tools/levels.zig; imports only go downward)
 app/           Flutter client (desktop, Android, web)
 scripts/       installers, release.sh, zig-e2e.sh, app-e2e.sh
-go/            old headscale and tsnet glue, kept for reference; not built or used (DEPENDENCIES.md)
-docs/          install.md, operate.md, srcmd/ (per-module notes), design/ and sessions/ (historical)
+docs/          install.md, operate.md, guides/ (TigerStyle, Go, Rust, Zig), srcmd/ (per-module notes), design/ and sessions/ (historical)
 ```
 
 ```

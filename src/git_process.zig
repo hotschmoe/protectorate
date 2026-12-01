@@ -14,13 +14,16 @@ pub const Operation = enum {
     common_dir,
     current_branch,
     head_commit,
+    init_repo,
+    config_get,
+    commit_empty,
     worktree_add,
     worktree_remove,
     push,
 
     fn timeout(op: Operation) std.Io.Duration {
         return switch (op) {
-            .version, .check_worktree, .common_dir, .current_branch, .head_commit => metadata_timeout,
+            .version, .check_worktree, .common_dir, .current_branch, .head_commit, .init_repo, .config_get, .commit_empty => metadata_timeout,
             .worktree_add => worktree_add_timeout,
             .worktree_remove => worktree_remove_timeout,
             .push => push_timeout,
@@ -34,6 +37,9 @@ pub const Operation = enum {
             .common_dir => error.GitCommonDirTimedOut,
             .current_branch => error.GitCurrentBranchTimedOut,
             .head_commit => error.GitHeadCommitTimedOut,
+            .init_repo => error.GitInitTimedOut,
+            .config_get => error.GitConfigTimedOut,
+            .commit_empty => error.GitCommitTimedOut,
             .worktree_add => error.GitWorktreeAddTimedOut,
             .worktree_remove => error.GitWorktreeRemoveTimedOut,
             .push => error.GitPushTimedOut,

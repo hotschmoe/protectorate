@@ -124,6 +124,7 @@ pub const Codex = struct {
                     return;
                 }
                 const approval_pol = if (self.supervised) "untrusted" else "never";
+                const sandbox_mode = if (self.supervised) "workspace-write" else "danger-full-access";
                 if (self.resume_id) |rid| {
                     try self.call("thread/resume", .{
                         .threadId = rid,
@@ -131,6 +132,7 @@ pub const Codex = struct {
                         .model = self.model,
                         .modelProvider = self.provider,
                         .approvalPolicy = approval_pol,
+                        .sandbox = sandbox_mode,
                     }, .thread_open, out);
                 } else {
                     try self.call("thread/start", .{
@@ -138,6 +140,7 @@ pub const Codex = struct {
                         .model = self.model,
                         .modelProvider = self.provider,
                         .approvalPolicy = approval_pol,
+                        .sandbox = sandbox_mode,
                     }, .thread_open, out);
                 }
             },

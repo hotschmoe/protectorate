@@ -37,6 +37,7 @@ pub const ConfigFile = struct {
     sleeve_memory_max_overrides: std.json.ArrayHashMap(u64) = .{},
     scopes: bool = true,
     quota_local_provider: ?[]const u8 = null,
+    projects_dir: ?[]const u8 = null,
 
     pub fn sleeve_memory_limit(self: *const ConfigFile, sleeve_name: []const u8) ?u64 {
         const limit = self.sleeve_memory_max_overrides.map.get(sleeve_name) orelse self.sleeve_memory_max;
@@ -190,6 +191,7 @@ pub const HubHome = struct {
         for (self.config.sleeve_memory_max_overrides.map.keys()) |name| self.gpa.free(name);
         self.config.sleeve_memory_max_overrides.deinit(self.gpa);
         if (self.config.quota_local_provider) |provider| self.gpa.free(provider);
+        if (self.config.projects_dir) |pd| self.gpa.free(pd);
     }
 
     fn load_or_create_auth(self: *HubHome, root_dir: std.Io.Dir, dev_token: ?[]const u8) !void {
@@ -283,6 +285,43 @@ pub const HubHome = struct {
             return .{ .sleeve = sid };
         }
         return null;
+    }
+
+    pub fn ensure_sleeve_token(self: *HubHome, arena: std.mem.Allocator, sleeve_id: []const u8) ![]const u8 {
+        tiger.assert(sleeve_id.len > 0);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var it = self.sleeve_tokens.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.value_ptr.*, sleeve_id)) {
+                return arena.dupe(u8, e.key_ptr.*);
+            }
+        }
+        const tok = try random_token_alloc(self.gpa, self.io);
+        errdefer self.gpa.free(tok);
+        const sid_dup = try self.gpa.dupe(u8, sleeve_id);
+        errdefer self.gpa.free(sid_dup);
+        try self.sleeve_tokens.put(self.gpa, tok, sid_dup);
+        return arena.dupe(u8, tok);
+    }
+
+    pub fn revoke_sleeve_token(self: *HubHome, sleeve_id: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var found_key: ?[]const u8 = null;
+        var it = self.sleeve_tokens.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.value_ptr.*, sleeve_id)) {
+                found_key = e.key_ptr.*;
+                break;
+            }
+        }
+        if (found_key) |k| {
+            if (self.sleeve_tokens.fetchRemove(k)) |kv| {
+                self.gpa.free(kv.key);
+                self.gpa.free(kv.value);
+            }
+        }
     }
 
     pub fn create_pairing(self: *HubHome, name: []const u8, now_ms: i64) !schema.PairingCode {
@@ -448,6 +487,7 @@ fn load_or_create_config(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Di
         .sleeve_memory_max_overrides = memory_overrides,
         .scopes = cf.scopes,
         .quota_local_provider = if (cf.quota_local_provider) |provider| (gpa.dupe(u8, provider) catch null) else null,
+        .projects_dir = if (cf.projects_dir) |pd| (gpa.dupe(u8, pd) catch null) else null,
     };
 }
 

@@ -297,12 +297,12 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
 - **Scopes are coarse** (`src/api/schema.zig` `Scope`, `src/hub/api_dispatch.zig`): owner, sleeve,
   envoy_only or public per method, and the check only tests the kind of caller. `owner` admits the
   owner token and paired devices, `envoy_only` adds Envoy, and `sleeve` admits any authenticated
-  caller. There is no per-request subtree rule (own sleeve and children), and `sleeve_tokens` in
-  `src/hub/home.zig` is never filled: only Envoy gets `PROTECTORATE_TOKEN` (`src/hub/runtime.zig`),
-  so other sleeves are given no token to mail a parent or Envoy. Envoy cannot `Decide` (owner
-  scope), though the design lists answering sleeves as Envoy's. Right: decide whether Envoy may
-  answer tool approvals, issue per-sleeve tokens with the subtree rule, and add a mail method with
-  its own routing rule.
+  caller. Each launched non-Envoy sleeve now receives an in-memory per-sleeve `PROTECTORATE_TOKEN`
+  (`HubHome.ensure_sleeve_token`) so `SendMessage` tags its mail as `[from sleeve <name>]` and
+  owner-only methods refuse it, but there is still no per-request subtree rule (own sleeve and
+  children). Envoy cannot `Decide` (owner scope), though the design lists answering sleeves as
+  Envoy's. Right: decide whether Envoy may answer tool approvals, enforce the subtree rule per
+  request, and mask `<home>/auth.json` inside sleeve sandboxes.
 - **Large integers on web** (`app/lib/api/api.g.dart`, `src/tools/apigen.zig` `dart_type_name`):
   u64, i64, u32, i32 and usize fields are all Dart `int`, which on web is a JS double, exact only to
   2^53. Seqs, sizes and epoch ms stay far below; a random 64-bit value would not. Right: send such
@@ -401,11 +401,10 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   would launch the CLI, which may refresh a token; the wham usage endpoint is the only source).
   Right: add Claude and Grok reset credits when dispatch uses credits; revisit Codex `app-server` if
   wham breaks.
-- **Antigravity quota uses an internal API** (`src/quota/readers.zig`): the model and tier endpoints are
-  observed CLI interfaces, with no stable public quota contract. The reader treats each named model
-  as a separate scope and uses the best available model when none is specified; it cannot infer
-  shared pools or the duration of a reset window. Right: use a documented quota interface if agy
-  exposes one, including explicit shared buckets and window durations.
+- **Antigravity quota has no public CLI interface** (`src/quota/readers.zig`): `agy` exposes no
+  public quota or usage subcommand, so Protectorate only checks local credential presence and never
+  replays `agy`'s OAuth token against Google's internal `v1internal` endpoints. Right: wire in an
+  official `agy` quota/usage command if `agy` adds one.
 - **Quota selection constants are untuned** (`src/quota/select.zig`): usable-now minimums per task
   size (5, 15, 30 percent, `TaskSize.min_usable_pct`), the 48 h half-life (`urgent_half_hours`), the
   168 h stand-in for an unknown reset (`unknown_reset_hours`), the 10 min stale grace and the 5 h

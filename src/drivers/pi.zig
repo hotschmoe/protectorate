@@ -15,15 +15,20 @@ const Turn = struct {
     native_id: []const u8,
     answered: bool = false,
     started: bool = false,
+    aborted: bool = false,
     errored: bool = false,
+    error_emitted: bool = false,
     usage: proto.Usage = .{},
+    duration_ms: u64 = 0,
     cost: f64 = 0.0,
 };
 
 pub const Pi = struct {
+    harness: proto.Harness = .pi_local,
     session_id: []const u8,
     model: ?[]const u8 = null,
     provider: ?[]const u8 = null,
+    context_window: ?u64 = null,
     ready: bool = false,
     turn_counter: u64 = 0,
     msg_n: u64 = 0,
@@ -39,8 +44,11 @@ pub const Pi = struct {
         } else if (spec.session_id) |sid| {
             try argv.appendSlice(arena, &.{ "--session-id", sid });
         }
-        if (spec.provider) |p| try argv.appendSlice(arena, &.{ "--provider", p });
-        if (spec.model) |m| try argv.appendSlice(arena, &.{ "--model", m });
+        // Pi rejects --provider unless --model is also given.
+        if (spec.model) |m| {
+            if (spec.provider) |p| try argv.appendSlice(arena, &.{ "--provider", p });
+            try argv.appendSlice(arena, &.{ "--model", m });
+        }
         if (spec.effort) |e| try argv.appendSlice(arena, &.{ "--thinking", e });
         try argv.appendSlice(arena, spec.extra_args);
         return argv.items;
@@ -137,7 +145,11 @@ pub const Pi = struct {
                 .truncated = bo.truncated,
                 .duration_ms = json_util.value_u64(msg, "durationMs"),
             } });
-        } else if (std.mem.eql(u8, kind, "agent_settled") or std.mem.eql(u8, kind, "agent_end")) {
+        } else if (std.mem.eql(u8, kind, "agent_end")) {
+            if (json_util.value_bool(msg, "willRetry") == true) return;
+            self.record_agent_end_stop(msg);
+            try self.on_settled(msg, out);
+        } else if (std.mem.eql(u8, kind, "agent_settled")) {
             try self.on_settled(msg, out);
         } else if (std.mem.eql(u8, kind, "compaction_end")) {
             if (json_util.value_get(msg, "result")) |r| {
@@ -190,7 +202,17 @@ pub const Pi = struct {
                 const m = json_util.value_get(data, "model") orelse .null;
                 const model_id = if (m == .object) json_util.value_str(m, "id") else json_util.value_str(data, "model");
                 const prov = if (m == .object) json_util.value_str(m, "provider") else self.provider;
-                const harness: proto.Harness = if (self.provider) |pv| (if (std.mem.eql(u8, pv, "hotschmoe-local") or std.mem.eql(u8, pv, "ollama")) .pi_local else .pi_vendor) else .pi_local;
+                if (m == .object) {
+                    if (json_util.value_u64(m, "contextWindow")) |cw| {
+                        if (cw > 0) self.context_window = cw;
+                    }
+                }
+                const harness: proto.Harness = if (self.harness == .pi_vendor)
+                    .pi_vendor
+                else if (prov) |pv|
+                    (if (std.mem.eql(u8, pv, "hotschmoe-local") or std.mem.eql(u8, pv, "ollama")) .pi_local else .pi_vendor)
+                else
+                    self.harness;
                 try out.emit(.{ .session_info = .{
                     .harness = harness,
                     .native_id = self.session_id,
@@ -225,7 +247,10 @@ pub const Pi = struct {
                     .detail = if (ok) null else try out.alloc.dupe(u8, err_msg),
                 } });
             },
-            .abort, .compact => {},
+            .abort => {},
+            .compact => {
+                if (!ok) try out.notice("compaction", err_msg);
+            },
         }
     }
 
@@ -240,7 +265,10 @@ pub const Pi = struct {
         } else if (std.mem.eql(u8, etype, "thinking_delta")) {
             try out.delta(true, key, delta);
         } else if (std.mem.eql(u8, etype, "error")) {
-            if (self.turn) |*t| t.errored = true;
+            if (self.turn) |*t| {
+                t.errored = true;
+                t.error_emitted = true;
+            }
             const err_m = json_util.value_str(ev, "errorMessage") orelse "pi assistant error";
             try out.emit_error(proto.classify_error(err_m), err_m);
         }
@@ -249,19 +277,50 @@ pub const Pi = struct {
     fn on_message_end(self: *Pi, msg: std.json.Value, out: *proto.Out) !void {
         const inner = json_util.value_get(msg, "message") orelse return;
         if (!std.mem.eql(u8, json_util.value_str(inner, "role") orelse "", "assistant")) return;
-        if (json_util.value_get(inner, "usage")) |u| {
-            if (self.turn) |*t| {
+        if (self.turn) |*t| {
+            if (json_util.value_str(inner, "stopReason")) |reason| {
+                if (std.mem.eql(u8, reason, "aborted")) {
+                    t.aborted = true;
+                } else if (std.mem.eql(u8, reason, "error")) {
+                    t.errored = true;
+                    if (!t.error_emitted) {
+                        t.error_emitted = true;
+                        const err_m = json_util.value_str(inner, "errorMessage") orelse "pi assistant error";
+                        try out.emit_error(proto.classify_error(err_m), err_m);
+                    }
+                }
+            }
+            if (json_util.value_get(inner, "usage")) |u| {
                 t.usage.input +|= json_util.value_u64(u, "input") orelse 0;
                 t.usage.output +|= json_util.value_u64(u, "output") orelse 0;
                 t.usage.cache_read +|= json_util.value_u64(u, "cacheRead") orelse 0;
                 t.usage.cache_write +|= json_util.value_u64(u, "cacheWrite") orelse 0;
-                if (json_util.value_u64(u, "totalTokens")) |ctx| t.usage.context_tokens = ctx;
+                if (json_util.value_u64(u, "totalTokens")) |ctx| {
+                    if (ctx > 0) t.usage.context_tokens = ctx;
+                }
                 if (json_util.value_get(u, "cost")) |cost| {
                     if (json_util.value_f64(cost, "total")) |ct| t.cost += ct;
                 }
             }
+            if (json_util.value_u64(inner, "durationMs")) |dur| {
+                t.duration_ms +|= dur;
+            }
         }
         try out.flush_open();
+    }
+
+    fn record_agent_end_stop(self: *Pi, msg: std.json.Value) void {
+        const t = &(self.turn orelse return);
+        const msgs = json_util.value_get(msg, "messages") orelse return;
+        if (msgs != .array or msgs.array.items.len == 0) return;
+        const last = msgs.array.items[msgs.array.items.len - 1];
+        if (!std.mem.eql(u8, json_util.value_str(last, "role") orelse "", "assistant")) return;
+        const reason = json_util.value_str(last, "stopReason") orelse return;
+        if (std.mem.eql(u8, reason, "aborted")) {
+            t.aborted = true;
+        } else if (std.mem.eql(u8, reason, "error")) {
+            t.errored = true;
+        }
     }
 
     fn on_settled(self: *Pi, msg: std.json.Value, out: *proto.Out) !void {
@@ -276,14 +335,16 @@ pub const Pi = struct {
         if (!turn.started) {
             try out.emit(.{ .turn_started = .{ .request_id = turn.request_id, .native_turn_id = turn.native_id } });
         }
-        const aborted = json_util.value_bool(msg, "aborted") == true;
+        const aborted = (json_util.value_bool(msg, "aborted") == true) or turn.aborted;
         const stop: proto.Stop = if (aborted) .cancelled else if (turn.errored) .@"error" else .end_turn;
         var usage = turn.usage;
+        if (usage.context_window == null) usage.context_window = self.context_window;
         if (turn.cost > 0.0) usage.cost_usd = turn.cost;
         try out.emit(.{ .turn_settled = .{
             .stop = stop,
             .native_stop = if (aborted) "aborted" else "settled",
             .usage = usage,
+            .duration_ms = if (turn.duration_ms > 0) turn.duration_ms else null,
         } });
     }
 
