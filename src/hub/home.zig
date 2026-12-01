@@ -38,6 +38,7 @@ pub const ConfigFile = struct {
     scopes: bool = true,
     quota_local_provider: ?[]const u8 = null,
     projects_dir: ?[]const u8 = null,
+    max_artifacts_mb: u64 = 512,
 
     pub fn sleeve_memory_limit(self: *const ConfigFile, sleeve_name: []const u8) ?u64 {
         const limit = self.sleeve_memory_max_overrides.map.get(sleeve_name) orelse self.sleeve_memory_max;
@@ -427,7 +428,97 @@ pub const HubHome = struct {
         }
         return out;
     }
+
+    /// Enforce bounded disk usage for `artifacts/` by pruning oldest job logs/directories when
+    /// total size exceeds `config.max_artifacts_mb` (0 disables pruning).
+    pub fn prune_artifacts(self: *const HubHome) void {
+        if (self.config.max_artifacts_mb == 0) return;
+        const cap_bytes: u64 = self.config.max_artifacts_mb * (1 << 20);
+        var adir = std.Io.Dir.cwd().openDir(self.io, self.artifacts_path, .{ .iterate = true }) catch return;
+        defer adir.close(self.io);
+
+        const EntryInfo = struct {
+            name: []const u8,
+            is_dir: bool,
+            size: u64,
+            mtime_ns: i96,
+        };
+        var entries: std.ArrayList(EntryInfo) = .empty;
+        defer {
+            for (entries.items) |e| self.gpa.free(e.name);
+            entries.deinit(self.gpa);
+        }
+
+        var total: u64 = 0;
+        var it = adir.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            const name_dup = self.gpa.dupe(u8, entry.name) catch continue;
+            if (entry.kind == .directory) {
+                const sz = dir_bytes(self.io, adir, entry.name, 0);
+                const st = adir.statFile(self.io, entry.name, .{}) catch {
+                    self.gpa.free(name_dup);
+                    continue;
+                };
+                total += sz;
+                entries.append(self.gpa, .{
+                    .name = name_dup,
+                    .is_dir = true,
+                    .size = sz,
+                    .mtime_ns = st.mtime.nanoseconds,
+                }) catch self.gpa.free(name_dup);
+            } else if (entry.kind == .file) {
+                const st = adir.statFile(self.io, entry.name, .{}) catch {
+                    self.gpa.free(name_dup);
+                    continue;
+                };
+                total += st.size;
+                entries.append(self.gpa, .{
+                    .name = name_dup,
+                    .is_dir = false,
+                    .size = st.size,
+                    .mtime_ns = st.mtime.nanoseconds,
+                }) catch self.gpa.free(name_dup);
+            } else {
+                self.gpa.free(name_dup);
+            }
+        }
+        if (total <= cap_bytes) return;
+
+        std.mem.sort(EntryInfo, entries.items, {}, struct {
+            fn less(_: void, a: EntryInfo, b: EntryInfo) bool {
+                if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+
+        for (entries.items) |e| {
+            if (total <= cap_bytes) break;
+            if (e.is_dir) {
+                adir.deleteTree(self.io, e.name) catch continue;
+            } else {
+                adir.deleteFile(self.io, e.name) catch continue;
+            }
+            total -|= e.size;
+        }
+    }
 };
+
+fn dir_bytes(io: std.Io, parent: std.Io.Dir, sub: []const u8, depth: u8) u64 {
+    if (depth > 4) return 0;
+    var d = parent.openDir(io, sub, .{ .iterate = true }) catch return 0;
+    defer d.close(io);
+    var total: u64 = 0;
+    var it = d.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .directory) {
+            total += dir_bytes(io, d, entry.name, depth + 1);
+        } else if (entry.kind == .file) {
+            const st = d.statFile(io, entry.name, .{}) catch continue;
+            total += st.size;
+        }
+    }
+    return total;
+}
 
 fn load_or_create_config(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir) ConfigFile {
     const def: ConfigFile = .{
@@ -488,6 +579,7 @@ fn load_or_create_config(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Di
         .scopes = cf.scopes,
         .quota_local_provider = if (cf.quota_local_provider) |provider| (gpa.dupe(u8, provider) catch null) else null,
         .projects_dir = if (cf.projects_dir) |pd| (gpa.dupe(u8, pd) catch null) else null,
+        .max_artifacts_mb = cf.max_artifacts_mb,
     };
 }
 

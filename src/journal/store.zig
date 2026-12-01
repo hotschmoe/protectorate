@@ -4,6 +4,7 @@ const jcodec = @import("codec.zig");
 const event = @import("../core/event.zig");
 const ccodec = @import("../core/codec.zig");
 const state = @import("../core/state.zig");
+const snapshot = @import("../core/snapshot.zig");
 const intent = @import("../core/intent.zig");
 const apply = @import("../core/apply.zig");
 
@@ -12,6 +13,9 @@ pub const snap_magic = "PTSNAPSH";
 pub const header_version: u32 = 1;
 pub const header_len: usize = 12;
 pub const max_segment_bytes: u64 = 64 << 20;
+pub const checkpoint_every_events: u64 = 2000;
+pub const checkpoint_bytes: u64 = 4 << 20;
+pub const keep_snapshots: usize = 2;
 
 pub const StoreError = error{
     Locked,
@@ -28,6 +32,7 @@ pub const JournalStore = struct {
     cur_file: std.Io.File,
     cur_seg_id: u64,
     cur_size: u64,
+    events_since_checkpoint: u64 = 0,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, home_dir: std.Io.Dir) !JournalStore {
         try home_dir.createDirPath(io, "journal");
@@ -159,6 +164,95 @@ pub const JournalStore = struct {
         try self.cur_file.writePositionalAll(self.io, frame_buf.items, self.cur_size);
         try self.cur_file.sync(self.io);
         self.cur_size += frame_buf.items.len;
+        self.events_since_checkpoint += 1;
+    }
+
+    pub fn should_checkpoint(self: *const JournalStore) bool {
+        return self.events_since_checkpoint >= checkpoint_every_events or self.cur_size >= checkpoint_bytes;
+    }
+
+    /// Persist a verified snapshot of `st`, rotate to a fresh tail segment, and prune superseded segments.
+    pub fn checkpoint(self: *JournalStore, st: *const state.State) !void {
+        if (st.event_seq == 0) return;
+        const encoded = try snapshot.encode_state(self.gpa, st);
+        defer self.gpa.free(encoded);
+        try self.write_snapshot(st.event_seq, encoded);
+        try self.rotate_segment();
+        self.events_since_checkpoint = 0;
+        self.prune_after_checkpoint();
+    }
+
+    fn prune_after_checkpoint(self: *JournalStore) void {
+        var old_segs: std.ArrayList([]const u8) = .empty;
+        var snaps: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (old_segs.items) |n| self.gpa.free(n);
+            old_segs.deinit(self.gpa);
+            for (snaps.items) |n| self.gpa.free(n);
+            snaps.deinit(self.gpa);
+        }
+
+        var iter = self.dir.iterate();
+        while (iter.next(self.io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (parse_seg_id(entry.name)) |sid| {
+                if (sid < self.cur_seg_id) {
+                    old_segs.append(self.gpa, self.gpa.dupe(u8, entry.name) catch continue) catch {};
+                }
+            } else if (parse_snap_seq(entry.name) != null) {
+                snaps.append(self.gpa, self.gpa.dupe(u8, entry.name) catch continue) catch {};
+            }
+        }
+        for (old_segs.items) |name| {
+            self.dir.deleteFile(self.io, name) catch {};
+        }
+        if (snaps.items.len > keep_snapshots) {
+            std.mem.sort([]const u8, snaps.items, {}, struct {
+                fn less(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.less);
+            const drop_n = snaps.items.len - keep_snapshots;
+            for (snaps.items[0..drop_n]) |name| {
+                self.dir.deleteFile(self.io, name) catch {};
+            }
+        }
+    }
+
+    fn load_latest_snapshot(self: *JournalStore, st: *state.State) !void {
+        var snaps: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (snaps.items) |n| self.gpa.free(n);
+            snaps.deinit(self.gpa);
+        }
+
+        var iter = self.dir.iterate();
+        while (try iter.next(self.io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (parse_snap_seq(entry.name) != null) {
+                try snaps.append(self.gpa, try self.gpa.dupe(u8, entry.name));
+            }
+        }
+        if (snaps.items.len == 0) return;
+
+        // Try newest snapshot first; fall back to older snapshots if one is corrupted.
+        std.mem.sort([]const u8, snaps.items, {}, struct {
+            fn greater(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, b, a);
+            }
+        }.greater);
+
+        for (snaps.items) |name| {
+            const raw = self.dir.readFileAlloc(self.io, name, self.gpa, .limited(256 << 20)) catch continue;
+            defer self.gpa.free(raw);
+            if (raw.len < header_len) continue;
+            if (!std.mem.eql(u8, raw[0..8], snap_magic)) continue;
+            if (std.mem.readInt(u32, raw[8..12], .little) != header_version) continue;
+            const decoded = snapshot.decode_state(self.gpa, raw[header_len..]) catch continue;
+            st.deinit();
+            st.* = decoded;
+            return;
+        }
     }
 
     fn rotate_segment(self: *JournalStore) !void {
@@ -184,6 +278,8 @@ pub const JournalStore = struct {
         context: anytype,
         comptime observe: fn (@TypeOf(context), i64, []const intent.Intent) void,
     ) !void {
+        try self.load_latest_snapshot(st);
+
         var seg_names: std.ArrayList([]const u8) = .empty;
         defer {
             for (seg_names.items) |n| self.gpa.free(n);
@@ -218,8 +314,11 @@ pub const JournalStore = struct {
             for (dec.frames) |payload| {
                 _ = arena_st.reset(.retain_capacity);
                 const se = try ccodec.decode_stamped(arena_st.allocator(), payload);
+                if (se.seq <= st.event_seq) continue;
                 intents.clearRetainingCapacity();
-                try apply.apply(self.gpa, st, se, &intents);
+                const changed = try apply.apply(self.gpa, st, se, &intents);
+                if (!changed) st.event_seq = se.seq;
+                self.events_since_checkpoint += 1;
                 observe(context, se.ts_ms, intents.items);
             }
         }
@@ -258,6 +357,11 @@ fn gpa_free_frames(gpa: std.mem.Allocator, frames: [][]const u8) void {
 fn parse_seg_id(name: []const u8) ?u64 {
     if (!std.mem.startsWith(u8, name, "segment-")) return null;
     return std.fmt.parseInt(u64, name["segment-".len..], 10) catch null;
+}
+
+fn parse_snap_seq(name: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, name, "snapshot-")) return null;
+    return std.fmt.parseInt(u64, name["snapshot-".len..], 10) catch null;
 }
 
 fn has_intact_frame_after(body: []const u8, bad_at: usize) bool {

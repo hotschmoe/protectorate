@@ -25,7 +25,7 @@ pub const SegFile = struct {
     id: u64,
     filename: []const u8,
     size_bytes: u64,
-    seg: segment.Segment,
+    doc_count: u32,
 };
 
 pub const Hit = struct {
@@ -97,8 +97,8 @@ pub const HistoryIndex = struct {
         };
         errdefer idx.deinit();
 
-        try idx.load_manifest();
-        try idx.load_segments();
+        const had_manifest = idx.load_manifest();
+        try idx.load_segments(had_manifest);
         return idx;
     }
 
@@ -112,23 +112,22 @@ pub const HistoryIndex = struct {
         self.sources.deinit(self.gpa);
         for (self.segs.items) |*sf| {
             self.gpa.free(sf.filename);
-            sf.seg.deinit(self.gpa);
         }
         self.segs.deinit(self.gpa);
         self.gpa.free(self.dir_path);
         self.dir.close(self.io);
     }
 
-    fn load_manifest(self: *HistoryIndex) !void {
-        const raw = self.dir.readFileAlloc(self.io, "manifest.json", self.gpa, .limited(32 << 20)) catch return;
+    fn load_manifest(self: *HistoryIndex) bool {
+        const raw = self.dir.readFileAlloc(self.io, "manifest.json", self.gpa, .limited(32 << 20)) catch return false;
         defer self.gpa.free(raw);
-        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return false;
         defer parsed.deinit();
         const root = parsed.value;
-        if (root != .object) return;
+        if (root != .object) return false;
         if (json_util.value_u64(root, "next_doc_id")) |v| self.next_doc_id = @max(1, v);
         if (json_util.value_u64(root, "next_seg_id")) |v| self.next_seg_id = @max(1, v);
-        const arr = json_util.value_array(root, "sources") orelse return;
+        const arr = json_util.value_array(root, "sources") orelse return true;
         for (arr) |item| {
             const path = json_util.value_str(item, "path") orelse continue;
             const src = json_util.value_str(item, "source") orelse path;
@@ -137,13 +136,22 @@ pub const HistoryIndex = struct {
             const kind_str = json_util.value_str(item, "kind") orelse "hub";
             const off = json_util.value_u64(item, "offset") orelse 0;
             const k = std.meta.stringToEnum(SourceKind, kind_str) orelse .hub;
-            const path_d = try self.gpa.dupe(u8, path);
-            errdefer self.gpa.free(path_d);
-            const src_d = try self.gpa.dupe(u8, src);
-            errdefer self.gpa.free(src_d);
-            const slv_d = if (slv) |s| try self.gpa.dupe(u8, s) else null;
-            errdefer if (slv_d) |s| self.gpa.free(s);
-            const gop = try self.sources.getOrPut(self.gpa, path_d);
+            const path_d = self.gpa.dupe(u8, path) catch continue;
+            const src_d = self.gpa.dupe(u8, src) catch {
+                self.gpa.free(path_d);
+                continue;
+            };
+            const slv_d = if (slv) |s| (self.gpa.dupe(u8, s) catch {
+                self.gpa.free(path_d);
+                self.gpa.free(src_d);
+                continue;
+            }) else null;
+            const gop = self.sources.getOrPut(self.gpa, path_d) catch {
+                self.gpa.free(path_d);
+                self.gpa.free(src_d);
+                if (slv_d) |s| self.gpa.free(s);
+                continue;
+            };
             if (gop.found_existing) {
                 self.gpa.free(path_d);
                 self.gpa.free(gop.value_ptr.source);
@@ -162,6 +170,7 @@ pub const HistoryIndex = struct {
                 };
             }
         }
+        return true;
     }
 
     fn save_manifest(self: *HistoryIndex) !void {
@@ -204,7 +213,7 @@ pub const HistoryIndex = struct {
         try std.Io.Dir.rename(self.dir, "manifest.json.tmp", self.dir, "manifest.json", self.io);
     }
 
-    fn load_segments(self: *HistoryIndex) !void {
+    fn load_segments(self: *HistoryIndex, had_manifest: bool) !void {
         var names: std.ArrayList([]const u8) = .empty;
         defer {
             for (names.items) |n| self.gpa.free(n);
@@ -223,21 +232,39 @@ pub const HistoryIndex = struct {
             }
         }.less);
 
+        // Cold boot: read only the 64-byte header per segment; never inflate segments into RAM at startup.
         for (names.items) |name| {
-            const raw = self.dir.readFileAlloc(self.io, name, self.gpa, .limited(128 << 20)) catch continue;
-            defer self.gpa.free(raw);
-            const seg = segment.decode_segment(self.gpa, raw) catch continue;
+            var f = self.dir.openFile(self.io, name, .{}) catch continue;
+            defer f.close(self.io);
+            const st = f.stat(self.io) catch continue;
+            if (st.size < segment.seg_header_len + segment.seg_footer_len) continue;
+            var hdr: [segment.seg_header_len]u8 = undefined;
+            const n = f.readPositionalAll(self.io, &hdr, 0) catch continue;
+            if (n < segment.seg_header_len) continue;
+            const doc_count = segment.peek_doc_count(&hdr) catch continue;
             const id = parse_seg_filename(name) orelse 0;
             if (id >= self.next_seg_id) self.next_seg_id = id + 1;
-            for (seg.docs) |d| {
-                if (d.id >= self.next_doc_id) self.next_doc_id = d.id + 1;
-            }
             try self.segs.append(self.gpa, .{
                 .id = id,
                 .filename = try self.gpa.dupe(u8, name),
-                .size_bytes = raw.len,
-                .seg = seg,
+                .size_bytes = st.size,
+                .doc_count = doc_count,
             });
+        }
+
+        // If manifest.json was absent, recover next_doc_id from the single newest segment only.
+        if (!had_manifest and self.segs.items.len > 0) {
+            const newest = self.segs.items[self.segs.items.len - 1];
+            if (self.dir.readFileAlloc(self.io, newest.filename, self.gpa, .limited(128 << 20))) |raw| {
+                defer self.gpa.free(raw);
+                if (segment.decode_segment(self.gpa, raw)) |seg_val| {
+                    var seg = seg_val;
+                    defer seg.deinit(self.gpa);
+                    for (seg.docs) |d| {
+                        if (d.id >= self.next_doc_id) self.next_doc_id = d.id + 1;
+                    }
+                } else |_| {}
+            } else |_| {}
         }
     }
 
@@ -341,12 +368,11 @@ pub const HistoryIndex = struct {
             try self.dir.writeFile(self.io, .{ .sub_path = tmp_name, .data = raw_seg });
             try std.Io.Dir.rename(self.dir, tmp_name, self.dir, final_name, self.io);
 
-            const dec = try segment.decode_segment(self.gpa, raw_seg);
             try self.segs.append(self.gpa, .{
                 .id = seg_id,
                 .filename = try self.gpa.dupe(u8, final_name),
                 .size_bytes = raw_seg.len,
-                .seg = dec,
+                .doc_count = @intCast(docs.items.len),
             });
             self.evict_over_budget();
         }
@@ -445,11 +471,10 @@ pub const HistoryIndex = struct {
         var total: u64 = 0;
         for (self.segs.items) |sf| total += sf.size_bytes;
         while (total > self.max_bytes and self.segs.items.len > 1) {
-            var oldest = self.segs.orderedRemove(0);
+            const oldest = self.segs.orderedRemove(0);
             total -= oldest.size_bytes;
             self.dir.deleteFile(self.io, oldest.filename) catch {};
             self.gpa.free(oldest.filename);
-            oldest.seg.deinit(self.gpa);
         }
     }
 
@@ -457,7 +482,7 @@ pub const HistoryIndex = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var total: u64 = 0;
-        for (self.segs.items) |sf| total += sf.seg.docs.len;
+        for (self.segs.items) |sf| total += sf.doc_count;
         return total;
     }
 
@@ -472,38 +497,134 @@ pub const HistoryIndex = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        var raw_segs = try arena.alloc(segment.Segment, self.segs.items.len);
+        var total_docs_hint: u64 = 0;
+        for (self.segs.items) |sf| total_docs_hint += sf.doc_count;
+        if (limit == 0 or self.segs.items.len == 0) {
+            return .{ .hits = &.{}, .indexed_docs = total_docs_hint };
+        }
+        const qterms = try segment.parse_query_terms(arena, query_text, mode);
+        if (qterms.len == 0) {
+            return .{ .hits = &.{}, .indexed_docs = total_docs_hint };
+        }
+
+        var words: std.ArrayList([]const u8) = .empty;
+        for (qterms) |qt| {
+            for (qt) |w| try words.append(arena, w);
+        }
+
+        const Candidate = struct {
+            hit: Hit,
+            doc_len: u32,
+            tfs: []u32,
+        };
+        var candidates: std.ArrayList(Candidate) = .empty;
+        const dfs = try arena.alloc(u64, qterms.len);
+        @memset(dfs, 0);
+        const need: usize = if (mode == .any) 1 else qterms.len;
+
         var total_docs: u64 = 0;
-        for (self.segs.items, 0..) |sf, i| {
-            raw_segs[i] = sf.seg;
-            total_docs += sf.seg.docs.len;
+        var total_len: u64 = 0;
+        var seg_arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer seg_arena_st.deinit();
+
+        // Stream one cold segment from disk at a time so peak RAM stays O(1 segment).
+        for (self.segs.items) |sf| {
+            const raw = self.dir.readFileAlloc(self.io, sf.filename, self.gpa, .limited(128 << 20)) catch continue;
+            defer self.gpa.free(raw);
+            var seg = segment.decode_segment(self.gpa, raw) catch continue;
+            defer seg.deinit(self.gpa);
+
+            _ = seg_arena_st.reset(.retain_capacity);
+            const sa = seg_arena_st.allocator();
+
+            total_docs += seg.docs.len;
+            for (seg.docs) |d| total_len += d.len;
+
+            const DocAcc = struct { tfs: []u32, matched: usize };
+            var acc: std.AutoHashMapUnmanaged(u32, DocAcc) = .empty;
+
+            for (qterms, 0..) |qt, qi| {
+                const matches = try segment.match_qterm_in_seg(sa, &seg, qt);
+                dfs[qi] += matches.len;
+                for (matches) |m| {
+                    const doc_meta = seg.docs[m.doc_idx];
+                    if (!segment.pass_filters(&seg, doc_meta, filters)) continue;
+                    const gop = try acc.getOrPut(sa, m.doc_idx);
+                    if (!gop.found_existing) {
+                        const tf_buf = try sa.alloc(u32, qterms.len);
+                        @memset(tf_buf, 0);
+                        gop.value_ptr.* = .{ .tfs = tf_buf, .matched = 0 };
+                    }
+                    if (gop.value_ptr.tfs[qi] == 0) gop.value_ptr.matched += 1;
+                    gop.value_ptr.tfs[qi] += m.tf;
+                }
+            }
+
+            var it = acc.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.matched < need) continue;
+                const d = seg.docs[e.key_ptr.*];
+                const txt = seg.doc_text(d);
+                const snip = try segment.build_snippet(arena, txt, words.items);
+                const files = try arena.alloc([]const u8, d.file_syms.len);
+                for (d.file_syms, 0..) |fs, fi| files[fi] = try arena.dupe(u8, seg.sym(fs));
+                const slv = if (d.sleeve_sym) |ss| try arena.dupe(u8, seg.sym(ss)) else "";
+                const tfs_copy = try arena.dupe(u32, e.value_ptr.tfs);
+                try candidates.append(arena, .{
+                    .hit = .{
+                        .doc_id = d.id,
+                        .sleeve_id = slv,
+                        .sleeve = slv,
+                        .harness = d.harness,
+                        .session = try arena.dupe(u8, seg.sym(d.session_sym)),
+                        .turn = d.turn,
+                        .role = d.role,
+                        .time_ms = d.time_ms,
+                        .tool = if (d.tool_sym) |ts| try arena.dupe(u8, seg.sym(ts)) else null,
+                        .files = files,
+                        .path = try arena.dupe(u8, seg.sym(d.source_sym)),
+                        .offset = d.offset,
+                        .score = 0,
+                        .snippet = snip.text,
+                        .highlights = snip.highlights,
+                    },
+                    .doc_len = d.len,
+                    .tfs = tfs_copy,
+                });
+            }
         }
-        const raw_hits = try segment.bm25_search(arena, raw_segs, query_text, mode, filters, limit);
-        var out_hits = try arena.alloc(Hit, raw_hits.len);
-        for (raw_hits, 0..) |rh, i| {
-            const s = &raw_segs[rh.seg_idx];
-            const d = s.docs[rh.doc_idx];
-            var files = try arena.alloc([]const u8, d.file_syms.len);
-            for (d.file_syms, 0..) |fs, fi| files[fi] = try arena.dupe(u8, s.sym(fs));
-            const slv = if (d.sleeve_sym) |ss| try arena.dupe(u8, s.sym(ss)) else "";
-            out_hits[i] = .{
-                .doc_id = d.id,
-                .sleeve_id = slv,
-                .sleeve = slv,
-                .harness = d.harness,
-                .session = try arena.dupe(u8, s.sym(d.session_sym)),
-                .turn = d.turn,
-                .role = d.role,
-                .time_ms = d.time_ms,
-                .tool = if (d.tool_sym) |ts| try arena.dupe(u8, s.sym(ts)) else null,
-                .files = files,
-                .path = try arena.dupe(u8, s.sym(d.source_sym)),
-                .offset = d.offset,
-                .score = rh.score,
-                .snippet = try arena.dupe(u8, rh.snippet_text),
-                .highlights = try arena.dupe(segment.HighlightSpan, rh.highlights),
-            };
+
+        if (total_docs == 0 or candidates.items.len == 0) {
+            return .{ .hits = &.{}, .indexed_docs = total_docs };
         }
+
+        const n_f: f64 = @floatFromInt(total_docs);
+        const avgdl: f64 = @max(@as(f64, @floatFromInt(total_len)) / n_f, 1.0);
+        for (candidates.items) |*cand| {
+            var score: f64 = 0;
+            const dl_f: f64 = @floatFromInt(cand.doc_len);
+            const norm = segment.bm25_k1 * (1.0 - segment.bm25_b + segment.bm25_b * dl_f / avgdl);
+            for (0..qterms.len) |qi| {
+                const tf = cand.tfs[qi];
+                if (tf == 0) continue;
+                const df_f: f64 = @floatFromInt(dfs[qi]);
+                const idf = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+                const tf_f: f64 = @floatFromInt(tf);
+                score += idf * tf_f * (segment.bm25_k1 + 1.0) / (tf_f + norm);
+            }
+            cand.hit.score = score;
+        }
+
+        std.mem.sort(Candidate, candidates.items, {}, struct {
+            fn less(_: void, a: Candidate, b: Candidate) bool {
+                if (a.hit.score != b.hit.score) return a.hit.score > b.hit.score;
+                return a.hit.doc_id > b.hit.doc_id;
+            }
+        }.less);
+
+        const out_n = @min(limit, candidates.items.len);
+        const out_hits = try arena.alloc(Hit, out_n);
+        for (candidates.items[0..out_n], 0..) |c, i| out_hits[i] = c.hit;
         return .{ .hits = out_hits, .indexed_docs = total_docs };
     }
 
@@ -523,8 +644,13 @@ pub const HistoryIndex = struct {
         var list: std.ArrayList(DocView) = .empty;
         var more = false;
 
-        outer: for (self.segs.items) |*sf| {
-            const s = &sf.seg;
+        outer: for (self.segs.items) |sf| {
+            const raw = self.dir.readFileAlloc(self.io, sf.filename, self.gpa, .limited(128 << 20)) catch continue;
+            defer self.gpa.free(raw);
+            var seg = segment.decode_segment(self.gpa, raw) catch continue;
+            defer seg.deinit(self.gpa);
+
+            const s = &seg;
             for (s.docs) |d| {
                 if (doc_id) |want_id| {
                     if (d.id != want_id) continue;
@@ -562,6 +688,7 @@ pub const HistoryIndex = struct {
                     .offset = d.offset,
                     .text = try arena.dupe(u8, s.doc_text(d)),
                 });
+                if (doc_id != null) break :outer;
             }
         }
 

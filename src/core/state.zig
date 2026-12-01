@@ -175,6 +175,10 @@ pub const RolloutRecord = struct {
     nodes: std.ArrayList(RolloutNodeState) = .empty,
 };
 
+pub const max_terminal_jobs: usize = 512;
+pub const max_terminal_approvals: usize = 512;
+pub const max_terminal_rollouts: usize = 64;
+
 pub const State = struct {
     arena_state: std.heap.ArenaAllocator,
     event_seq: u64 = 0,
@@ -219,6 +223,82 @@ pub const State = struct {
             if (model.paths_overlap(path, other.path)) return other.id;
         }
         return null;
+    }
+
+    /// Keep the hot working set bounded: retain all active/in-flight jobs plus at most
+    /// `max_terminal_jobs` most recent terminal jobs, evicting deterministically by `(state_at_ms, id)`.
+    pub fn prune_terminal_jobs(self: *State) void {
+        if (self.jobs.count() <= max_terminal_jobs) return;
+        while (true) {
+            var term_count: usize = 0;
+            var oldest_id: ?[]const u8 = null;
+            var oldest_ts: i64 = std.math.maxInt(i64);
+            var it = self.jobs.iterator();
+            while (it.next()) |e| {
+                const j = e.value_ptr.*;
+                if (!j.state.is_terminal()) continue;
+                term_count += 1;
+                if (oldest_id == null or j.state_at_ms < oldest_ts or
+                    (j.state_at_ms == oldest_ts and std.mem.lessThan(u8, j.id, oldest_id.?)))
+                {
+                    oldest_id = j.id;
+                    oldest_ts = j.state_at_ms;
+                }
+            }
+            if (term_count <= max_terminal_jobs) break;
+            _ = self.jobs.remove(oldest_id.?);
+        }
+    }
+
+    pub fn prune_terminal_approvals(self: *State) void {
+        if (self.approvals.count() <= max_terminal_approvals) return;
+        while (true) {
+            var term_count: usize = 0;
+            var oldest_id: ?[]const u8 = null;
+            var oldest_ts: i64 = std.math.maxInt(i64);
+            var it = self.approvals.iterator();
+            while (it.next()) |e| {
+                const app = e.value_ptr.*;
+                if (app.state == .pending) continue;
+                term_count += 1;
+                const ts = app.decided_at_ms orelse app.requested_at_ms;
+                if (oldest_id == null or ts < oldest_ts or
+                    (ts == oldest_ts and std.mem.lessThan(u8, app.id, oldest_id.?)))
+                {
+                    oldest_id = app.id;
+                    oldest_ts = ts;
+                }
+            }
+            if (term_count <= max_terminal_approvals) break;
+            _ = self.approvals.remove(oldest_id.?);
+        }
+    }
+
+    pub fn prune_terminal_rollouts(self: *State) void {
+        if (self.rollouts.count() <= max_terminal_rollouts) return;
+        while (true) {
+            var term_count: usize = 0;
+            var oldest_id: ?[]const u8 = null;
+            var it = self.rollouts.iterator();
+            while (it.next()) |e| {
+                const ro = e.value_ptr.*;
+                if (!rollout_is_terminal(&ro)) continue;
+                term_count += 1;
+                if (oldest_id == null or std.mem.lessThan(u8, ro.id, oldest_id.?)) {
+                    oldest_id = ro.id;
+                }
+            }
+            if (term_count <= max_terminal_rollouts) break;
+            _ = self.rollouts.remove(oldest_id.?);
+        }
+    }
+
+    fn rollout_is_terminal(ro: *const RolloutRecord) bool {
+        if (ro.cancelled) return true;
+        for (ro.nodes.items) |n| {
+            if (!n.done) return false;
+        }
+        return true;
     }
 
     pub fn state_hash(self: *const State, gpa: std.mem.Allocator) !u64 {

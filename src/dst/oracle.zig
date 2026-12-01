@@ -4,6 +4,7 @@ const model = @import("../core/model.zig");
 const event = @import("../core/event.zig");
 const intent = @import("../core/intent.zig");
 const state = @import("../core/state.zig");
+const snapshot = @import("../core/snapshot.zig");
 const apply = @import("../core/apply.zig");
 const ccodec = @import("../core/codec.zig");
 const extract = @import("../history/extract.zig");
@@ -74,13 +75,17 @@ const CoreWorld = struct {
         tiger.assert(decoded.seq == se.seq and decoded.ts_ms == se.ts_ms);
         tiger.assert(std.meta.activeTag(decoded.event) == std.meta.activeTag(se.event));
 
-        apply.apply(self.gpa, &self.st, se, intents) catch |err| switch (err) {
+        const changed = apply.apply(self.gpa, &self.st, se, intents) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 blob.deinit(self.gpa);
                 return false;
             },
         };
+        if (!changed) {
+            blob.deinit(self.gpa);
+            return false;
+        }
         try self.log_blobs.append(self.gpa, try blob.toOwnedSlice(self.gpa));
         self.next_seq += 1;
         check_invariants(self.gpa, &self.st);
@@ -540,16 +545,47 @@ const CoreWorld = struct {
         var dummy_intents: std.ArrayList(intent.Intent) = .empty;
         defer dummy_intents.deinit(self.gpa);
 
-        for (self.log_blobs.items) |blob| {
+        const mid_idx = self.log_blobs.items.len / 2;
+        var mid_snap_bytes: ?[]u8 = null;
+        defer if (mid_snap_bytes) |b| self.gpa.free(b);
+
+        for (self.log_blobs.items, 0..) |blob, idx| {
             _ = arena.reset(.retain_capacity);
             const se = try ccodec.decode_stamped(arena.allocator(), blob);
             dummy_intents.clearRetainingCapacity();
-            try apply.apply(self.gpa, &replayed, se, &dummy_intents);
+            const changed = try apply.apply(self.gpa, &replayed, se, &dummy_intents);
+            tiger.assert(changed);
+            if (idx + 1 == mid_idx) {
+                mid_snap_bytes = try snapshot.encode_state(self.gpa, &replayed);
+            }
         }
 
         const h_live = try self.st.state_hash(self.gpa);
         const h_replay = try replayed.state_hash(self.gpa);
         tiger.assert_fmt(h_live == h_replay, "replay divergence: live=0x{x} replay=0x{x}", .{ h_live, h_replay });
+
+        // Verify full state snapshot roundtrip hash equivalence.
+        const full_snap = try snapshot.encode_state(self.gpa, &self.st);
+        defer self.gpa.free(full_snap);
+        var decoded_full = try snapshot.decode_state(self.gpa, full_snap);
+        defer decoded_full.deinit();
+        const h_snap = try decoded_full.state_hash(self.gpa);
+        tiger.assert_fmt(h_live == h_snap, "snapshot divergence: live=0x{x} snap=0x{x}", .{ h_live, h_snap });
+
+        // Verify mid-log snapshot + tail replay equals live state.
+        if (mid_snap_bytes) |mid_bytes| {
+            var from_mid = try snapshot.decode_state(self.gpa, mid_bytes);
+            defer from_mid.deinit();
+            for (self.log_blobs.items[mid_idx..]) |blob| {
+                _ = arena.reset(.retain_capacity);
+                const se = try ccodec.decode_stamped(arena.allocator(), blob);
+                dummy_intents.clearRetainingCapacity();
+                const changed = try apply.apply(self.gpa, &from_mid, se, &dummy_intents);
+                tiger.assert(changed);
+            }
+            const h_mid = try from_mid.state_hash(self.gpa);
+            tiger.assert_fmt(h_live == h_mid, "mid-snapshot tail replay divergence: live=0x{x} mid=0x{x}", .{ h_live, h_mid });
+        }
     }
 };
 
@@ -1314,6 +1350,86 @@ fn run_admission_t127_regression(gpa: std.mem.Allocator) !void {
     tiger.assert(auth.grants.items.len == 0 and auth.queue.items.len == 0);
 }
 
+fn run_transition_gating_and_bounds_oracle(gpa: std.mem.Allocator) !void {
+    var st = state.State.init(gpa);
+    defer st.deinit();
+    var intents: std.ArrayList(intent.Intent) = .empty;
+    defer intents.deinit(gpa);
+
+    var seq: u64 = 1;
+    var ts: i64 = 1_700_000_000_000;
+
+    // Register, approve, and connect a node.
+    const pk: [32]u8 = @splat(0x42);
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_registered = .{ .node_id = "nd-1", .name = "box", .pub_key = pk } } }, &intents));
+    seq += 1;
+    ts += 10;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_approved = .{ .node_id = "nd-1", .name = "box" } } }, &intents));
+    seq += 1;
+    ts += 10;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_connected = .{ .node_id = "nd-1", .arch = "x86_64", .version = "v0.8.0" } } }, &intents));
+    seq += 1;
+    ts += 10;
+
+    // First presence change mutates state; repeated identical presence MUST be a no-op (0 journal frames).
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_presence_updated = .{ .node_id = "nd-1", .presence = .away } } }, &intents));
+    seq += 1;
+    ts += 10;
+    const seq_before_noop = st.event_seq;
+    tiger.assert(!(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_presence_updated = .{ .node_id = "nd-1", .presence = .away } } }, &intents)));
+    tiger.assert(st.event_seq == seq_before_noop);
+
+    // Idle tick with nothing active MUST be a no-op.
+    ts += 10_000;
+    tiger.assert(!(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tick = .{} } }, &intents)));
+    tiger.assert(st.event_seq == seq_before_noop);
+
+    // Job interrupted is terminal; duplicate job_interrupted MUST be a no-op.
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_queued = .{ .job_id = "job-int", .requested_by = "owner" } } }, &intents));
+    seq += 1;
+    ts += 10;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_interrupted = .{ .job_id = "job-int", .attempt = 1 } } }, &intents));
+    seq += 1;
+    ts += 10;
+    tiger.assert(st.jobs.get("job-int").?.state.is_terminal());
+    tiger.assert(!(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_interrupted = .{ .job_id = "job-int", .attempt = 1 } } }, &intents)));
+    tiger.assert(st.event_seq == seq - 1);
+
+    // Bounded hot working set: keep active jobs while capping terminal jobs at state.max_terminal_jobs.
+    var id_buf: [32]u8 = undefined;
+    for (0..(state.max_terminal_jobs + 24)) |i| {
+        const jid = std.fmt.bufPrint(&id_buf, "job-term-{d:0>4}", .{i}) catch unreachable;
+        intents.clearRetainingCapacity();
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_queued = .{ .job_id = jid, .requested_by = "owner" } } }, &intents));
+        seq += 1;
+        ts += 1;
+        intents.clearRetainingCapacity();
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_completed = .{ .job_id = jid, .attempt = 1, .exit_code = 0 } } }, &intents));
+        seq += 1;
+        ts += 1;
+    }
+    // Add one active running job and one queued job (targeting offline arch so it stays queued).
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_queued = .{ .job_id = "job-active-run", .requested_by = "owner" } } }, &intents));
+    seq += 1;
+    ts += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_queued = .{ .job_id = "job-active-q", .target_arch = "riscv64", .requested_by = "owner" } } }, &intents));
+    seq += 1;
+
+    tiger.assert(st.jobs.count() == state.max_terminal_jobs + 2);
+    tiger.assert(st.jobs.contains("job-active-run"));
+    tiger.assert(st.jobs.contains("job-active-q"));
+    tiger.assert(!st.jobs.contains("job-int"));
+
+    // Snapshot roundtrip preserves exact bounded state.
+    const snap = try snapshot.encode_state(gpa, &st);
+    defer gpa.free(snap);
+    var decoded = try snapshot.decode_state(gpa, snap);
+    defer decoded.deinit();
+    tiger.assert(try st.state_hash(gpa) == try decoded.state_hash(gpa));
+}
+
 pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     var world = CoreWorld.init(gpa, prng.random());
@@ -1328,5 +1444,6 @@ pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     try run_admission_oracle(gpa, seed);
     if (seed == 0 or (seed % 7) == 0) {
         try run_misc_oracle(gpa);
+        try run_transition_gating_and_bounds_oracle(gpa);
     }
 }

@@ -3,6 +3,8 @@ const tiger = @import("../tiger.zig");
 const jcodec = @import("../journal/codec.zig");
 const ccodec = @import("../core/codec.zig");
 const event = @import("../core/event.zig");
+const state = @import("../core/state.zig");
+const snapshot = @import("../core/snapshot.zig");
 const hseg = @import("../history/segment.zig");
 const extract = @import("../history/extract.zig");
 
@@ -205,4 +207,34 @@ pub fn run_storage_sim(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     tiger.assert(hits_boundary.len == 0);
     const hits_miss = try hseg.bm25_search(qa, &seg_slice, "check zig", .phrase, .{}, 10);
     tiger.assert(hits_miss.len == 0);
+
+    // Header-only peek matches full decode doc count without inflating segment into RAM.
+    tiger.assert(try hseg.peek_doc_count(encoded[0..hseg.seg_header_len]) == 2);
+
+    // Snapshot codec corruption & truncation resilience.
+    var snap_st = state.State.init(gpa);
+    defer snap_st.deinit();
+    snap_st.event_seq = 7;
+    const snap_raw = try snapshot.encode_state(gpa, &snap_st);
+    defer gpa.free(snap_raw);
+    var snap_dec = try snapshot.decode_state(gpa, snap_raw);
+    defer snap_dec.deinit();
+    tiger.assert(snap_dec.event_seq == 7);
+
+    const snap_mut = try gpa.dupe(u8, snap_raw);
+    defer gpa.free(snap_mut);
+    for (0..8) |_| {
+        const flip = rng.uintLessThan(usize, snap_mut.len);
+        const orig = snap_mut[flip];
+        snap_mut[flip] ^= 0x3c;
+        if (snapshot.decode_state(gpa, snap_mut)) |*bad| {
+            @constCast(bad).deinit();
+            tiger.assert(false);
+        } else |_| {}
+        snap_mut[flip] = orig;
+    }
+    if (snapshot.decode_state(gpa, snap_mut[0 .. snap_mut.len - 2])) |*bad| {
+        @constCast(bad).deinit();
+        tiger.assert(false);
+    } else |_| {}
 }

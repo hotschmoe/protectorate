@@ -340,7 +340,6 @@ pub const Runtime = struct {
             rt.launcher_thread.?.join();
         }
         try rt.recover_after_replay();
-        _ = rt.history.ingest_roots(null, hh.transcripts_path);
 
         rt.tick_thread = try std.Thread.spawn(.{}, tick_loop, .{rt});
         if (env.get("PROTECTORATE_NO_REMOTE_QUOTA") == null and env.get("PROTECTORATE_NO_HOST_HISTORY") == null) {
@@ -397,6 +396,7 @@ pub const Runtime = struct {
     }
 
     fn history_bg_loop(self: *Runtime) void {
+        self.hub_home.prune_artifacts();
         _ = self.history.ingest_roots_cancellable(
             self.env.get("HOME"),
             self.hub_home.transcripts_path,
@@ -513,6 +513,9 @@ pub const Runtime = struct {
         }
 
         self.state_mu.lockUncancelable(self.io);
+        if (self.restore_error == null and self.journal.events_since_checkpoint > 0) {
+            self.journal.checkpoint(&self.core_state) catch {};
+        }
         self.journal.close();
         self.core_state.deinit();
         self.state_mu.unlock(self.io);
@@ -893,10 +896,10 @@ pub const Runtime = struct {
     }
 
     pub fn commit(self: *Runtime, ev: event.Event) !void {
-        try self.commit_with_handoff_generation(ev, null);
+        _ = try self.commit_with_handoff_generation(ev, null);
     }
 
-    fn commit_with_handoff_generation(self: *Runtime, ev: event.Event, handoff_g: ?model.Gen) !void {
+    fn commit_with_handoff_generation(self: *Runtime, ev: event.Event, handoff_g: ?model.Gen) !bool {
         var intent_arena_st = std.heap.ArenaAllocator.init(self.gpa);
         defer intent_arena_st.deinit();
         const ia = intent_arena_st.allocator();
@@ -906,14 +909,15 @@ pub const Runtime = struct {
 
         const now_ms: i64 = std.Io.Clock.real.now(self.io).toMilliseconds();
 
+        var changed = false;
         {
             self.state_mu.lockUncancelable(self.io);
             defer self.state_mu.unlock(self.io);
 
             if (handoff_g) |g| {
-                const sl = self.core_state.sleeves.get(ev.resleeve_requested.sleeve_id) orelse return;
-                const inc = sl.inc orelse return;
-                if (sl.lifecycle != .running or inc.g != g or inc.classified_exit != null) return;
+                const sl = self.core_state.sleeves.get(ev.resleeve_requested.sleeve_id) orelse return false;
+                const inc = sl.inc orelse return false;
+                if (sl.lifecycle != .running or inc.g != g or inc.classified_exit != null) return false;
             }
             if (ev == .launched) {
                 const sl = self.core_state.sleeves.get(ev.launched.sleeve_id) orelse return error.NotFound;
@@ -929,10 +933,14 @@ pub const Runtime = struct {
                 .event = ev,
             };
 
-            try apply.apply(self.gpa, &self.core_state, se, &intents);
+            changed = try apply.apply(self.gpa, &self.core_state, se, &intents);
+            if (!changed) return false;
             self.journal.append(se) catch |err| {
                 std.debug.panic("journal append failed at seq {d}: {s}", .{ seq, @errorName(err) });
             };
+            if (self.journal.should_checkpoint()) {
+                self.journal.checkpoint(&self.core_state) catch {};
+            }
         }
 
         for (intents.items) |it| {
@@ -949,6 +957,7 @@ pub const Runtime = struct {
             else => {},
         }
         self.publish_event_updates(ia, ev);
+        return true;
     }
 
     fn execute_intent(self: *Runtime, ia: std.mem.Allocator, it: intent.Intent) void {
@@ -1841,7 +1850,7 @@ pub const Runtime = struct {
                 return;
             };
             defer self.gpa.free(handoff.sid);
-            self.commit_with_handoff_generation(.{ .resleeve_requested = .{
+            _ = self.commit_with_handoff_generation(.{ .resleeve_requested = .{
                 .sleeve_id = handoff.sid,
                 .harness = handoff.harness,
                 .by = .system,
@@ -2017,7 +2026,7 @@ pub const Runtime = struct {
             var jit = self.core_state.jobs.iterator();
             while (jit.next()) |je| {
                 const j = je.value_ptr.*;
-                if (!j.state.is_terminal() and j.assigned_node != null) {
+                if (j.state.is_in_flight() and j.assigned_node != null) {
                     pairs.append(a, .{
                         .id = a.dupe(u8, j.id) catch continue,
                         .node_id = a.dupe(u8, j.assigned_node.?) catch continue,
@@ -2099,6 +2108,7 @@ pub const Runtime = struct {
                     self.meta_mu.unlock(self.io);
                 }
                 _ = self.fleet_srv.ack_job(a, pr.node_id, pr.id) catch {};
+                if (arts_list.items.len > 0) self.hub_home.prune_artifacts();
                 if (info.state == .cancelled) {
                     self.commit(.{ .job_cancelled = .{ .job_id = pr.id } }) catch {};
                 } else if (info.state == .interrupted) {
@@ -2193,10 +2203,17 @@ pub const Runtime = struct {
             .away => .away,
             .unknown => .unknown,
         };
-        self.commit(.{ .node_presence_updated = .{
+        const changed = self.commit_with_handoff_generation(.{ .node_presence_updated = .{
             .node_id = node_id,
             .presence = p,
-        } }) catch {};
+        } }, null) catch false;
+        if (!changed) {
+            var arena_st = std.heap.ArenaAllocator.init(self.gpa);
+            defer arena_st.deinit();
+            if (self.view_node(arena_st.allocator(), node_id) catch null) |nv| {
+                self.stream_hub.publish_raw(.{ .node = .{ .seq = 0, .node = nv } });
+            }
+        }
     }
 
     fn hook_disconnected(ctx: ?*anyopaque, node_id: []const u8, reason: []const u8) void {

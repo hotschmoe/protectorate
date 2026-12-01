@@ -287,7 +287,7 @@ pub const JobState = enum {
 
     pub fn is_terminal(self: JobState) bool {
         return switch (self) {
-            .succeeded, .failed, .cancelled, .abandoned => true,
+            .succeeded, .failed, .interrupted, .cancelled, .abandoned => true,
             else => false,
         };
     }

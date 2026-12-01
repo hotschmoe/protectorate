@@ -20,15 +20,27 @@ pub fn apply(
     st: *state.State,
     se: event.StampedEvent,
     intents: *std.ArrayList(intent.Intent),
-) ApplyError!void {
+) ApplyError!bool {
     if (se.seq != st.event_seq + 1) return error.NonMonotonicSeq;
-    const prev_seq = st.event_seq;
-    st.event_seq = se.seq;
-    errdefer st.event_seq = prev_seq;
-    const now = se.ts_ms;
+    const before_intents = intents.items.len;
+    const mutated = try apply_event(gpa, st, se.ts_ms, se.event, intents);
+    const changed = mutated or intents.items.len > before_intents;
+    if (changed) {
+        st.event_seq = se.seq;
+    }
+    return changed;
+}
+
+fn apply_event(
+    gpa: std.mem.Allocator,
+    st: *state.State,
+    now: i64,
+    ev: event.Event,
+    intents: *std.ArrayList(intent.Intent),
+) ApplyError!bool {
     const a = st.alloc();
 
-    switch (se.event) {
+    switch (ev) {
         .sleeve_created => |e| {
             if (st.sleeves.contains(e.sleeve_id)) return error.DuplicateId;
             if (!model.path_ok(e.path)) return error.InvalidState;
@@ -63,7 +75,7 @@ pub fn apply(
         },
         .provisioned => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            if (sl.lifecycle != .provisioning) return;
+            if (sl.lifecycle != .provisioning) return false;
             sl.branch = try st.dupe_opt(e.branch);
             sl.lifecycle = .stopped;
         },
@@ -82,7 +94,7 @@ pub fn apply(
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
             if (sl.lifecycle == .removed) return error.InvalidState;
             if (e.target_len == 0 or e.target_len > model.max_targets) return error.InvalidState;
-            if (sl.inc != null) return;
+            if (sl.inc != null) return false;
             if (st.active_claim_conflict(sl.id, sl.path, sl.layout) != null) return error.WorkspaceConflict;
             for (0..e.target_len) |i| sl.targets[i] = e.targets[i];
             sl.target_len = e.target_len;
@@ -146,8 +158,8 @@ pub fn apply(
         },
         .session_bound => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g) return false;
             inc.native_id = try st.dupe_str(e.native_id);
             if (inc.activity == .booting) {
                 inc.activity = .idle;
@@ -164,7 +176,7 @@ pub fn apply(
                         .code = "g12_envoy_mail_rate",
                         .text = "envoy mail rate limit reached; message dropped",
                     } });
-                    return;
+                    return true;
                 }
                 st.envoy_mail_win.push(now);
             }
@@ -192,15 +204,15 @@ pub fn apply(
         },
         .prompt_delivered => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g) return false;
             inc.last_event_ms = now;
             sl.oom_notice_pending = false;
         },
         .prompt_acked => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g) return false;
             inc.last_event_ms = now;
             if (!e.confirmed) {
                 if (inc.activity == .delivering) inc.activity = .idle;
@@ -215,8 +227,8 @@ pub fn apply(
         },
         .turn_started => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g) return false;
             if (inc.activity != .interrupting) inc.activity = .working;
             inc.turn += 1;
             inc.turn_started_ms = now;
@@ -233,8 +245,8 @@ pub fn apply(
         },
         .tool_activity => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g) return false;
             inc.last_event_ms = now;
             if (inc.last_tool_sig) |prev| {
                 if (std.mem.eql(u8, prev, e.tool_sig)) {
@@ -260,23 +272,23 @@ pub fn apply(
         },
         .compacted => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g) return false;
             inc.context_tokens = e.tokens_after;
             inc.last_event_ms = now;
         },
         .interrupted => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g or (inc.activity != .working and inc.activity != .delivering)) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g or (inc.activity != .working and inc.activity != .delivering)) return false;
             inc.activity = .interrupting;
             inc.stop_requested_ms = now;
             try intents.append(gpa, .{ .interrupt_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
         },
         .turn_settled => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g or inc.classified_exit != null) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g or inc.classified_exit != null) return false;
             inc.classified_exit = if (e.quota_handoff) |handoff| .{
                 .cause = handoff.cause,
                 .selection = if (handoff.selection) |selection| .{
@@ -329,7 +341,7 @@ pub fn apply(
                     } });
                 }
             }
-            if (exiting_after_interrupt or e.quota_handoff != null) return;
+            if (exiting_after_interrupt or e.quota_handoff != null) return true;
             if (sl.queued.items.len > 0) {
                 try maybe_deliver_next(gpa, st, sl, now, intents);
             } else if (sl.until_done_left > 0 and e.turn_end == .end_turn) {
@@ -350,7 +362,7 @@ pub fn apply(
         .stop_requested => |e| {
             _ = e.by;
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            if (sl.lifecycle == .stopped or sl.lifecycle == .removed) return;
+            if (sl.lifecycle == .stopped or sl.lifecycle == .removed) return false;
             sl.quota_launch = null;
             sl.lifecycle = .stopping;
             sl.queued.clearRetainingCapacity();
@@ -365,6 +377,7 @@ pub fn apply(
         },
         .stopped => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
+            if (sl.lifecycle == .stopped and sl.inc == null and sl.quota_launch == null and !sl.d9) return false;
             sl.quota_launch = null;
             sl.lifecycle = .stopped;
             sl.inc = null;
@@ -383,7 +396,7 @@ pub fn apply(
                 sl.park_reason = .resleeve_rate_exceeded;
                 sl.inc = null;
                 sl.d9 = false;
-                return;
+                return true;
             }
             sl.resleeve_win.push(now);
             sl.lifecycle = .resleeving;
@@ -422,8 +435,8 @@ pub fn apply(
         },
         .exit_classified => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            const inc = &(sl.inc orelse return);
-            if (inc.g != e.g or sl.lifecycle != .running or inc.classified_exit != null) return;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g or sl.lifecycle != .running or inc.classified_exit != null) return false;
             inc.classified_exit = .{ .cause = e.cause };
             inc.activity = .ended;
         },
@@ -435,11 +448,12 @@ pub fn apply(
                         sl.quota_launch = null;
                         sl.lifecycle = .parked;
                         sl.park_reason = .provision_failed;
+                        return true;
                     }
                 }
-                return;
+                return false;
             };
-            if (inc.g != e.g) return;
+            if (inc.g != e.g) return false;
             const pending_launch = inc.next_launch;
             sl.inc = null;
             sl.d9 = false;
@@ -447,7 +461,7 @@ pub fn apply(
 
             if (sl.lifecycle == .stopping) {
                 sl.lifecycle = .stopped;
-                return;
+                return true;
             }
             if (pending_launch) |nl| {
                 const ng = sl.next_g + 1;
@@ -461,12 +475,12 @@ pub fn apply(
                     .provider = nl.provider,
                     .effort = nl.effort,
                 } });
-                return;
+                return true;
             }
             const interrupt_exit = e.requested and inc.harness == .antigravity;
             if (!interrupt_exit and (e.requested or e.cause == .clean)) {
                 sl.lifecycle = .stopped;
-                return;
+                return true;
             }
 
             const quota_exit = !interrupt_exit and (e.cause == .quota_exhausted or e.cause == .auth_error);
@@ -488,7 +502,7 @@ pub fn apply(
                     if (now >= at and now -| at <= model.oom_window_ms) {
                         sl.lifecycle = .parked;
                         sl.park_reason = .oom_rate_exceeded;
-                        return;
+                        return true;
                     }
                 }
             } else if (!interrupt_exit) {
@@ -496,7 +510,7 @@ pub fn apply(
                 if (sl.strike_win.count_in_window(now, model.strike_window_ms) >= model.strike_limit) {
                     sl.lifecycle = .parked;
                     sl.park_reason = .strike_rate_exceeded;
-                    return;
+                    return true;
                 }
             }
             if (interrupt_exit or e.cause == .crash or e.cause == .oom or e.cause == .killed) {
@@ -514,11 +528,11 @@ pub fn apply(
                         .effort = inc.effort,
                         .resume_id = inc.native_id,
                     } });
-                    return;
+                    return true;
                 }
                 sl.lifecycle = .parked;
                 sl.park_reason = .resume_rate_exceeded;
-                return;
+                return true;
             }
             if (quota_exit) {
                 const target: ?model.Harness = if (selection) |s| s.harness else blk: {
@@ -534,7 +548,7 @@ pub fn apply(
                     if (sl.resleeve_win.count_in_window(now, model.resleeve_window_ms) > model.resleeve_limit) {
                         sl.lifecycle = .parked;
                         sl.park_reason = .resleeve_rate_exceeded;
-                        return;
+                        return true;
                     }
                     sl.lifecycle = .resleeving;
                     const ng = sl.next_g + 1;
@@ -550,7 +564,7 @@ pub fn apply(
                     if (selection != null) sl.quota_launch = launch;
                     try intents.append(gpa, .{ .write_brief = .{ .sleeve_id = sl.id, .path = sl.path, .g = ng, .cause = .quota } });
                     try intents.append(gpa, .{ .launch_incarnation = launch });
-                    return;
+                    return true;
                 }
                 sl.lifecycle = .parked;
                 sl.park_reason = .no_fallback_target;
@@ -558,6 +572,7 @@ pub fn apply(
         },
         .parked => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
+            if (sl.lifecycle == .parked and sl.park_reason == e.reason and sl.inc == null and sl.quota_launch == null and !sl.d9) return false;
             sl.quota_launch = null;
             sl.lifecycle = .parked;
             sl.park_reason = e.reason;
@@ -566,7 +581,7 @@ pub fn apply(
         },
         .removed => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            if (sl.lifecycle == .removed) return;
+            if (sl.lifecycle == .removed) return false;
             if (sl.parent_id) |pid| {
                 if (st.sleeves.getPtr(pid)) |parent| {
                     if (parent.children_active > 0) parent.children_active -= 1;
@@ -589,6 +604,7 @@ pub fn apply(
         },
         .drop_queued => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
+            if (sl.queued.items.len == 0) return false;
             sl.queued.clearRetainingCapacity();
         },
         .approval_requested => |e| {
@@ -622,7 +638,8 @@ pub fn apply(
                 if (sl.inc == null or sl.inc.?.g != app.g) {
                     app.state = .fenced;
                     app.decided_at_ms = now;
-                    return;
+                    st.prune_terminal_approvals();
+                    return true;
                 }
                 if (app.kind == .tool and sl.inc.?.activity == .blocked) sl.inc.?.activity = .working;
             }
@@ -636,10 +653,11 @@ pub fn apply(
                 .g = app.g,
                 .verdict = e.verdict,
             } });
+            st.prune_terminal_approvals();
         },
         .approval_expired => |e| {
             const app = st.approvals.getPtr(e.approval_id) orelse return error.NotFound;
-            if (app.state != .pending) return;
+            if (app.state != .pending) return false;
             app.state = .expired;
             app.decided_at_ms = now;
             if (st.sleeves.getPtr(app.sleeve_id)) |sl| {
@@ -654,6 +672,7 @@ pub fn apply(
                     }
                 }
             }
+            st.prune_terminal_approvals();
         },
         .node_registered => |e| {
             if (st.nodes.contains(e.node_id)) return error.DuplicateId;
@@ -677,30 +696,37 @@ pub fn apply(
             nd.arch = try st.dupe_str(e.arch);
             nd.version = try st.dupe_str(e.version);
             nd.last_seen_ms = now;
-            try dispatch_ready_jobs(gpa, st, now, intents);
+            _ = try dispatch_ready_jobs(gpa, st, now, intents);
         },
         .node_disconnected => |e| {
             _ = e.reason;
             const nd = st.nodes.getPtr(e.node_id) orelse return error.NotFound;
+            if (!nd.online) return false;
             nd.online = false;
         },
         .node_removed => |e| {
             const nd = st.nodes.getPtr(e.node_id) orelse return error.NotFound;
+            if (nd.removed and !nd.online) return false;
             nd.removed = true;
             nd.online = false;
         },
         .node_renamed => |e| {
             const nd = st.nodes.getPtr(e.node_id) orelse return error.NotFound;
+            if (std.mem.eql(u8, nd.name, e.name)) return false;
             nd.name = try st.dupe_str(e.name);
         },
         .node_jobs_updated => |e| {
             const nd = st.nodes.getPtr(e.node_id) orelse return error.NotFound;
+            const policy_changed = nd.jobs_policy != e.jobs;
             nd.jobs_policy = e.jobs;
-            try dispatch_ready_jobs(gpa, st, now, intents);
+            const dispatched = try dispatch_ready_jobs(gpa, st, now, intents);
+            return policy_changed or dispatched;
         },
         .node_presence_updated => |e| {
             const nd = st.nodes.getPtr(e.node_id) orelse return error.NotFound;
+            const presence_changed = nd.presence != e.presence;
             nd.presence = e.presence;
+            var cancelled_any = false;
             if (e.presence == .present) {
                 var jit = st.jobs.iterator();
                 while (jit.next()) |je| {
@@ -713,12 +739,14 @@ pub fn apply(
                         {
                             job.state = .cancelling;
                             job.state_at_ms = now;
+                            cancelled_any = true;
                             try intents.append(gpa, .{ .cancel_job = .{ .job_id = job.id, .node_id = nd.id } });
                         }
                     }
                 }
             }
-            try dispatch_ready_jobs(gpa, st, now, intents);
+            const dispatched = try dispatch_ready_jobs(gpa, st, now, intents);
+            return presence_changed or cancelled_any or dispatched;
         },
         .job_queued => |e| {
             if (st.jobs.contains(e.job_id)) return error.DuplicateId;
@@ -735,11 +763,11 @@ pub fn apply(
                 .queued_at_ms = now,
                 .state_at_ms = now,
             });
-            try dispatch_ready_jobs(gpa, st, now, intents);
+            _ = try dispatch_ready_jobs(gpa, st, now, intents);
         },
         .job_submitted => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             job.state = .running;
             job.assigned_node = try st.dupe_str(e.node_id);
             job.attempt = e.attempt;
@@ -747,7 +775,7 @@ pub fn apply(
         },
         .job_submit_uncertain => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             job.state = .submit_uncertain;
             job.assigned_node = try st.dupe_str(e.node_id);
             job.attempt = e.attempt;
@@ -755,21 +783,22 @@ pub fn apply(
         },
         .job_started => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             job.state = .running;
             job.attempt = e.attempt;
             job.state_at_ms = now;
         },
         .job_completed => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             job.state = if (e.exit_code == 0) .succeeded else .failed;
             job.exit_code = e.exit_code;
             job.state_at_ms = now;
+            st.prune_terminal_jobs();
         },
         .job_failed => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             job.state = .failed;
             job.err = try st.dupe_str(e.err);
             job.state_at_ms = now;
@@ -778,16 +807,18 @@ pub fn apply(
                     nd.excluded_until_ms = now + model.exclude_for_ms;
                 }
             }
+            st.prune_terminal_jobs();
         },
         .job_interrupted => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             job.state = .interrupted;
             job.state_at_ms = now;
+            st.prune_terminal_jobs();
         },
         .job_lost => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             job.state = .lost;
             job.lost_at_ms = now;
             job.state_at_ms = now;
@@ -795,30 +826,37 @@ pub fn apply(
         .job_cancel_requested => |e| {
             _ = e.by;
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             if (job.state == .queued) {
                 job.state = .cancelled;
                 job.state_at_ms = now;
+                st.prune_terminal_jobs();
             } else if (job.assigned_node) |nid| {
                 job.state = .cancelling;
                 job.state_at_ms = now;
                 try intents.append(gpa, .{ .cancel_job = .{ .job_id = job.id, .node_id = nid } });
+            } else {
+                return false;
             }
         },
         .job_cancelled => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
+            if (job.state == .cancelled) return false;
             job.state = .cancelled;
             job.state_at_ms = now;
+            st.prune_terminal_jobs();
         },
         .job_abandoned => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
+            if (job.state == .abandoned) return false;
             job.state = .abandoned;
             job.err = try st.dupe_str(e.reason);
             job.state_at_ms = now;
+            st.prune_terminal_jobs();
         },
         .job_verified => |e| {
             const job = st.jobs.getPtr(e.job_id) orelse return error.NotFound;
-            if (job.state.is_terminal()) return;
+            if (job.state.is_terminal()) return false;
             if (e.still_running) {
                 job.state = .running;
                 job.verify_probes = 0;
@@ -827,6 +865,7 @@ pub fn apply(
                 job.state = if (ec == 0) .succeeded else .failed;
                 job.exit_code = ec;
                 job.state_at_ms = now;
+                st.prune_terminal_jobs();
             } else {
                 job.state = .lost;
                 job.lost_at_ms = now;
@@ -847,21 +886,28 @@ pub fn apply(
         },
         .rollout_node_result => |e| {
             const ro = st.rollouts.getPtr(e.rollout_id) orelse return error.NotFound;
+            var updated = false;
             for (ro.nodes.items) |*n| {
                 if (std.mem.eql(u8, n.node_id, e.node_id)) {
                     n.done = true;
                     n.ok = e.ok;
                     n.detail = try st.dupe_str(e.detail);
+                    updated = true;
                     break;
                 }
             }
+            if (!updated) return false;
+            st.prune_terminal_rollouts();
         },
         .rollout_cancelled => |e| {
             const ro = st.rollouts.getPtr(e.rollout_id) orelse return error.NotFound;
+            if (ro.cancelled) return false;
             ro.cancelled = true;
+            st.prune_terminal_rollouts();
         },
-        .tick => try handle_tick(gpa, st, now, intents),
+        .tick => return try handle_tick(gpa, st, now, intents),
     }
+    return true;
 }
 
 fn handle_tick(
@@ -869,7 +915,8 @@ fn handle_tick(
     st: *state.State,
     now: i64,
     intents: *std.ArrayList(intent.Intent),
-) ApplyError!void {
+) ApplyError!bool {
+    var changed = false;
     var sit = st.sleeves.iterator();
     while (sit.next()) |e| {
         const sl = e.value_ptr;
@@ -877,15 +924,18 @@ fn handle_tick(
         if (inc.stop_requested_ms) |srm| {
             if (now - srm >= model.stop_grace_ms) {
                 inc.stop_requested_ms = null;
+                changed = true;
                 try intents.append(gpa, .{ .kill_incarnation = .{ .sleeve_id = sl.id, .g = inc.g, .recover = sl.lifecycle == .running and inc.activity == .interrupting } });
             }
         }
         if (sl.lifecycle == .running and inc.activity == .booting and now - inc.started_at_ms >= model.silent_ms) {
+            changed = true;
             try intents.append(gpa, .{ .kill_incarnation = .{ .sleeve_id = sl.id, .g = inc.g, .recover = true } });
             continue;
         }
         if (inc.activity == .working) {
             if (now - inc.last_event_ms >= model.silent_ms) {
+                changed = true;
                 try intents.append(gpa, .{ .emit_notice = .{
                     .sleeve_id = sl.id,
                     .code = "g5_silence_timeout",
@@ -896,6 +946,7 @@ fn handle_tick(
                 inc.stop_requested_ms = now;
             } else if (inc.turn_started_ms) |ts| {
                 if (now - ts >= model.turn_wallclock_ms) {
+                    changed = true;
                     try intents.append(gpa, .{ .emit_notice = .{
                         .sleeve_id = sl.id,
                         .code = "g7_wallclock_timeout",
@@ -909,12 +960,15 @@ fn handle_tick(
         }
     }
 
+    var approvals_expired = false;
     var ait = st.approvals.iterator();
     while (ait.next()) |e| {
         const app = e.value_ptr;
         if (app.state == .pending and now >= app.timeout_at_ms) {
             app.state = .expired;
             app.decided_at_ms = now;
+            approvals_expired = true;
+            changed = true;
             try intents.append(gpa, .{ .respond_approval = .{
                 .approval_id = app.id,
                 .sleeve_id = app.sleeve_id,
@@ -923,12 +977,15 @@ fn handle_tick(
             } });
         }
     }
+    if (approvals_expired) st.prune_terminal_approvals();
 
+    var jobs_abandoned = false;
     var jit = st.jobs.iterator();
     while (jit.next()) |e| {
         const job = e.value_ptr;
         if (job.state == .submitting or job.state == .submit_uncertain or job.state == .running) {
             if (now - job.state_at_ms >= model.job_lease_ms) {
+                changed = true;
                 if (job.verify_probes < model.max_verify and job.assigned_node != null) {
                     job.verify_probes += 1;
                     job.state_at_ms = now;
@@ -948,12 +1005,18 @@ fn handle_tick(
                 if (now - la >= model.lost_abandon_ms) {
                     job.state = .abandoned;
                     job.state_at_ms = now;
+                    jobs_abandoned = true;
+                    changed = true;
                 }
             }
         }
     }
+    if (jobs_abandoned) st.prune_terminal_jobs();
 
-    try dispatch_ready_jobs(gpa, st, now, intents);
+    if (try dispatch_ready_jobs(gpa, st, now, intents)) {
+        changed = true;
+    }
+    return changed;
 }
 
 fn fence_sleeve_approvals(st: *state.State, sleeve_id: []const u8, min_g: u64) void {
@@ -1019,17 +1082,23 @@ fn dispatch_ready_jobs(
     st: *state.State,
     now: i64,
     intents: *std.ArrayList(intent.Intent),
-) ApplyError!void {
+) ApplyError!bool {
     var job_keys: std.ArrayList([]const u8) = .empty;
     defer job_keys.deinit(gpa);
-    var jit = st.jobs.keyIterator();
-    while (jit.next()) |kp| try job_keys.append(gpa, kp.*);
+    var jit = st.jobs.iterator();
+    while (jit.next()) |je| {
+        if (je.value_ptr.state == .queued) {
+            try job_keys.append(gpa, je.key_ptr.*);
+        }
+    }
+    if (job_keys.items.len == 0) return false;
     std.mem.sort([]const u8, job_keys.items, {}, struct {
         fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
     }.less);
 
+    var dispatched = false;
     for (job_keys.items) |jid| {
         const job = st.jobs.getPtr(jid).?;
         if (job.state != .queued) continue;
@@ -1058,7 +1127,9 @@ fn dispatch_ready_jobs(
             job.assigned_node = nd.id;
             job.attempt += 1;
             job.state_at_ms = now;
+            dispatched = true;
             try intents.append(gpa, .{ .dispatch_job = .{ .job_id = job.id, .node_id = nd.id } });
         }
     }
+    return dispatched;
 }

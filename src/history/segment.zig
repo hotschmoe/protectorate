@@ -439,6 +439,12 @@ pub fn walk_postings(
     return hits.toOwnedSlice(gpa);
 }
 
+pub fn peek_doc_count(hdr: *const [seg_header_len]u8) !u32 {
+    if (!std.mem.eql(u8, hdr[0..8], seg_magic)) return error.CorruptSegment;
+    if (std.mem.readInt(u32, hdr[8..12], .little) != seg_version) return error.CorruptSegment;
+    return std.mem.readInt(u32, hdr[16..20], .little);
+}
+
 pub fn decode_segment(gpa: std.mem.Allocator, b: []const u8) !Segment {
     if (b.len < seg_header_len + seg_footer_len) return error.CorruptSegment;
     const body = b.len - seg_footer_len;
@@ -668,7 +674,7 @@ pub fn parse_query_terms(arena: std.mem.Allocator, text: []const u8, mode: Query
     return out.items;
 }
 
-fn pass_filters(seg: *const Segment, m: SegMeta, f: Filters) bool {
+pub fn pass_filters(seg: *const Segment, m: SegMeta, f: Filters) bool {
     if (f.sleeves.len > 0) {
         const s_sym = m.sleeve_sym orelse return false;
         const sl_name = seg.sym(s_sym);
@@ -706,9 +712,9 @@ fn pass_filters(seg: *const Segment, m: SegMeta, f: Filters) bool {
     return true;
 }
 
-const DocTf = struct { doc_idx: u32, tf: u32 };
+pub const DocTf = struct { doc_idx: u32, tf: u32 };
 
-fn match_qterm_in_seg(
+pub fn match_qterm_in_seg(
     arena: std.mem.Allocator,
     seg: *const Segment,
     qterm: []const []const u8,
