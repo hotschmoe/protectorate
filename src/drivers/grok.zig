@@ -36,10 +36,12 @@ pub const Grok = struct {
     }
 
     pub fn start(self: *Grok, out: *proto.Out) !void {
+        // Explicit non-tuple struct so std.json serializes `{}` rather than `[]`.
+        const EmptyObj = struct {};
         try self.call("initialize", .{
             .protocolVersion = @as(u32, 1),
-            .clientCapabilities = .{},
-            .clientInfo = .{ .name = "protectorate", .version = "0.7.0" },
+            .clientCapabilities = EmptyObj{},
+            .clientInfo = .{ .name = "protectorate", .version = "0.8.0" },
         }, .initialize, out);
     }
 

@@ -777,6 +777,8 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         var gr = drv_grok.Grok{ .cwd = "/tmp/ws" };
         var out = drv_proto.Out.init(a, 4);
         try gr.start(&out);
+        tiger.assert(out.writes.items.len == 1);
+        tiger.assert(std.mem.indexOf(u8, out.writes.items[0].json_line, "\"clientCapabilities\":{}") != null);
         try gr.on_line(a, "{\"id\":1,\"result\":{}}", &out);
         try gr.on_line(a, "{\"id\":2,\"result\":{\"sessionId\":\"gs-1\"}}", &out);
 
