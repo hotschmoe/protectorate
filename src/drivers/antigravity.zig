@@ -163,7 +163,7 @@ pub const Antigravity = struct {
             }
             if (json_util.value_str(su, "text_delta")) |td| {
                 if (td.len > 0) {
-                    const key = try std.fmt.allocPrint(out.alloc, "agy-step-{d}-{d}", .{ self.turn_counter, step_idx });
+                    const key = try std.fmt.allocPrint(out.event_alloc, "agy-step-{d}-{d}", .{ self.turn_counter, step_idx });
                     try out.delta(reasoning, key, td);
                     if (!reasoning) self.turn_emitted_text = true;
                 }
@@ -186,9 +186,9 @@ pub const Antigravity = struct {
                 try self.emitted_tools.put(out.alloc, step_idx, {});
                 try out.tool_call(tid, tool_kind(tname), tname, params);
                 if (edit_path(tname, params)) |ep| {
-                    var fd = try out.alloc.alloc(proto.FileDelta, 1);
-                    fd[0] = .{ .path = try out.alloc.dupe(u8, ep), .op = "edit" };
-                    try out.emit(.{ .file_change = .{ .tool_id = try out.alloc.dupe(u8, tid), .files = fd } });
+                    var fd = try out.event_alloc.alloc(proto.FileDelta, 1);
+                    fd[0] = .{ .path = try out.event_alloc.dupe(u8, ep), .op = "edit" };
+                    try out.emit(.{ .file_change = .{ .tool_id = try out.event_alloc.dupe(u8, tid), .files = fd } });
                 }
             }
 
@@ -199,14 +199,14 @@ pub const Antigravity = struct {
                     (json_util.value_str(err_obj.?, "message") orelse json_util.value_str(tinfo, "output") orelse "tool error")
                 else
                     (json_util.value_str(tinfo, "output") orelse "");
-                const bo = try proto.bounded_output(out.alloc, raw_out);
+                const bo = try proto.bounded_output(out.event_alloc, raw_out);
                 const dur_ms: ?u64 = if (json_util.value_f64(su, "duration_seconds")) |ds|
                     if (ds >= 0.0) @as(u64, @intFromFloat(ds * 1000.0)) else null
                 else
                     null;
 
                 try out.emit(.{ .tool_result = .{
-                    .id = try out.alloc.dupe(u8, tid),
+                    .id = try out.event_alloc.dupe(u8, tid),
                     .status = if (has_err) .failed else .completed,
                     .output = bo.text,
                     .truncated = bo.truncated,
@@ -227,7 +227,7 @@ pub const Antigravity = struct {
         if (!self.turn_emitted_text) {
             if (json_util.value_str(res, "response")) |resp_txt| {
                 if (resp_txt.len > 0) {
-                    const rkey = try std.fmt.allocPrint(out.alloc, "agy-res-{d}", .{self.turn_counter});
+                    const rkey = try std.fmt.allocPrint(out.event_alloc, "agy-res-{d}", .{self.turn_counter});
                     try out.finish_text(false, rkey, resp_txt);
                     self.turn_emitted_text = true;
                 }

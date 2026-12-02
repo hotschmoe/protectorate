@@ -121,6 +121,7 @@ const DriverHandle = struct {
     unknown_tool_calls: u64 = 0,
     harness: model.Harness,
     memory_max_bytes: ?u64 = null,
+    context_window: std.atomic.Value(u64) = .init(0),
     oom_notice_pending: bool = false,
     include_env_context: bool = false,
     startup_context_pending: std.atomic.Value(bool) = .init(false),
@@ -1633,6 +1634,9 @@ pub const Runtime = struct {
 
         switch (ev.entry) {
             .session_info => |si| {
+                if (si.context_window) |cw| {
+                    if (cw > 0) dh.context_window.store(cw, .release);
+                }
                 const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
                     .session_info = .{
                         .harness = map_proto_harness(si.harness),
@@ -1674,25 +1678,59 @@ pub const Runtime = struct {
                 if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
             },
             .assistant_text => |at| {
-                if (!at.delta) {
-                    if (model.DeclaredStatus.parse_from_text(at.text)) |ds| {
-                        dh.turn_status = ds;
-                    }
-                }
-                const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
+                const entry: schema.Entry = .{
                     .assistant_text = .{
                         .id = at.id,
                         .text = at.text,
                         .delta = at.delta,
                     },
-                }) catch null;
-                if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
+                };
+                if (at.delta) {
+                    // Stream deltas live at the seq of the closing non-delta block without writing
+                    // thousands of single-token fragments to disk.
+                    if (self.transcripts.peek_seq(dh.sleeve_id)) |seq| {
+                        self.stream_hub.publish_raw(.{ .entry = .{
+                            .seq = 0,
+                            .sleeve_id = dh.sleeve_id,
+                            .entry = .{
+                                .seq = seq,
+                                .g = dh.g,
+                                .turn = dh.turn_id,
+                                .at_ms = .{ .ms = ev.time_ms },
+                                .entry = entry,
+                            },
+                        } });
+                    } else |_| {}
+                } else {
+                    if (model.DeclaredStatus.parse_from_text(at.text)) |ds| {
+                        dh.turn_status = ds;
+                    }
+                    const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, entry) catch null;
+                    if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
+                }
             },
             .reasoning => |rs| {
-                const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
+                const entry: schema.Entry = .{
                     .reasoning = .{ .id = rs.id, .text = rs.text, .delta = rs.delta },
-                }) catch null;
-                if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
+                };
+                if (rs.delta) {
+                    if (self.transcripts.peek_seq(dh.sleeve_id)) |seq| {
+                        self.stream_hub.publish_raw(.{ .entry = .{
+                            .seq = 0,
+                            .sleeve_id = dh.sleeve_id,
+                            .entry = .{
+                                .seq = seq,
+                                .g = dh.g,
+                                .turn = dh.turn_id,
+                                .at_ms = .{ .ms = ev.time_ms },
+                                .entry = entry,
+                            },
+                        } });
+                    } else |_| {}
+                } else {
+                    const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, entry) catch null;
+                    if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
+                }
             },
             .tool_call => |tc| {
                 var input_arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -2614,19 +2652,28 @@ pub const Runtime = struct {
         return null;
     }
 
+    const LiveIncMeta = struct {
+        memory_max_bytes: ?u64 = null,
+        context_window: u64 = 0,
+    };
+
     pub fn view_sleeve(self: *Runtime, arena: std.mem.Allocator, sleeve_id: []const u8) !?schema.Sleeve {
         self.state_mu.lockUncancelable(self.io);
         defer self.state_mu.unlock(self.io);
         const sl = self.core_state.sleeves.get(sleeve_id) orelse return null;
-        return try sleeve_to_schema(arena, sl, self.sleeve_memory_limit(sl));
+        return try sleeve_to_schema(arena, sl, self.sleeve_live_meta(sl));
     }
 
-    fn sleeve_memory_limit(self: *Runtime, sl: state.SleeveState) ?u64 {
-        const inc = sl.inc orelse return null;
+    fn sleeve_live_meta(self: *Runtime, sl: state.SleeveState) LiveIncMeta {
+        const inc = sl.inc orelse return .{};
         self.meta_mu.lockUncancelable(self.io);
         defer self.meta_mu.unlock(self.io);
-        const dh = self.sessions.get(sl.id) orelse return null;
-        return if (dh.g == inc.g) dh.memory_max_bytes else null;
+        const dh = self.sessions.get(sl.id) orelse return .{};
+        if (dh.g != inc.g) return .{};
+        return .{
+            .memory_max_bytes = dh.memory_max_bytes,
+            .context_window = dh.context_window.load(.acquire),
+        };
     }
 
     pub fn view_state(self: *Runtime, arena: std.mem.Allocator) !schema.HubState {
@@ -2644,7 +2691,7 @@ pub const Runtime = struct {
             while (sit.next()) |e| {
                 if (e.value_ptr.lifecycle == .removed) continue;
                 const sl = e.value_ptr.*;
-                try sleeves_list.append(arena, try sleeve_to_schema(arena, sl, self.sleeve_memory_limit(sl)));
+                try sleeves_list.append(arena, try sleeve_to_schema(arena, sl, self.sleeve_live_meta(sl)));
             }
             var ait = self.core_state.approvals.iterator();
             while (ait.next()) |e| {
@@ -3504,7 +3551,7 @@ fn map_tool_kind(t: d_proto.ToolKind) schema.ToolKind {
     };
 }
 
-fn sleeve_to_schema(arena: std.mem.Allocator, sl: state.SleeveState, memory_max_bytes: ?u64) !schema.Sleeve {
+fn sleeve_to_schema(arena: std.mem.Allocator, sl: state.SleeveState, live: Runtime.LiveIncMeta) !schema.Sleeve {
     var targets = try arena.alloc(schema.Harness, sl.target_len);
     for (0..sl.target_len) |i| targets[i] = model_to_schema_harness(sl.targets[i]);
 
@@ -3545,8 +3592,8 @@ fn sleeve_to_schema(arena: std.mem.Allocator, sl: state.SleeveState, memory_max_
         .started_at_ms = .{ .ms = inc.started_at_ms },
         .turn = inc.turn,
         .context_tokens = inc.context_tokens,
-        .context_window = inc.context_window,
-        .memory_max_bytes = memory_max_bytes,
+        .context_window = if (inc.context_window > 0) inc.context_window else live.context_window,
+        .memory_max_bytes = live.memory_max_bytes,
     } else null;
 
     return .{

@@ -758,7 +758,24 @@ fn cmd_sleeve_wait(
         .timeout_ms = timeout_ms,
         .after_seq = after_seq,
     });
-    return call_and_render(arena, io, cl, "Wait", req, json_out, render.print_wait_result);
+    const res = cl.call_raw(arena, "Wait", req) catch |err| {
+        try render.print_out(io, "error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    if (res.status >= 300) {
+        try render.print_error_or_raw(arena, io, res.status, res.body, json_out);
+        return 1;
+    }
+    const wr = schema.decode_arena(schema.WaitResult, arena, res.body) catch {
+        try render.print_out(io, "{s}\n", .{res.body});
+        return 1;
+    };
+    if (json_out) {
+        try render.print_out(io, "{s}\n", .{res.body});
+    } else {
+        try render.print_wait_result(arena, io, res.body);
+    }
+    return if (wr.reached) 0 else 6;
 }
 
 fn cmd_sleeve_attach(
@@ -1180,7 +1197,24 @@ fn cmd_envoy(
             }
         }
         const body = try schema.encode_alloc(arena, req);
-        return call_and_render(arena, io, cl, "EnvoyWait", body, json_out, render.print_envoy_reply);
+        const res = cl.call_raw(arena, "EnvoyWait", body) catch |err| {
+            try render.print_out(io, "error: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        if (res.status >= 300) {
+            try render.print_error_or_raw(arena, io, res.status, res.body, json_out);
+            return 1;
+        }
+        const er = schema.decode_arena(schema.EnvoyReply, arena, res.body) catch {
+            try render.print_out(io, "{s}\n", .{res.body});
+            return 1;
+        };
+        if (json_out) {
+            try render.print_out(io, "{s}\n", .{res.body});
+        } else {
+            try render.print_envoy_reply(arena, io, res.body);
+        }
+        return if (er.settled) 0 else 6;
     }
     if (std.mem.eql(u8, act, "read")) {
         var req = schema.EnvoyReadRequest{};

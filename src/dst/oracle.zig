@@ -837,6 +837,54 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
             try pi2.on_line(a, line, &out);
             try ag2.on_line(a, line, &out);
         }
+
+        // 4b. Split-allocator streaming memory bound & immediate session_info.context_window.
+        var state_arena = std.heap.ArenaAllocator.init(gpa);
+        defer state_arena.deinit();
+        var line_arena = std.heap.ArenaAllocator.init(gpa);
+        defer line_arena.deinit();
+        var split_out = drv_proto.Out.init_split(state_arena.allocator(), gpa, 1);
+        defer split_out.deinit();
+        var pi_stream = drv_pi.Pi{ .session_id = "pi-stream" };
+        split_out.event_alloc = line_arena.allocator();
+        try pi_stream.start(&split_out);
+        split_out.writes.clearRetainingCapacity();
+        split_out.events.clearRetainingCapacity();
+        _ = line_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+
+        split_out.event_alloc = line_arena.allocator();
+        try pi_stream.on_line(
+            line_arena.allocator(),
+            "{\"type\":\"response\",\"id\":\"pi-1\",\"success\":true,\"data\":{\"sessionId\":\"pi-stream-1\",\"model\":{\"id\":\"hotschmoe-dd\",\"provider\":\"hotschmoe-local\",\"contextWindow\":200000}}}",
+            &split_out,
+        );
+        var saw_pi_cw = false;
+        for (split_out.events.items) |ev| {
+            if (ev.entry == .session_info and ev.entry.session_info.context_window == 200_000) saw_pi_cw = true;
+        }
+        tiger.assert(saw_pi_cw);
+        split_out.events.clearRetainingCapacity();
+        _ = line_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+
+        const base_state_cap = state_arena.queryCapacity();
+        var pad: [2048]u8 = @splat('x');
+        const big_delta = try std.fmt.allocPrint(
+            a,
+            "{{\"type\":\"message_update\",\"message\":{{\"role\":\"assistant\",\"pad\":\"{s}\"}},\"assistantMessageEvent\":{{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"tok \"}}}}",
+            .{pad[0..]},
+        );
+        for (0..2000) |_| {
+            split_out.event_alloc = line_arena.allocator();
+            try pi_stream.on_line(line_arena.allocator(), big_delta, &split_out);
+            tiger.assert(split_out.events.items.len == 1);
+            split_out.events.clearRetainingCapacity();
+            _ = line_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        }
+        split_out.event_alloc = line_arena.allocator();
+        try pi_stream.on_line(line_arena.allocator(), "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\"}}", &split_out);
+        tiger.assert(split_out.open == null);
+        tiger.assert(state_arena.queryCapacity() == base_state_cap);
+        split_out.events.clearRetainingCapacity();
     }
 
     // 5. Antigravity stream-json argv, multi-turn cumulative usage deltas, tools, and errors.

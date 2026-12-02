@@ -62,7 +62,7 @@ pub const Pi = struct {
         const id = try std.fmt.allocPrint(out.alloc, "pi-{d}", .{self.next_id});
         self.next_id += 1;
         try self.pending_rpc.put(out.alloc, id, kind);
-        var buf: std.Io.Writer.Allocating = .init(out.alloc);
+        var buf: std.Io.Writer.Allocating = .init(out.event_alloc);
         var jw: std.json.Stringify = .{ .writer = &buf.writer };
         try jw.beginObject();
         try jw.objectField("id");
@@ -129,17 +129,17 @@ pub const Pi = struct {
             try out.tool_call(id, tool_kind(name), name, args);
             if (std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "write")) {
                 if (json_util.value_str(args, "path")) |path| {
-                    var fd = try out.alloc.alloc(proto.FileDelta, 1);
-                    fd[0] = .{ .path = try out.alloc.dupe(u8, path), .op = try out.alloc.dupe(u8, name) };
-                    try out.emit(.{ .file_change = .{ .tool_id = try out.alloc.dupe(u8, id), .files = fd } });
+                    var fd = try out.event_alloc.alloc(proto.FileDelta, 1);
+                    fd[0] = .{ .path = try out.event_alloc.dupe(u8, path), .op = try out.event_alloc.dupe(u8, name) };
+                    try out.emit(.{ .file_change = .{ .tool_id = try out.event_alloc.dupe(u8, id), .files = fd } });
                 }
             }
         } else if (std.mem.eql(u8, kind, "tool_execution_end")) {
             const res = json_util.value_get(msg, "result") orelse .null;
             const txt = try proto.content_text_alloc(arena, json_util.value_get(res, "content") orelse .null);
-            const bo = try proto.bounded_output(out.alloc, txt);
+            const bo = try proto.bounded_output(out.event_alloc, txt);
             try out.emit(.{ .tool_result = .{
-                .id = try out.alloc.dupe(u8, json_util.value_str(msg, "toolCallId") orelse ""),
+                .id = try out.event_alloc.dupe(u8, json_util.value_str(msg, "toolCallId") orelse ""),
                 .status = if (json_util.value_bool(msg, "isError") == true) .failed else .completed,
                 .output = bo.text,
                 .truncated = bo.truncated,
@@ -218,7 +218,8 @@ pub const Pi = struct {
                     .native_id = self.session_id,
                     .model = if (model_id) |mid| try out.alloc.dupe(u8, mid) else self.model,
                     .provider = if (prov) |pv| try out.alloc.dupe(u8, pv) else self.provider,
-                    .effort = if (json_util.value_nonempty_str(data, "thinkingLevel")) |level| try out.alloc.dupe(u8, level) else null,
+                    .effort = if (json_util.value_nonempty_str(data, "thinkingLevel")) |level| try out.event_alloc.dupe(u8, level) else null,
+                    .context_window = self.context_window,
                 } });
             },
             .prompt => |req_id| {
@@ -227,7 +228,7 @@ pub const Pi = struct {
                     try out.emit(.{ .prompt_ack = .{
                         .request_id = req_id,
                         .ack = .rejected,
-                        .detail = try out.alloc.dupe(u8, err_msg),
+                        .detail = try out.event_alloc.dupe(u8, err_msg),
                     } });
                 } else {
                     if (self.turn) |*t| t.answered = true;
@@ -244,7 +245,7 @@ pub const Pi = struct {
                     .request_id = s.req_id,
                     .ack = if (ok) .confirmed else .rejected,
                     .native_turn_id = if (ok) s.native_id else null,
-                    .detail = if (ok) null else try out.alloc.dupe(u8, err_msg),
+                    .detail = if (ok) null else try out.event_alloc.dupe(u8, err_msg),
                 } });
             },
             .abort => {},
@@ -259,7 +260,7 @@ pub const Pi = struct {
         const etype = json_util.value_str(ev, "type") orelse return;
         const delta = json_util.value_str(ev, "delta") orelse "";
         const idx = json_util.value_u64(ev, "contentIndex") orelse 0;
-        const key = try std.fmt.allocPrint(out.alloc, "pi-{d}-{d}", .{ self.msg_n, idx });
+        const key = try std.fmt.allocPrint(out.event_alloc, "pi-{d}-{d}", .{ self.msg_n, idx });
         if (std.mem.eql(u8, etype, "text_delta")) {
             try out.delta(false, key, delta);
         } else if (std.mem.eql(u8, etype, "thinking_delta")) {

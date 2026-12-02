@@ -83,6 +83,7 @@ pub const Grok = struct {
             .effort = self.effective_effort,
             .effort_notice = effort_notice,
             .cwd = self.cwd,
+            .context_window = self.context_window,
         } });
     }
 
@@ -274,7 +275,7 @@ pub const Grok = struct {
             self.ack(out);
             const content = json_util.value_get(u, "content") orelse .null;
             const txt = json_util.value_str(content, "text") orelse "";
-            const key = try std.fmt.allocPrint(out.alloc, "grok-{d}-{d}", .{ self.turns, self.segment });
+            const key = try std.fmt.allocPrint(out.event_alloc, "grok-{d}-{d}", .{ self.turns, self.segment });
             try out.delta(std.mem.eql(u8, kind, "agent_thought_chunk"), key, txt);
         } else if (std.mem.eql(u8, kind, "tool_call")) {
             self.ack(out);
@@ -311,9 +312,9 @@ pub const Grok = struct {
                     }
                 }
                 const raw_res = out_txt orelse json_util.value_str(u, "title") orelse st;
-                const bo = try proto.bounded_output(out.alloc, raw_res);
+                const bo = try proto.bounded_output(out.event_alloc, raw_res);
                 try out.emit(.{ .tool_result = .{
-                    .id = try out.alloc.dupe(u8, id),
+                    .id = try out.event_alloc.dupe(u8, id),
                     .status = status,
                     .output = bo.text,
                     .truncated = bo.truncated,

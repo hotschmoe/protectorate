@@ -83,7 +83,8 @@ pub const Session = struct {
         };
         errdefer self.driver_arena.deinit();
         const a = self.driver_arena.allocator();
-        self.out = proto.Out.init(a, cfg.g);
+        self.out = proto.Out.init_split(a, gpa, cfg.g);
+        errdefer self.out.deinit();
 
         const s_spec: proto.SpawnSpec = .{
             .harness = cfg.harness,
@@ -202,9 +203,14 @@ pub const Session = struct {
     }
 
     fn start_protocol(self: *Session) !void {
+        var call_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer call_arena.deinit();
+        const ev_alloc = call_arena.allocator();
         const evs = blk: {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
+            self.out.event_alloc = ev_alloc;
+            defer self.out.event_alloc = self.driver_arena.allocator();
             switch (self.impl) {
                 .claude => |*c| try c.start(&self.out),
                 .codex => |*c| try c.start(&self.out),
@@ -212,9 +218,8 @@ pub const Session = struct {
                 .pi => |*p| try p.start(&self.out),
                 .antigravity => |*ag| try ag.start(&self.out),
             }
-            break :blk try self.take_pending_locked();
+            break :blk try self.take_pending_locked(ev_alloc);
         };
-        defer self.gpa.free(evs);
         for (evs) |ev| self.on_event(self.ctx, ev);
     }
 
@@ -230,18 +235,23 @@ pub const Session = struct {
         self.out.writes.clearRetainingCapacity();
     }
 
-    fn take_pending_locked(self: *Session) ![]proto.DriverEvent {
+    fn take_pending_locked(self: *Session, event_alloc: std.mem.Allocator) ![]proto.DriverEvent {
         try self.write_stdin_locked();
-        const items = try self.gpa.dupe(proto.DriverEvent, self.out.events.items);
+        const items = try event_alloc.dupe(proto.DriverEvent, self.out.events.items);
         self.out.events.clearRetainingCapacity();
         return items;
     }
 
     pub fn send_user(self: *Session, request_id: []const u8, text: []const u8, steer: ?[]const u8) !void {
+        var call_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer call_arena.deinit();
+        const ev_alloc = call_arena.allocator();
         const evs = blk: {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             self.out.now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+            self.out.event_alloc = ev_alloc;
+            defer self.out.event_alloc = self.driver_arena.allocator();
             switch (self.impl) {
                 .claude => |*c| try c.send_user(request_id, text, steer, &self.out),
                 .codex => |*c| try c.send_user(request_id, text, steer, &self.out),
@@ -249,17 +259,21 @@ pub const Session = struct {
                 .pi => |*p| try p.send_user(request_id, text, steer, &self.out),
                 .antigravity => |*ag| try ag.send_user(request_id, text, steer, &self.out),
             }
-            break :blk try self.take_pending_locked();
+            break :blk try self.take_pending_locked(ev_alloc);
         };
-        defer self.gpa.free(evs);
         for (evs) |ev| self.on_event(self.ctx, ev);
     }
 
     pub fn interrupt(self: *Session) !void {
+        var call_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer call_arena.deinit();
+        const ev_alloc = call_arena.allocator();
         const evs = blk: {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             self.out.now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+            self.out.event_alloc = ev_alloc;
+            defer self.out.event_alloc = self.driver_arena.allocator();
             switch (self.impl) {
                 .claude => |*c| try c.interrupt(&self.out),
                 .codex => |*c| try c.interrupt(&self.out),
@@ -275,17 +289,21 @@ pub const Session = struct {
                     }
                 },
             }
-            break :blk try self.take_pending_locked();
+            break :blk try self.take_pending_locked(ev_alloc);
         };
-        defer self.gpa.free(evs);
         for (evs) |ev| self.on_event(self.ctx, ev);
     }
 
     pub fn respond_approval(self: *Session, id: []const u8, decision: proto.Decision) !void {
+        var call_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer call_arena.deinit();
+        const ev_alloc = call_arena.allocator();
         const evs = blk: {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             self.out.now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+            self.out.event_alloc = ev_alloc;
+            defer self.out.event_alloc = self.driver_arena.allocator();
             switch (self.impl) {
                 .claude => |*c| try c.respond_approval(id, decision, &self.out),
                 .codex => |*c| try c.respond_approval(id, decision, &self.out),
@@ -293,25 +311,28 @@ pub const Session = struct {
                 .pi => |*p| try p.respond_approval(id, decision, &self.out),
                 .antigravity => |*ag| try ag.respond_approval(id, decision, &self.out),
             }
-            break :blk try self.take_pending_locked();
+            break :blk try self.take_pending_locked(ev_alloc);
         };
-        defer self.gpa.free(evs);
         for (evs) |ev| self.on_event(self.ctx, ev);
     }
 
     pub fn compact(self: *Session) !void {
+        var call_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer call_arena.deinit();
+        const ev_alloc = call_arena.allocator();
         const evs = blk: {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             self.out.now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+            self.out.event_alloc = ev_alloc;
+            defer self.out.event_alloc = self.driver_arena.allocator();
             switch (self.impl) {
                 .claude => |*c| try c.compact(&self.out),
                 .pi => |*p| try p.compact(&self.out),
                 .codex, .grok, .antigravity => return error.Unsupported,
             }
-            break :blk try self.take_pending_locked();
+            break :blk try self.take_pending_locked(ev_alloc);
         };
-        defer self.gpa.free(evs);
         for (evs) |ev| self.on_event(self.ctx, ev);
     }
 
@@ -327,6 +348,7 @@ pub const Session = struct {
 
         if (self.stdout_thread) |t| t.join();
         if (self.stderr_thread) |t| t.join();
+        self.out.deinit();
         self.driver_arena.deinit();
         self.gpa.destroy(self);
     }
@@ -372,6 +394,8 @@ pub const Session = struct {
         var r = stdout_f.reader(self.io, &rbuf);
         var line_aw: std.Io.Writer.Allocating = .init(self.gpa);
         defer line_aw.deinit();
+        var line_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer line_arena.deinit();
 
         var failed = false;
         while (!self.stopping.load(.acquire)) {
@@ -393,11 +417,9 @@ pub const Session = struct {
             };
             const line = std.mem.trim(u8, line_aw.written(), "\r");
             if (line.len > 0) {
-                const evs = self.process_line(line) catch &.{};
-                if (evs.len > 0) {
-                    defer self.gpa.free(evs);
-                    for (evs) |ev| self.on_event(self.ctx, ev);
-                }
+                const evs = self.process_line(line_arena.allocator(), line) catch &.{};
+                for (evs) |ev| self.on_event(self.ctx, ev);
+                _ = line_arena.reset(.{ .retain_with_limit = 256 * 1024 });
                 self.mu.lockUncancelable(self.io);
                 failed = self.out.refused;
                 self.mu.unlock(self.io);
@@ -425,19 +447,20 @@ pub const Session = struct {
         }
     }
 
-    fn process_line(self: *Session, line: []const u8) ![]proto.DriverEvent {
+    fn process_line(self: *Session, line_arena: std.mem.Allocator, line: []const u8) ![]proto.DriverEvent {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.out.now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        const a = self.driver_arena.allocator();
+        self.out.event_alloc = line_arena;
+        defer self.out.event_alloc = self.driver_arena.allocator();
         switch (self.impl) {
-            .claude => |*c| try c.on_line(a, line, &self.out),
-            .codex => |*c| try c.on_line(a, line, &self.out),
-            .grok => |*g| try g.on_line(a, line, &self.out),
-            .pi => |*p| try p.on_line(a, line, &self.out),
-            .antigravity => |*ag| try ag.on_line(a, line, &self.out),
+            .claude => |*c| try c.on_line(line_arena, line, &self.out),
+            .codex => |*c| try c.on_line(line_arena, line, &self.out),
+            .grok => |*g| try g.on_line(line_arena, line, &self.out),
+            .pi => |*p| try p.on_line(line_arena, line, &self.out),
+            .antigravity => |*ag| try ag.on_line(line_arena, line, &self.out),
         }
-        return self.take_pending_locked();
+        return self.take_pending_locked(line_arena);
     }
 
     fn stderr_loop(self: *Session, stderr_f: std.Io.File) void {

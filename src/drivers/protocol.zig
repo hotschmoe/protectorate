@@ -104,6 +104,7 @@ pub const DriverEntry = union(enum) {
         effort: ?[]const u8 = null,
         effort_notice: ?[]const u8 = null,
         cwd: ?[]const u8 = null,
+        context_window: ?u64 = null,
     },
     user_message: struct {
         request_id: []const u8,
@@ -236,32 +237,55 @@ pub const Out = struct {
     events: std.ArrayList(DriverEvent) = .empty,
     writes: std.ArrayList(WriteLine) = .empty,
     seen_notes: std.StringHashMapUnmanaged(void) = .empty,
+    /// Session-lifetime allocator for small persistent driver state (session_id, model, pending RPC maps).
     alloc: std.mem.Allocator,
+    /// Ephemeral per-line/per-call allocator for emitted event payloads and outbound JSON lines.
+    event_alloc: std.mem.Allocator,
+    /// General-purpose allocator for reusable containers (`events`, `writes`) and `OpenText` buffers freed on flush.
+    open_alloc: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator, g: u64) Out {
-        return .{ .g = g, .alloc = alloc };
+        return .{ .g = g, .alloc = alloc, .event_alloc = alloc, .open_alloc = alloc };
+    }
+
+    pub fn init_split(state_alloc: std.mem.Allocator, open_alloc: std.mem.Allocator, g: u64) Out {
+        return .{ .g = g, .alloc = state_alloc, .event_alloc = state_alloc, .open_alloc = open_alloc };
+    }
+
+    pub fn deinit(self: *Out) void {
+        if (self.open) |*o| {
+            o.buf.deinit(self.open_alloc);
+            self.open_alloc.free(o.key);
+            self.open = null;
+        }
+        self.events.deinit(self.open_alloc);
+        self.writes.deinit(self.open_alloc);
     }
 
     pub fn write_raw_line(self: *Out, json_line: []const u8, req_id: ?[]const u8) !void {
-        try self.writes.append(self.alloc, .{
-            .json_line = try self.alloc.dupe(u8, json_line),
-            .request_id = if (req_id) |r| try self.alloc.dupe(u8, r) else null,
+        try self.writes.append(self.open_alloc, .{
+            .json_line = try self.event_alloc.dupe(u8, json_line),
+            .request_id = if (req_id) |r| try self.event_alloc.dupe(u8, r) else null,
         });
     }
 
     pub fn write_value(self: *Out, val: anytype, req_id: ?[]const u8) !void {
-        const s = try json_util.stringify_alloc(self.alloc, val);
-        try self.writes.append(self.alloc, .{
+        const s = try json_util.stringify_alloc(self.event_alloc, val);
+        try self.writes.append(self.open_alloc, .{
             .json_line = s,
-            .request_id = if (req_id) |r| try self.alloc.dupe(u8, r) else null,
+            .request_id = if (req_id) |r| try self.event_alloc.dupe(u8, r) else null,
         });
     }
 
     pub fn flush_open(self: *Out) !void {
         var o = self.open orelse return;
         self.open = null;
-        const id = try o.make_id(self.alloc);
-        const txt = try self.alloc.dupe(u8, o.buf.items);
+        defer {
+            o.buf.deinit(self.open_alloc);
+            self.open_alloc.free(o.key);
+        }
+        const id = try o.make_id(self.event_alloc);
+        const txt = try self.event_alloc.dupe(u8, o.buf.items);
         if (o.reasoning) {
             try self.push_raw(.{ .reasoning = .{ .id = id, .text = txt, .delta = false } });
         } else {
@@ -279,7 +303,7 @@ pub const Out = struct {
         if (self.open == null) {
             self.open = .{
                 .reasoning = reasoning,
-                .key = try self.alloc.dupe(u8, key),
+                .key = try self.open_alloc.dupe(u8, key),
                 .part = 1,
                 .buf = .empty,
                 .truncated = false,
@@ -289,16 +313,16 @@ pub const Out = struct {
         if (!o.truncated) {
             const avail = max_block -| o.buf.items.len;
             if (chunk.len <= avail) {
-                try o.buf.appendSlice(self.alloc, chunk);
+                try o.buf.appendSlice(self.open_alloc, chunk);
             } else {
                 const take = clip_utf8_len(chunk, avail);
-                try o.buf.appendSlice(self.alloc, chunk[0..take]);
-                try o.buf.appendSlice(self.alloc, truncated_marker);
+                try o.buf.appendSlice(self.open_alloc, chunk[0..take]);
+                try o.buf.appendSlice(self.open_alloc, truncated_marker);
                 o.truncated = true;
             }
         }
-        const id = try o.make_id(self.alloc);
-        const dup_chunk = try self.alloc.dupe(u8, chunk);
+        const id = try o.make_id(self.event_alloc);
+        const dup_chunk = try self.event_alloc.dupe(u8, chunk);
         if (reasoning) {
             try self.push_raw(.{ .reasoning = .{ .id = id, .text = dup_chunk, .delta = true } });
         } else {
@@ -315,8 +339,8 @@ pub const Out = struct {
         }
         try self.flush_open();
         const clipped = clip_utf8(final_text, max_block);
-        const dup_id = try self.alloc.dupe(u8, key);
-        const dup_txt = try self.alloc.dupe(u8, clipped);
+        const dup_id = try self.event_alloc.dupe(u8, key);
+        const dup_txt = try self.event_alloc.dupe(u8, clipped);
         if (reasoning) {
             try self.push_raw(.{ .reasoning = .{ .id = dup_id, .text = dup_txt, .delta = false } });
         } else {
@@ -332,7 +356,7 @@ pub const Out = struct {
     fn push_raw(self: *Out, entry: DriverEntry) !void {
         const seq = self.next_seq;
         self.next_seq += 1;
-        try self.events.append(self.alloc, .{
+        try self.events.append(self.open_alloc, .{
             .seq = seq,
             .g = self.g,
             .time_ms = self.now_ms,
@@ -343,15 +367,15 @@ pub const Out = struct {
     pub fn emit_error(self: *Out, kind: ErrorClass, text: []const u8) !void {
         try self.emit(.{ .@"error" = .{
             .kind = kind,
-            .text = try self.alloc.dupe(u8, text),
+            .text = try self.event_alloc.dupe(u8, text),
         } });
     }
 
     pub fn notice(self: *Out, code: []const u8, text: []const u8) !void {
         try self.emit(.{ .notice = .{
             .level = .warn,
-            .code = try self.alloc.dupe(u8, code),
-            .text = try self.alloc.dupe(u8, text),
+            .code = try self.event_alloc.dupe(u8, code),
+            .text = try self.event_alloc.dupe(u8, text),
         } });
     }
 
@@ -359,25 +383,25 @@ pub const Out = struct {
         if (self.seen_notes.contains(kind)) return;
         const k = try self.alloc.dupe(u8, kind);
         try self.seen_notes.put(self.alloc, k, {});
-        const msg = try std.fmt.allocPrint(self.alloc, "unhandled harness event: {s}", .{kind});
+        const msg = try std.fmt.allocPrint(self.event_alloc, "unhandled harness event: {s}", .{kind});
         try self.emit(.{ .notice = .{ .level = .info, .code = "unmapped", .text = msg } });
     }
 
     pub fn tool_call(self: *Out, id: []const u8, tool: ToolKind, name: []const u8, input_val: std.json.Value) !void {
-        const raw_json: ?[]const u8 = if (input_val == .null) null else try json_util.stringify_alloc(self.alloc, input_val);
+        const raw_json: ?[]const u8 = if (input_val == .null) null else try json_util.stringify_alloc(self.event_alloc, input_val);
         const truncated = if (raw_json) |rj| rj.len > max_tool_input else false;
         const clipped_json: ?[]const u8 = if (raw_json) |rj| clip_utf8(rj, max_tool_input) else null;
-        const summary = try summarize_alloc(self.alloc, name, input_val);
+        const summary = try summarize_alloc(self.event_alloc, name, input_val);
         const signature = if (raw_json) |raw| blk: {
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
-            break :blk try std.fmt.allocPrint(self.alloc, "{s}:{x}", .{ name, std.fmt.bytesToHex(digest, .lower) });
+            break :blk try std.fmt.allocPrint(self.event_alloc, "{s}:{x}", .{ name, std.fmt.bytesToHex(digest, .lower) });
         } else null;
         try self.emit(.{
             .tool_call = .{
-                .id = try self.alloc.dupe(u8, id),
+                .id = try self.event_alloc.dupe(u8, id),
                 .tool = tool,
-                .name = try self.alloc.dupe(u8, name),
+                .name = try self.event_alloc.dupe(u8, name),
                 .summary = summary,
                 .input_json = clipped_json,
                 .signature = signature,

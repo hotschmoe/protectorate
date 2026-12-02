@@ -316,9 +316,9 @@ pub const Codex = struct {
                     if (ec != 0 and st == .completed) st = .failed;
                 }
                 const out_txt = json_util.value_str(item, "aggregatedOutput") orelse json_util.value_str(item, "output") orelse "";
-                const bo = try proto.bounded_output(out.alloc, out_txt);
+                const bo = try proto.bounded_output(out.event_alloc, out_txt);
                 try out.emit(.{ .tool_result = .{
-                    .id = try out.alloc.dupe(u8, id),
+                    .id = try out.event_alloc.dupe(u8, id),
                     .status = st,
                     .output = bo.text,
                     .truncated = bo.truncated,
@@ -337,7 +337,7 @@ pub const Codex = struct {
             const duration_ms = json_util.value_u64(turn, "durationMs");
             try out.emit(.{ .turn_settled = .{
                 .stop = stop,
-                .native_stop = try out.alloc.dupe(u8, status),
+                .native_stop = try out.event_alloc.dupe(u8, status),
                 .usage = self.turn_usage,
                 .duration_ms = duration_ms,
             } });

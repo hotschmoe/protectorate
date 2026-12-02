@@ -81,17 +81,21 @@ pub const TranscriptStore = struct {
         var max_seq: u64 = 0;
         if (std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(64 << 20))) |raw| {
             defer self.gpa.free(raw);
-            var lines = std.mem.splitScalar(u8, raw, '\n');
-            while (lines.next()) |ln| {
-                const tr = std.mem.trim(u8, ln, " \t\r");
+            // Scan backwards from EOF for the latest valid entry's seq (O(1) on normal files).
+            var pos: usize = raw.len;
+            while (pos > 0) {
+                const nl = std.mem.lastIndexOfScalar(u8, raw[0..pos], '\n');
+                const line_start = if (nl) |idx| idx + 1 else 0;
+                const tr = std.mem.trim(u8, raw[line_start..pos], " \t\r");
+                pos = nl orelse 0;
                 if (tr.len == 0) continue;
                 const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, tr, .{}) catch continue;
                 defer parsed.deinit();
                 if (parsed.value == .object) {
                     if (parsed.value.object.get("seq")) |sv| {
                         if (sv == .integer and sv.integer > 0) {
-                            const s: u64 = @intCast(sv.integer);
-                            if (s > max_seq) max_seq = s;
+                            max_seq = @intCast(sv.integer);
+                            break;
                         }
                     }
                 }
@@ -106,6 +110,16 @@ pub const TranscriptStore = struct {
         const kdup = try self.gpa.dupe(u8, sleeve_id);
         try self.entries.put(self.gpa, kdup, fe);
         return fe;
+    }
+
+    /// Return the next sequence number that will be assigned to the next persisted entry for
+    /// `sleeve_id`, without incrementing or touching disk. Used so live `delta: true` stream
+    /// chunks share the exact `seq` of the closing `delta: false` block.
+    pub fn peek_seq(self: *TranscriptStore, sleeve_id: []const u8) !u64 {
+        const fe = try self.get_or_open(sleeve_id);
+        fe.mu.lockUncancelable(self.io);
+        defer fe.mu.unlock(self.io);
+        return fe.next_seq;
     }
 
     pub fn append(
@@ -162,22 +176,43 @@ pub const TranscriptStore = struct {
             return .{ .sleeve_id = try arena.dupe(u8, sleeve_id) };
         };
 
-        const min_seq = from_seq orelse 0;
         const max_n: usize = @intCast(limit orelse 500);
         var list: std.ArrayList(schema.ChatEntry) = .empty;
         var has_more = false;
 
-        var lines = std.mem.splitScalar(u8, raw, '\n');
-        while (lines.next()) |raw_ln| {
-            const tr = std.mem.trim(u8, raw_ln, " \t\r");
-            if (tr.len == 0) continue;
-            const ce = schema.decode_arena(schema.ChatEntry, arena, tr) catch continue;
-            if (ce.seq < min_seq) continue;
-            if (list.items.len >= max_n) {
-                has_more = true;
-                break;
+        if (from_seq) |min_seq| {
+            var lines = std.mem.splitScalar(u8, raw, '\n');
+            while (lines.next()) |raw_ln| {
+                const tr = std.mem.trim(u8, raw_ln, " \t\r");
+                if (tr.len == 0) continue;
+                // Skip legacy single-token delta fragments written by pre-v0.8.0-dev.9 hubs.
+                if (std.mem.find(u8, tr, "\"delta\":true") != null) continue;
+                const ce = schema.decode_arena(schema.ChatEntry, arena, tr) catch continue;
+                if (ce.seq < min_seq) continue;
+                if (list.items.len >= max_n) {
+                    has_more = true;
+                    break;
+                }
+                try list.append(arena, ce);
             }
-            try list.append(arena, ce);
+        } else {
+            // Without an explicit cursor, return the most recent `max_n` entries in chronological order.
+            var pos: usize = raw.len;
+            while (pos > 0) {
+                const nl = std.mem.lastIndexOfScalar(u8, raw[0..pos], '\n');
+                const line_start = if (nl) |idx| idx + 1 else 0;
+                const tr = std.mem.trim(u8, raw[line_start..pos], " \t\r");
+                pos = nl orelse 0;
+                if (tr.len == 0) continue;
+                if (std.mem.find(u8, tr, "\"delta\":true") != null) continue;
+                const ce = schema.decode_arena(schema.ChatEntry, arena, tr) catch continue;
+                if (list.items.len >= max_n) {
+                    has_more = true;
+                    break;
+                }
+                try list.append(arena, ce);
+            }
+            std.mem.reverse(schema.ChatEntry, list.items);
         }
 
         return .{

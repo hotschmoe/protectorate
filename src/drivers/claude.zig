@@ -210,9 +210,9 @@ pub const Claude = struct {
                 const tinp = json_util.value_get(part, "input") orelse .null;
                 try out.tool_call(tid, tool_kind(tname), tname, tinp);
                 if (edit_path(tname, tinp)) |ep| {
-                    var fd = try out.alloc.alloc(proto.FileDelta, 1);
-                    fd[0] = .{ .path = try out.alloc.dupe(u8, ep), .op = "edit" };
-                    try out.emit(.{ .file_change = .{ .tool_id = try out.alloc.dupe(u8, tid), .files = fd } });
+                    var fd = try out.event_alloc.alloc(proto.FileDelta, 1);
+                    fd[0] = .{ .path = try out.event_alloc.dupe(u8, ep), .op = "edit" };
+                    try out.emit(.{ .file_change = .{ .tool_id = try out.event_alloc.dupe(u8, tid), .files = fd } });
                 }
             }
         }
@@ -250,7 +250,7 @@ pub const Claude = struct {
             try self.ensure_run(out);
             const tid = json_util.value_str(part, "tool_use_id") orelse "";
             const txt = try proto.content_text_alloc(arena, json_util.value_get(part, "content") orelse .null);
-            const bo = try proto.bounded_output(out.alloc, txt);
+            const bo = try proto.bounded_output(out.event_alloc, txt);
             const is_err = json_util.value_bool(part, "is_error") == true;
             const status: proto.ToolStatus = if (!is_err)
                 .completed
@@ -259,7 +259,7 @@ pub const Claude = struct {
             else
                 .failed;
             try out.emit(.{ .tool_result = .{
-                .id = try out.alloc.dupe(u8, tid),
+                .id = try out.event_alloc.dupe(u8, tid),
                 .status = status,
                 .output = bo.text,
                 .truncated = bo.truncated,
