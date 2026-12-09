@@ -1,10 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'api/api.g.dart';
 import 'derived.dart';
 import 'icons.dart';
+import 'local.dart';
 import 'model_selection.dart';
 import 'scope.dart';
 import 'theme.dart';
@@ -457,33 +459,31 @@ class _TranscriptViewState extends State<TranscriptView> {
     final app = AppScope.of(context);
     final s = app.state.sleeve(widget.sleeveId);
     final harness = s?.incarnation?.harness;
-    return SelectionArea(
-      child: ListView.builder(
-        reverse: true,
-        padding: EdgeInsets.fromLTRB(phone ? 12 : 24, 12, phone ? 12 : 24, 16),
-        itemCount: rows.length,
-        itemBuilder: (c, i) {
-          final r = rows[rows.length - 1 - i];
-          final prev = rows.length - 2 - i >= 0 ? rows[rows.length - 2 - i] : null;
-          final key = switch (r) {
-            ToolRow(:final call) => 't:${call.id}',
-            TextRow(thinking: true, :final id) => 'r:$id',
-            _ => '',
-          };
-          final who = _speaker(r);
-          final head = who != null && (r is UserRow || prev == null || _speaker(prev) != who);
-          return _column(_EntryRow(
-            row: r,
-            envoy: widget.envoy,
-            harness: harness,
-            head: head,
-            open: _open.contains(key),
-            onToggle: () => setState(() {
-              if (!_open.remove(key)) _open.add(key);
-            }),
-          ));
-        },
-      ),
+    return ListView.builder(
+      reverse: true,
+      padding: EdgeInsets.fromLTRB(phone ? 12 : 24, 12, phone ? 12 : 24, 16),
+      itemCount: rows.length,
+      itemBuilder: (c, i) {
+        final r = rows[rows.length - 1 - i];
+        final prev = rows.length - 2 - i >= 0 ? rows[rows.length - 2 - i] : null;
+        final key = switch (r) {
+          ToolRow(:final call) => 't:${call.id}',
+          TextRow(thinking: true, :final id) => 'r:$id',
+          _ => '',
+        };
+        final who = _speaker(r);
+        final head = who != null && (r is UserRow || prev == null || _speaker(prev) != who);
+        return _column(_EntryRow(
+          row: r,
+          envoy: widget.envoy,
+          harness: harness,
+          head: head,
+          open: _open.contains(key),
+          onToggle: () => setState(() {
+            if (!_open.remove(key)) _open.add(key);
+          }),
+        ));
+      },
     );
   }
 
@@ -530,10 +530,29 @@ class _EntryRow extends StatelessWidget {
       ApprovalRow(:final request) => ApprovalBlock(approvalId: request.approvalId),
       LineRow() => const SizedBox.shrink(),
     };
+    final copyText = switch (r) {
+      UserRow(:final msg) => msg.text,
+      TextRow(thinking: false, :final text) => text,
+      _ => null,
+    };
     if (!head) {
       return Padding(
         padding: EdgeInsets.only(left: indent, top: r is ToolRow ? 4 : 6),
-        child: body,
+        child: copyText == null
+            ? body
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  body,
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: _CopyBtn(text: copyText),
+                    ),
+                  ),
+                ],
+              ),
       );
     }
     final (name, nameColor, avatar) = switch (r) {
@@ -559,6 +578,7 @@ class _EntryRow extends StatelessWidget {
                   const SizedBox(width: 8),
                   T(hhmm(r.at), color: p.faint, size: kSmall),
                   if (steer) ...[const SizedBox(width: 8), Pill('steer', color: p.info)],
+                  if (copyText != null) ...[const Spacer(), _CopyBtn(text: copyText)],
                 ]),
                 const SizedBox(height: 4),
                 body,
@@ -755,7 +775,10 @@ class _ToolBody extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Label(label),
+          Row(children: [
+            Label(label),
+            if (text.isNotEmpty) ...[const Spacer(), _CopyBtn(text: text)],
+          ]),
           const SizedBox(height: 4),
           T(text.isEmpty ? '(none)' : text, mono: true, size: 12, maxLines: null,
               color: text.isEmpty ? p.faint : p.fg),
@@ -966,8 +989,40 @@ class Markdown extends StatelessWidget {
 }
 
 final _inlineRe = RegExp(
-  r'\\[\\`*_\[\]()]|`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\n]+)\)|\*\*(.+?)\*\*|__(.+?)__|\*([^*\n]+)\*|(?<![\w])_([^_\n]+)_(?![\w])',
+  r'\\[\\`*_\[\]()]|`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\n]+)\)|\*\*(.+?)\*\*|__(.+?)__|\*([^*\n]+)\*|(?<![\w])_([^_\n]+)_(?![\w])|(https?://[^\s<>\[\]()"`]+)',
 );
+
+String _trimUrlPunct(String raw) {
+  var s = raw;
+  while (s.isNotEmpty && '.,;:!?'.contains(s[s.length - 1])) {
+    s = s.substring(0, s.length - 1);
+  }
+  return s;
+}
+
+InlineSpan _linkSpan(BuildContext c, String label, String href, TextStyle style) {
+  final p = pal(c);
+  final safe = href.startsWith('http://') || href.startsWith('https://');
+  if (!safe) return TextSpan(text: label, style: style.copyWith(color: p.info));
+  return WidgetSpan(
+    alignment: PlaceholderAlignment.baseline,
+    baseline: TextBaseline.alphabetic,
+    child: MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () => unawaited(openUrl(href)),
+        child: Text(
+          label,
+          style: style.copyWith(
+            color: p.info,
+            decoration: TextDecoration.underline,
+            decorationColor: p.info.withValues(alpha: 0.6),
+          ),
+        ),
+      ),
+    ),
+  );
+}
 
 List<InlineSpan> _inline(BuildContext c, String text, TextStyle style, [int depth = 0]) {
   final p = pal(c);
@@ -983,12 +1038,18 @@ List<InlineSpan> _inline(BuildContext c, String text, TextStyle style, [int dept
             .copyWith(backgroundColor: p.raised),
       ));
     } else if (m[2] != null) {
-      out.addAll(_inline(c, m[2]!, style.copyWith(color: p.info), depth + 1));
-      if (m[2] != m[3]) out.add(TextSpan(text: ' (${m[3]})', style: style.copyWith(color: p.faint)));
+      out.add(_linkSpan(c, m[2]!, m[3]!, style));
     } else if (m[4] != null || m[5] != null) {
       out.addAll(_inline(c, m[4] ?? m[5]!, style.copyWith(fontWeight: FontWeight.w600), depth + 1));
     } else if (m[6] != null || m[7] != null) {
       out.addAll(_inline(c, m[6] ?? m[7]!, style.copyWith(fontStyle: FontStyle.italic), depth + 1));
+    } else if (m[8] != null) {
+      final raw = m[8]!;
+      final clean = _trimUrlPunct(raw);
+      out.add(_linkSpan(c, clean, clean, style));
+      if (clean.length < raw.length) {
+        out.add(TextSpan(text: raw.substring(clean.length), style: style));
+      }
     } else {
       out.add(TextSpan(text: m[0]!.substring(1), style: style));
     }
@@ -1046,8 +1107,14 @@ class CodeBlock extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (lang.isNotEmpty)
-            Padding(padding: const EdgeInsets.fromLTRB(12, 0, 12, 6), child: Label(lang)),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 8, 6),
+            child: Row(children: [
+              if (lang.isNotEmpty) Label(lang),
+              const Spacer(),
+              _CopyBtn(text: text),
+            ]),
+          ),
           LayoutBuilder(
             builder: (c, box) => SingleChildScrollView(
               scrollDirection: Axis.horizontal,
@@ -1063,6 +1130,63 @@ class CodeBlock extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _CopyBtn extends StatefulWidget {
+  const _CopyBtn({required this.text});
+
+  final String text;
+
+  @override
+  State<_CopyBtn> createState() => _CopyBtnState();
+}
+
+class _CopyBtnState extends State<_CopyBtn> {
+  bool _copied = false;
+  Timer? _timer;
+
+  void _copy() {
+    unawaited(Clipboard.setData(ClipboardData(text: widget.text)));
+    _timer?.cancel();
+    setState(() => _copied = true);
+    _timer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    return SelectionContainer.disabled(
+      child: Hover(
+        onTap: _copy,
+        tooltip: _copied ? 'Copied' : 'Copy',
+        builder: (c, hot, down, focus) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(
+            color: hot ? p.hover : null,
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon16(_copied ? Glyph.check : Glyph.copy,
+                  color: _copied ? p.ok : (hot ? p.fg : p.faint), size: 12),
+              const SizedBox(width: 4),
+              T(_copied ? 'Copied' : 'Copy',
+                  size: 11.5, color: _copied ? p.ok : (hot ? p.fg : p.faint)),
+            ],
+          ),
+        ),
       ),
     );
   }

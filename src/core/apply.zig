@@ -84,6 +84,9 @@ fn apply_event(
             sl.quota_launch = null;
             sl.lifecycle = .parked;
             sl.park_reason = .provision_failed;
+            try maybe_notify_envoy(gpa, st, sl, 0, .@"error", null, .provision_failed, intents);
+            sl.report_to_envoy = false;
+            sl.report_d9 = false;
             try intents.append(gpa, .{ .emit_notice = .{
                 .sleeve_id = sl.id,
                 .code = "provision_failed",
@@ -181,6 +184,31 @@ fn apply_event(
                 st.envoy_mail_win.push(now);
             }
             if (e.until_done) |ud| sl.until_done_left = ud;
+            if (e.kind == .mail and std.mem.startsWith(u8, e.from, "sleeve:")) {
+                const sender_tag = e.from["sleeve:".len..];
+                var sit = st.sleeves.iterator();
+                while (sit.next()) |se| {
+                    const sender = se.value_ptr;
+                    if (sender.lifecycle == .removed) continue;
+                    if (!std.mem.eql(u8, sender.name, sender_tag) and !std.mem.eql(u8, sender.id, sender_tag)) continue;
+                    if (sender.inc) |*sinc| {
+                        if (sl.role == .envoy) sinc.mailed_envoy_in_turn = true;
+                        if (sender.parent_id) |pid| {
+                            if (std.mem.eql(u8, pid, sl.id)) sinc.mailed_parent_in_turn = true;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (sl.role == .root) {
+                if (std.mem.eql(u8, e.from, "envoy")) {
+                    sl.report_to_envoy = true;
+                    sl.report_d9 = if (find_envoy(st)) |env| env.d9 else false;
+                } else if (e.kind == .prompt and std.mem.eql(u8, e.from, "owner")) {
+                    sl.report_to_envoy = false;
+                    sl.report_d9 = false;
+                }
+            }
             if (e.supersede) {
                 sl.queued.clearRetainingCapacity();
                 if (sl.inc) |*inc| {
@@ -235,9 +263,11 @@ fn apply_event(
             inc.last_event_ms = now;
             inc.tool_repeat_count = 0;
             inc.last_tool_sig = null;
+            inc.mailed_parent_in_turn = false;
+            inc.mailed_envoy_in_turn = false;
             inc.turn_is_agent_mail = e.from_agent_mail or switch (inc.delivered_kind orelse .prompt) {
-                .mail, .report, .agent_mail => true,
-                .prompt, .system => false,
+                .mail, .agent_mail => true,
+                .prompt, .system, .report => false,
             };
             if (sl.role == .envoy) {
                 sl.d9 = inc.turn_is_agent_mail;
@@ -318,8 +348,12 @@ fn apply_event(
             if (sl.role == .child and sl.owed_continuations > 0) {
                 sl.owed_continuations -= 1;
             }
+            const mailed_parent = inc.mailed_parent_in_turn;
+            const mailed_envoy = inc.mailed_envoy_in_turn;
+            inc.mailed_parent_in_turn = false;
+            inc.mailed_envoy_in_turn = false;
             if (sl.parent_id) |pid| {
-                if (sl.role == .child) {
+                if (sl.role == .child and (!mailed_parent or e.turn_end != .end_turn)) {
                     try intents.append(gpa, .{ .notify_parent = .{
                         .parent_id = pid,
                         .child_id = sl.id,
@@ -328,8 +362,13 @@ fn apply_event(
                     } });
                 }
             }
-            if (e.quota_handoff == null and sl.role == .envoy and e.context_tokens >= model.envoy_context_ceiling) {
-                try intents.append(gpa, .{ .compact_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
+            if (e.quota_handoff == null) {
+                const compact_envoy = sl.role == .envoy and e.context_tokens >= model.envoy_context_ceiling;
+                const native_compact = inc.harness == .claude or inc.harness == .pi_local or inc.harness == .pi_vendor;
+                const compact_sleeve = sl.role != .envoy and native_compact and e.context_tokens >= model.sleeve_context_ceiling;
+                if (compact_envoy or compact_sleeve) {
+                    try intents.append(gpa, .{ .compact_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
+                }
             }
             if (sl.budget_limit) |lim| {
                 if (sl.budget_used >= lim and sl.until_done_left > 0) {
@@ -357,6 +396,8 @@ fn apply_event(
                     .queued_at_ms = now,
                 });
                 try maybe_deliver_next(gpa, st, sl, now, intents);
+            } else if (!mailed_envoy or e.turn_end != .end_turn) {
+                try maybe_notify_envoy(gpa, st, sl, inc.turn, e.turn_end, e.declared_status, null, intents);
             }
         },
         .stop_requested => |e| {
@@ -377,11 +418,13 @@ fn apply_event(
         },
         .stopped => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            if (sl.lifecycle == .stopped and sl.inc == null and sl.quota_launch == null and !sl.d9) return false;
+            if (sl.lifecycle == .stopped and sl.inc == null and sl.quota_launch == null and !sl.d9 and !sl.report_to_envoy) return false;
             sl.quota_launch = null;
             sl.lifecycle = .stopped;
             sl.inc = null;
             sl.d9 = false;
+            sl.report_to_envoy = false;
+            sl.report_d9 = false;
         },
         .resleeve_requested => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
@@ -389,6 +432,7 @@ fn apply_event(
             if (st.active_claim_conflict(sl.id, sl.path, sl.layout) != null) return error.WorkspaceConflict;
             sl.quota_launch = null;
             if (sl.resleeve_win.count_in_window(now, model.resleeve_window_ms) >= model.resleeve_limit and e.by != .owner) {
+                const turn: u64 = if (sl.inc) |inc| inc.turn else 0;
                 if (sl.inc) |inc| {
                     try intents.append(gpa, .{ .kill_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
                 }
@@ -396,6 +440,9 @@ fn apply_event(
                 sl.park_reason = .resleeve_rate_exceeded;
                 sl.inc = null;
                 sl.d9 = false;
+                try maybe_notify_envoy(gpa, st, sl, turn, .@"error", null, .resleeve_rate_exceeded, intents);
+                sl.report_to_envoy = false;
+                sl.report_d9 = false;
                 return true;
             }
             sl.resleeve_win.push(now);
@@ -448,6 +495,9 @@ fn apply_event(
                         sl.quota_launch = null;
                         sl.lifecycle = .parked;
                         sl.park_reason = .provision_failed;
+                        try maybe_notify_envoy(gpa, st, sl, 0, .@"error", null, .provision_failed, intents);
+                        sl.report_to_envoy = false;
+                        sl.report_d9 = false;
                         return true;
                     }
                 }
@@ -461,6 +511,8 @@ fn apply_event(
 
             if (sl.lifecycle == .stopping) {
                 sl.lifecycle = .stopped;
+                sl.report_to_envoy = false;
+                sl.report_d9 = false;
                 return true;
             }
             if (pending_launch) |nl| {
@@ -480,6 +532,8 @@ fn apply_event(
             const interrupt_exit = e.requested and inc.harness == .antigravity;
             if (!interrupt_exit and (e.requested or e.cause == .clean)) {
                 sl.lifecycle = .stopped;
+                sl.report_to_envoy = false;
+                sl.report_d9 = false;
                 return true;
             }
 
@@ -502,6 +556,9 @@ fn apply_event(
                     if (now >= at and now -| at <= model.oom_window_ms) {
                         sl.lifecycle = .parked;
                         sl.park_reason = .oom_rate_exceeded;
+                        try maybe_notify_envoy(gpa, st, sl, inc.turn, .@"error", null, .oom_rate_exceeded, intents);
+                        sl.report_to_envoy = false;
+                        sl.report_d9 = false;
                         return true;
                     }
                 }
@@ -510,6 +567,9 @@ fn apply_event(
                 if (sl.strike_win.count_in_window(now, model.strike_window_ms) >= model.strike_limit) {
                     sl.lifecycle = .parked;
                     sl.park_reason = .strike_rate_exceeded;
+                    try maybe_notify_envoy(gpa, st, sl, inc.turn, .@"error", null, .strike_rate_exceeded, intents);
+                    sl.report_to_envoy = false;
+                    sl.report_d9 = false;
                     return true;
                 }
             }
@@ -532,6 +592,9 @@ fn apply_event(
                 }
                 sl.lifecycle = .parked;
                 sl.park_reason = .resume_rate_exceeded;
+                try maybe_notify_envoy(gpa, st, sl, inc.turn, .@"error", null, .resume_rate_exceeded, intents);
+                sl.report_to_envoy = false;
+                sl.report_d9 = false;
                 return true;
             }
             if (quota_exit) {
@@ -548,6 +611,9 @@ fn apply_event(
                     if (sl.resleeve_win.count_in_window(now, model.resleeve_window_ms) > model.resleeve_limit) {
                         sl.lifecycle = .parked;
                         sl.park_reason = .resleeve_rate_exceeded;
+                        try maybe_notify_envoy(gpa, st, sl, inc.turn, .@"error", null, .resleeve_rate_exceeded, intents);
+                        sl.report_to_envoy = false;
+                        sl.report_d9 = false;
                         return true;
                     }
                     sl.lifecycle = .resleeving;
@@ -568,16 +634,23 @@ fn apply_event(
                 }
                 sl.lifecycle = .parked;
                 sl.park_reason = .no_fallback_target;
+                try maybe_notify_envoy(gpa, st, sl, inc.turn, .@"error", null, .no_fallback_target, intents);
+                sl.report_to_envoy = false;
+                sl.report_d9 = false;
             }
         },
         .parked => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
-            if (sl.lifecycle == .parked and sl.park_reason == e.reason and sl.inc == null and sl.quota_launch == null and !sl.d9) return false;
+            if (sl.lifecycle == .parked and sl.park_reason == e.reason and sl.inc == null and sl.quota_launch == null and !sl.d9 and !sl.report_to_envoy) return false;
+            const turn: u64 = if (sl.inc) |inc| inc.turn else 0;
             sl.quota_launch = null;
             sl.lifecycle = .parked;
             sl.park_reason = e.reason;
             sl.inc = null;
             sl.d9 = false;
+            try maybe_notify_envoy(gpa, st, sl, turn, .@"error", null, e.reason, intents);
+            sl.report_to_envoy = false;
+            sl.report_d9 = false;
         },
         .removed => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
@@ -597,6 +670,8 @@ fn apply_event(
             sl.park_reason = .removed;
             sl.inc = null;
             sl.d9 = false;
+            sl.report_to_envoy = false;
+            sl.report_d9 = false;
             sl.queued.clearRetainingCapacity();
             if (layout == .worktree) {
                 try intents.append(gpa, .{ .remove_worktree = .{ .sleeve_id = sl.id, .path = path } });
@@ -1019,6 +1094,41 @@ fn handle_tick(
     return changed;
 }
 
+fn find_envoy(st: *const state.State) ?*const state.SleeveState {
+    if (st.sleeves.getPtr("envoy")) |sl| {
+        if (sl.role == .envoy and sl.lifecycle != .removed) return sl;
+    }
+    var it = st.sleeves.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.role == .envoy and e.value_ptr.lifecycle != .removed) return e.value_ptr;
+    }
+    return null;
+}
+
+fn maybe_notify_envoy(
+    gpa: std.mem.Allocator,
+    st: *const state.State,
+    sl: *const state.SleeveState,
+    turn: u64,
+    turn_end: model.TurnEnd,
+    status: ?model.DeclaredStatus,
+    park_reason: ?model.ParkReason,
+    intents: *std.ArrayList(intent.Intent),
+) ApplyError!void {
+    if (sl.role != .root or !sl.report_to_envoy) return;
+    const envoy = find_envoy(st) orelse return;
+    if (envoy.lifecycle == .removed or envoy.lifecycle == .parked) return;
+    try intents.append(gpa, .{ .notify_envoy = .{
+        .envoy_id = envoy.id,
+        .sleeve_id = sl.id,
+        .turn = turn,
+        .turn_end = turn_end,
+        .status = status,
+        .park_reason = park_reason,
+        .is_d9 = sl.report_d9,
+    } });
+}
+
 fn fence_sleeve_approvals(st: *state.State, sleeve_id: []const u8, min_g: u64) void {
     var ait = st.approvals.iterator();
     while (ait.next()) |e| {
@@ -1047,7 +1157,7 @@ fn maybe_deliver_next(
             if ((first.kind == .agent_mail) != (sl.queued.items[0].kind == .agent_mail)) break;
             const nxt = sl.queued.orderedRemove(0);
             text = try std.fmt.allocPrint(st.alloc(), "{s}\n\n{s}", .{ text, nxt.text });
-            if (nxt.kind == .mail or nxt.kind == .report) kind = nxt.kind;
+            if (nxt.kind == .mail) kind = nxt.kind;
         }
         inc.activity = .delivering;
         inc.delivered_request_id = first.request_id;

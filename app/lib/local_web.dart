@@ -12,6 +12,9 @@ extension type _Storage._(JSObject _) implements JSObject {
 @JS('history')
 external _History get _history;
 
+@JS('window.open')
+external void _windowOpen(JSString url, JSString target, JSString features);
+
 extension type _History._(JSObject _) implements JSObject {
   external void replaceState(JSAny? data, JSString unused, JSString url);
 }
@@ -52,5 +55,13 @@ void dropQueryParam(String key) {
   final fragment = u.hasFragment ? '#${u.fragment}' : '';
   try {
     _history.replaceState(null, ''.toJS, '${u.path}$query$fragment'.toJS);
+  } catch (_) {}
+}
+
+Future<void> openUrl(String url) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
+  try {
+    _windowOpen(url.toJS, '_blank'.toJS, 'noopener,noreferrer'.toJS);
   } catch (_) {}
 }

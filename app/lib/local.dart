@@ -6,4 +6,5 @@
 //   void saveSetting(String key, String? value)   // null removes it
 //   String? pageOrigin()                          // the page's http(s) origin on web, else null
 //   void dropQueryParam(String key)               // rewrites the address bar without it
+//   Future<void> openUrl(String url)              // opens an http(s) URL in the system browser
 export 'local_web.dart' if (dart.library.io) 'local_io.dart';

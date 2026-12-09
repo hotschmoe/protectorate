@@ -279,6 +279,23 @@ class RealHub implements HubClient {
                 : events,
           ),
         );
+      case HubStreamMessagePreview(:final preview):
+        _setState(
+          _copy(
+            s,
+            previews: _upsert(s.previews, preview, (x) => x.id == preview.id),
+          ),
+        );
+      case HubStreamMessagePreviewRemoved(:final id):
+        _setState(
+          _copy(
+            s,
+            previews: [
+              for (final x in s.previews)
+                if (x.id != id) x,
+            ],
+          ),
+        );
       case HubStreamMessageUnknown():
         return;
     }
@@ -300,6 +317,8 @@ class RealHub implements HubClient {
     List<Job>? jobs,
     List<Quota>? quotas,
     List<HubEvent>? events,
+    List<Preview>? previews,
+    List<DiscoveredPort>? discoveredPorts,
   }) => HubState(
     seq: s.seq,
     hub: hub ?? s.hub,
@@ -310,6 +329,8 @@ class RealHub implements HubClient {
     jobs: jobs ?? s.jobs,
     quotas: quotas ?? s.quotas,
     events: events ?? s.events,
+    previews: previews ?? s.previews,
+    discoveredPorts: discoveredPorts ?? s.discoveredPorts,
   );
 
   /// Coalesces bursts into one state per 50 ms.
@@ -408,6 +429,52 @@ class RealHub implements HubClient {
   @override
   Future<void> decide(String approvalId, Decision decision) =>
       _api.decide(DecideRequest(approvalId: approvalId, decision: decision));
+
+  @override
+  Future<void> removeNode(String nodeId) async {
+    await _api.removeNode(RemoveNodeRequest(nodeId: nodeId));
+    final cur = _pendingState ?? _state;
+    _setState(_copy(cur, nodes: cur.nodes.where((n) => n.id != nodeId).toList()));
+    _changed();
+  }
+
+  @override
+  Future<PreviewList> refreshPreviews() async {
+    final res = await _api.listPreviews();
+    final cur = _pendingState ?? _state;
+    _setState(_copy(cur, previews: res.previews, discoveredPorts: res.discovered));
+    _changed();
+    return res;
+  }
+
+  @override
+  Future<Preview> startPreview(StartPreviewRequest req) async {
+    final p = await _api.startPreview(req);
+    final cur = _pendingState ?? _state;
+    _setState(_copy(cur, previews: _upsert(cur.previews, p, (x) => x.id == p.id)));
+    _changed();
+    return p;
+  }
+
+  @override
+  Future<Preview> registerPreview(RegisterPreviewRequest req) async {
+    final p = await _api.registerPreview(req);
+    final cur = _pendingState ?? _state;
+    _setState(_copy(cur, previews: _upsert(cur.previews, p, (x) => x.id == p.id)));
+    _changed();
+    return p;
+  }
+
+  @override
+  Future<void> stopPreview(String idOrName) async {
+    await _api.stopPreview(PreviewRef(idOrName: idOrName));
+    final cur = _pendingState ?? _state;
+    _setState(_copy(
+      cur,
+      previews: cur.previews.where((p) => p.id != idOrName && p.name != idOrName).toList(),
+    ));
+    _changed();
+  }
 
   @override
   Future<void> markEventsRead() async {

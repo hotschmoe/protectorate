@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const tiger = @import("../tiger.zig");
 const version = @import("../version.zig");
 const msg = @import("../net/msg.zig");
+const listening_ports = @import("../listening_ports.zig");
 
 var prev_cpu_init: std.atomic.Value(bool) = .init(false);
 var prev_cpu_busy: std.atomic.Value(u64) = .init(0);
@@ -290,6 +291,20 @@ pub fn collect_sample(io: std.Io) msg.Sample {
         .mem_avail_bytes = mem_avail,
         .swap_used_bytes = swap_used,
     };
+}
+
+pub fn collect_sample_with_ports(arena: std.mem.Allocator, io: std.Io) msg.Sample {
+    var smp = collect_sample(io);
+    smp.lan_ip = listening_ports.primary_lan_ip(arena, io);
+    const raw = listening_ports.collect(arena, io, 48);
+    if (raw.len > 0) {
+        const out = arena.alloc(msg.ListeningPort, raw.len) catch return smp;
+        for (raw, 0..) |p, i| {
+            out[i] = .{ .port = p.port, .bind = p.bind, .process = p.process };
+        }
+        smp.listening_ports = out;
+    }
+    return smp;
 }
 
 pub const PresenceDetector = struct {

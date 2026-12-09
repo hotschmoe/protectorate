@@ -13,6 +13,7 @@ import 'scope.dart';
 import 'screens/approvals.dart';
 import 'screens/events.dart';
 import 'screens/nodes.dart';
+import 'screens/previews.dart';
 import 'screens/quota.dart';
 import 'screens/settings.dart';
 import 'screens/sleeves.dart';
@@ -24,6 +25,7 @@ const _nav = <(Screen, String, Glyph, String, LogicalKeyboardKey)>[
   (Screen.sleeves, 'Sleeves', Glyph.sleeves, 'F2', LogicalKeyboardKey.f2),
   (Screen.approvals, 'Approvals', Glyph.approvals, 'F3', LogicalKeyboardKey.f3),
   (Screen.nodes, 'Nodes', Glyph.nodes, 'F4', LogicalKeyboardKey.f4),
+  (Screen.previews, 'Previews', Glyph.previews, 'F7', LogicalKeyboardKey.f7),
   (Screen.quota, 'Quota', Glyph.quota, 'F5', LogicalKeyboardKey.f5),
   (Screen.events, 'Mail and events', Glyph.events, 'F6', LogicalKeyboardKey.f6),
   (Screen.settings, 'Settings', Glyph.settings, 'F12', LogicalKeyboardKey.f12),
@@ -237,6 +239,8 @@ class _ShellState extends State<Shell> {
         if (n != null) _openNode(n.id);
       case 'a' || 'appr' || 'approvals':
         _go(Screen.approvals);
+      case 'p' || 'previews' || 'ports':
+        _go(Screen.previews);
       case 'q' || 'quota':
         _go(Screen.quota);
       case 'ev' || 'events' || 'mail':
@@ -374,7 +378,7 @@ class _ShellState extends State<Shell> {
                 onCommand: () => _setPalette(true),
               ),
               ?update,
-              Expanded(child: _main(context, phone, box.maxWidth)),
+              Expanded(child: SelectionArea(child: _main(context, phone, box.maxWidth))),
             ],
           )
         : Row(
@@ -386,7 +390,7 @@ class _ShellState extends State<Shell> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     ?update,
-                    Expanded(child: _main(context, phone, box.maxWidth - kSidebar)),
+                    Expanded(child: SelectionArea(child: _main(context, phone, box.maxWidth - kSidebar))),
                   ],
                 ),
               ),
@@ -441,6 +445,7 @@ class _ShellState extends State<Shell> {
     Screen.nodes => 'Nodes',
     Screen.node => _nodeId == null ? 'Node' : (_state.node(_nodeId!)?.name ?? 'Node'),
     Screen.hub => 'hub',
+    Screen.previews => 'Previews',
     Screen.quota => 'Quota',
     Screen.events => 'Mail and events',
     Screen.settings => 'Settings',
@@ -512,6 +517,14 @@ class _ShellState extends State<Shell> {
           status: Pill(widget.hub.connected ? 'Online' : 'Offline',
               color: widget.hub.connected ? p.ok : p.alarm, dot: true),
           child: const NodeDetail(),
+        );
+      case Screen.previews:
+        final total = _state.previews.length + _state.discoveredPorts.length;
+        return Pane(
+          title: 'Previews',
+          status: T('$total active (${_state.previews.length} managed, ${_state.discoveredPorts.length} discovered)',
+              color: p.dim),
+          child: const PreviewsScreen(),
         );
       case Screen.quota:
         final stale = _state.quotas.where((q) => q.reading != QuotaReading.ok).length;

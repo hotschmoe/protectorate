@@ -21,7 +21,7 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 | `sleeve spawn <name> --parent <root> --harness H [--readonly \| --worktree] [opts]` | a child on its own git worktree and branch `pt/<sleeve-id>` (default), or a read-only view (`--readonly`) |
 | `sleeve send <s> <text...> [--steer \| --supersede] [--until-done N] [--message-file FILE]` | queue a message (`--message-file -` reads stdin; `protectorate mail <s> <text...>` is a shortcut); `--steer` injects into a running Codex or Pi turn (Claude, Grok and Antigravity cannot steer); `--supersede` clears queued messages and interrupts the running turn |
 | `sleeve inbox [<s>] [--drop]` | inspect queued messages for `s` (default `envoy`), or drop them with `--drop` |
-| `sleeve wait <s>... [--all \| --any] [--until idle\|done\|blocked\|parked\|ended] [--after-seq N] [--timeout <secs>]` | block until sleeves reach the state (each call caps `--timeout` at 60 s; repeat as needed; `--until report` is not yet wired to mail cursors, so wait `--until idle` and read `sleeve transcript`) |
+| `sleeve wait <s>... [--all \| --any] [--until idle\|done\|blocked\|parked\|ended] [--after-seq N] [--timeout <secs>]` | block up to 60 s until sleeves reach the state (for short explicit checks only; **never** loop `sleeve wait` or `sleep` for long-running turns -- finish your turn and wait asynchronously for settle reports) |
 | `sleeve transcript <s> [--from SEQ] [--limit N]` | its chat: prompts, replies, tool calls and results |
 | `sleeve interrupt\|stop\|rm <s>` | interrupt the running turn; stop the incarnation; remove the sleeve (kills any live incarnation and removes worktrees) |
 | `sleeve start <s> [--harness H] [--provider P] [--model M] [--effort E] [--until-done N]` | start a stopped or parked sleeve |
@@ -31,6 +31,9 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 | `job run --node N\|--arch A [--wait] [--cwd DIR] [--artifact PATH]... [--timeout S] [--even-if-present] [--on-present idle\|kill] [--maintenance] -- <argv...>` | run a command on a node; `--wait` polls until terminal (retrying transient hub errors up to ~60 s, exit 6 on timeout) and returns exit code (3 interrupted, 5 lost, 1 cancelled/failed without code); fetch output with `job logs <j>` |
 | `job list [--node N] [--limit K]`, `job get\|show <j>`, `job logs\|log <j> [--offset N] [--limit N]`, `job cancel <j>` | inspect job state, output logs, or cancel |
 | `job artifact <j> <path> [--out FILE]` | fetch a job artifact (SHA-256 verified by the hub) |
+| `preview list` / `preview stop <name>` | list active managed previews and discovered fleet listening ports, or stop a managed preview |
+| `preview start <name> (--dir DIR \| -- <cmd...>) [--port N] [--https] [--coop] [--sleeve S]` | start a hub-managed LAN preview (auto-allocates an open port, optional HTTPS for WebGPU and COOP/COEP for WASM threads, survives sleeve restarts) |
+| `preview register <name> (--url URL \| --port N [--host H] [--https]) [--node N] [--sleeve S]` | register an externally served project URL so it appears in the GUI and `preview list` |
 | `quota [list]`, `event list [--from SEQ] [--limit N]`, `hub info`, `doctor [--refresh]` | quota readings, event log, hub status and health |
 | `history search <words> [--sleeve S] [--harness H] [--session ID] [--role R] [--since T] [--until T] [--limit N] [--mode all\|any\|phrase]` | keyword search over past sessions; each hit names its doc |
 | `history read --doc N` / `history read <session> [--from T] [--to T] [--after DOC]` | read a hit's full text or a session's turns |
@@ -49,13 +52,16 @@ available and fall back to its native default. An empty `--effort ''` clears the
 ## Sandbox, warm caches, and guides (`$PROTECTORATE_GUIDES`)
 
 Every sandboxed sleeve runs inside bubblewrap (`--ro-bind / /`). The hub automatically mounts and
-exports warm shared build caches (`ZIG_GLOBAL_CACHE_DIR`, `CARGO_HOME`, `GOCACHE`, `GOMODCACHE`,
-`PUB_CACHE`, plus `XDG_CACHE_HOME` under `$TMPDIR` and `CARGO_TARGET_DIR` for `--readonly` sleeves).
+exports warm shared build caches (`ZIG_GLOBAL_CACHE_DIR`, `CARGO_HOME`, `GOPATH`, `GOCACHE`,
+`GOMODCACHE`, `GOTMPDIR`, `GOENV`, `PUB_CACHE`, plus `XDG_CACHE_HOME` and `XDG_CONFIG_HOME` under `$TMPDIR`,
+`$GOPATH/bin` on `PATH`, and `CARGO_TARGET_DIR` for `--readonly` sleeves).
 Do **not** paste cache `export` commands into sleeve prompts. Credential directories (`~/.ssh`,
 `~/.config/gh`, etc.) are masked, so pass GitHub issue/PR text or numbers directly when needed.
 
 Reference guides are embedded in `protectorate` and materialized at `$PROTECTORATE_GUIDES`:
 
+- `$PROTECTORATE_GUIDES/protectorate.md` -- Sleeve CLI cheat sheet (`mail`, `preview`, `job run --wait`,
+  git worktree rules) and browser/visual verification with `$PROTECTORATE_GUIDES/pt-browse.mjs`.
 - `$PROTECTORATE_GUIDES/tigerstyle.md` -- TigerStyle safety/performance/assertion rules and DST.
   Skip pointing at this if the target repo already has its own `TIGERSTYLE.md`.
 - `$PROTECTORATE_GUIDES/go.md` -- Default for new projects worked on by local models (`pi_local`).
@@ -79,13 +85,26 @@ Reference guides are embedded in `protectorate` and materialized at `$PROTECTORA
   and the owner can.
 - Code decides retries, guardrails, resleeves and quota: never resleeve a healthy sleeve to save
   quota, and never retry an uncertain action without checking state first.
-- A child sleeve notifies its parent on turn settle (`[child report from <name>] turn=N status=...`).
-  Root sleeves do not auto-mail Envoy on settle; check progress with `sleeve wait <s> --until idle`
-  and `sleeve transcript <s>`.
+- **Dispatch asynchronously and finish your turn.** Do **not** block waiting for coding sleeves to
+  finish. Never run `sleep` loops or repeated `sleeve wait` calls inside a turn -- blocking locks up
+  your inbox so new owner messages and reports from other sleeves cannot be delivered. Spawn or
+  message the sleeve(s), **verify the `sleeve send`/`spawn` tool call actually succeeded before
+  telling the owner work is underway**, reply concisely with what was dispatched (sleeve, harness,
+  directory/branch), and end your turn immediately.
+- **Automatic settle reports (deduplicated):** Whenever a root sleeve you dispatched settles to idle
+  (after any queued messages and `--until-done` rounds finish) or parks, the hub automatically delivers
+  `[sleeve report from <name> (<id>)] turn=N stop=... status=...` with its clipped final reply into
+  your inbox, waking you up asynchronously. If the sleeve already sent explicit `protectorate mail`
+  to Envoy during that same turn, the redundant settle report is suppressed automatically. Likewise,
+  child sleeves that mail their parent do not trigger a duplicate `[child report]`. Do not send
+  acknowledgment-only messages back and forth with sleeves.
+- **Managed LAN previews:** Tell web/game sleeves to serve via `protectorate preview start` (never
+  ad-hoc background servers inside bwrap or Docker escapes). Use `protectorate preview list` to
+  answer "what is being served?" across the hub and fleet nodes.
 - A node job that changes a machine (updates, installs, reboots) is `job run --maintenance`; it
   always waits for owner approval in D9 turns.
-- When you finish a request, reply with a short summary: what was done, where (sleeve, branch),
-  and what is left.
+- When you finish a request (or process a settle report), reply with a short summary: what was
+  dispatched or completed, where (sleeve, branch), and what is left.
 
 ## Messages from vendor general agents (D9)
 
@@ -96,7 +115,10 @@ spawns past `d9_spawn_limit` until the owner approves them: the command blocks, 
 fails with the owner's answer. For anything else big, heavy or dangerous, say that it needs the
 owner's approval, describe exactly what would happen, and wait for the owner to confirm.
 
-A message that starts with `[from sleeve <name>]` is mail from one of the sleeves.
+A message that starts with `[from sleeve <name>]` is explicit mail from a sleeve. A message that
+starts with `[sleeve report from <name> (<id>)]` is an automatic settle/park report from a root
+sleeve you dispatched; inspect `sleeve transcript <id>` or git state if you need more detail, then
+report concisely to the owner (or dispatch follow-up work and end your turn).
 
 ## Mail from sleeves
 

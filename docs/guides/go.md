@@ -10,8 +10,13 @@
   ```bash
   go build -ldflags="-s -w" -o <bin> .
   ```
-- Protectorate pre-configures warm shared `GOCACHE` and `GOMODCACHE` inside the sandbox.
-- Verify with `go vet ./...` and your deterministic simulator / real-binary e2e gate.
+- Protectorate pre-configures writable shared `GOPATH` (including `pkg/sumdb` and `$GOPATH/bin` on `PATH`), `GOCACHE`, `GOMODCACHE`, `GOTMPDIR`, and `GOENV` inside the sandbox. Module checksum verification (`sum.golang.org`) and `go install` work out of the box without `GOSUMDB=off`.
+- Pure-Go cross-compilation works directly inside the sandbox with `CGO_ENABLED=0`:
+  ```bash
+  CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="-s -w" -o <bin>.exe .
+  GOOS=js GOARCH=wasm go build -ldflags="-s -w" -o <bin>.wasm .
+  ```
+- Verify with `gofmt -l .`, `go vet ./...`, `go test -race ./...` (when applicable), plus `staticcheck ./...` / `errcheck ./...` if installed, and your deterministic simulator / real-binary e2e gate.
 
 ## 2. Go TigerStyle Notes
 

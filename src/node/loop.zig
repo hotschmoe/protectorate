@@ -150,7 +150,7 @@ pub const HelloSource = struct {
             .quarantined = quarantined,
             .addrs = self.addrs,
             .inventory = if (with_inventory) self.inventory else null,
-            .sample = sys.collect_sample(self.io),
+            .sample = sys.collect_sample_with_ports(arena, self.io),
             .presence = presence,
         } };
         return msg.encode_fixed(out, request) catch error.HelloTooLarge;

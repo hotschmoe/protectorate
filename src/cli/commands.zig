@@ -85,7 +85,7 @@ pub fn dispatch_cli(init: std.process.Init, arena: std.mem.Allocator) !Action {
         } else if (std.mem.eql(u8, arg, "--fleet-listen") and i + 1 < args.len) {
             i += 1;
             fleet_opt = args[i];
-        } else if (std.mem.eql(u8, arg, "--url") and i + 1 < args.len) {
+        } else if (pos.items.len == 0 and std.mem.eql(u8, arg, "--url") and i + 1 < args.len) {
             i += 1;
             url_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--token") and i + 1 < args.len) {
@@ -214,6 +214,9 @@ pub fn dispatch_cli(init: std.process.Init, arena: std.mem.Allocator) !Action {
     }
     if (std.mem.eql(u8, sub, "device") and pos.items.len >= 2) {
         return .{ .exit = try cmd_device(arena, init.io, &cl, pos.items[1..], json_out) };
+    }
+    if (std.mem.eql(u8, sub, "preview")) {
+        return .{ .exit = try cmd_preview(arena, init.io, &cl, pos.items[1..], json_out) };
     }
     if (std.mem.eql(u8, sub, "quota")) {
         return .{ .exit = try call_and_render(arena, init.io, &cl, "ListQuotas", "{}", json_out, render.print_quota_list) };
@@ -1902,6 +1905,133 @@ fn resolve_hub_home(arena: std.mem.Allocator, env: *const std.process.Environ.Ma
     return arena.dupe(u8, ".protectorate");
 }
 
+fn cmd_preview(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cl: *const client.Client,
+    rest: []const []const u8,
+    json_out: bool,
+) !u8 {
+    if (rest.len == 0 or std.mem.eql(u8, rest[0], "list") or std.mem.eql(u8, rest[0], "ls")) {
+        return try call_and_render(arena, io, cl, "ListPreviews", "{}", json_out, render.print_preview_list);
+    }
+    const verb = rest[0];
+    if (std.mem.eql(u8, verb, "start") and rest.len >= 2) {
+        const name = rest[1];
+        var dir: ?[]const u8 = null;
+        var cwd: ?[]const u8 = null;
+        var port: ?u32 = null;
+        var https = false;
+        var coop = false;
+        var sleeve_id: ?[]const u8 = null;
+        var note: []const u8 = "";
+        var argv: std.ArrayList([]const u8) = .empty;
+        var i: usize = 2;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (std.mem.eql(u8, a, "--")) {
+                i += 1;
+                while (i < rest.len) : (i += 1) try argv.append(arena, rest[i]);
+                break;
+            } else if (std.mem.eql(u8, a, "--dir") and i + 1 < rest.len) {
+                i += 1;
+                dir = rest[i];
+            } else if (std.mem.eql(u8, a, "--cwd") and i + 1 < rest.len) {
+                i += 1;
+                cwd = rest[i];
+            } else if (std.mem.eql(u8, a, "--port") and i + 1 < rest.len) {
+                i += 1;
+                port = std.fmt.parseInt(u32, rest[i], 10) catch null;
+            } else if (std.mem.eql(u8, a, "--https")) {
+                https = true;
+            } else if (std.mem.eql(u8, a, "--coop")) {
+                coop = true;
+            } else if (std.mem.eql(u8, a, "--sleeve") and i + 1 < rest.len) {
+                i += 1;
+                sleeve_id = rest[i];
+            } else if (std.mem.eql(u8, a, "--note") and i + 1 < rest.len) {
+                i += 1;
+                note = rest[i];
+            }
+        }
+        // Resolve relative --dir from caller cwd when invoked from the owner shell.
+        if (dir) |d| {
+            if (!std.fs.path.isAbsolute(d)) {
+                dir = std.Io.Dir.cwd().realPathFileAlloc(io, d, arena) catch d;
+            }
+        }
+        if (cwd) |c| {
+            if (!std.fs.path.isAbsolute(c)) {
+                cwd = std.Io.Dir.cwd().realPathFileAlloc(io, c, arena) catch c;
+            }
+        }
+        const body = try schema.encode_alloc(arena, schema.StartPreviewRequest{
+            .name = name,
+            .dir = dir,
+            .argv = argv.items,
+            .cwd = cwd,
+            .port = port,
+            .https = https,
+            .coop = coop,
+            .sleeve_id = sleeve_id,
+            .note = note,
+        });
+        return try call_and_render(arena, io, cl, "StartPreview", body, json_out, render.print_preview);
+    }
+    if (std.mem.eql(u8, verb, "register") and rest.len >= 2) {
+        const name = rest[1];
+        var target_url: ?[]const u8 = null;
+        var host: ?[]const u8 = null;
+        var port: ?u32 = null;
+        var https = false;
+        var sleeve_id: ?[]const u8 = null;
+        var node_id: ?[]const u8 = null;
+        var note: []const u8 = "";
+        var i: usize = 2;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if ((std.mem.eql(u8, a, "--url") or std.mem.eql(u8, a, "--target")) and i + 1 < rest.len) {
+                i += 1;
+                target_url = rest[i];
+            } else if (std.mem.eql(u8, a, "--host") and i + 1 < rest.len) {
+                i += 1;
+                host = rest[i];
+            } else if (std.mem.eql(u8, a, "--port") and i + 1 < rest.len) {
+                i += 1;
+                port = std.fmt.parseInt(u32, rest[i], 10) catch null;
+            } else if (std.mem.eql(u8, a, "--https")) {
+                https = true;
+            } else if (std.mem.eql(u8, a, "--sleeve") and i + 1 < rest.len) {
+                i += 1;
+                sleeve_id = rest[i];
+            } else if (std.mem.eql(u8, a, "--node") and i + 1 < rest.len) {
+                i += 1;
+                node_id = rest[i];
+            } else if (std.mem.eql(u8, a, "--note") and i + 1 < rest.len) {
+                i += 1;
+                note = rest[i];
+            }
+        }
+        const body = try schema.encode_alloc(arena, schema.RegisterPreviewRequest{
+            .name = name,
+            .url = target_url,
+            .host = host,
+            .port = port,
+            .https = https,
+            .sleeve_id = sleeve_id,
+            .node_id = node_id,
+            .note = note,
+        });
+        return try call_and_render(arena, io, cl, "RegisterPreview", body, json_out, render.print_preview);
+    }
+    if ((std.mem.eql(u8, verb, "stop") or std.mem.eql(u8, verb, "rm")) and rest.len >= 2) {
+        const body = try schema.encode_alloc(arena, schema.PreviewRef{ .id_or_name = rest[1] });
+        return try call_and_render(arena, io, cl, "StopPreview", body, json_out, render.print_ok);
+    }
+    try render.print_out(io, "usage: protectorate preview (list | start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--sleeve S] [--note T] | register <name> (--url URL | --port N [--host H] [--https]) [--node N] [--sleeve S] [--note T] | stop <name|id>)\n", .{});
+    return 2;
+}
+
 fn print_usage(io: std.Io) !void {
     try render.print_out(
         io,
@@ -1926,6 +2056,7 @@ fn print_usage(io: std.Io) !void {
         \\  protectorate [--json] envoy (send <text> [--as <name>] | wait [<rid>] [--timeout <s>] | read [opts] | token)
         \\  protectorate [--json] history (search <query> [opts] | read (--doc <id> | <session>) [opts])
         \\  protectorate [--json] device (list | add <name> | pair <code> | revoke <id>)
+        \\  protectorate [--json] preview (list | start <name> (--dir <dir> | -- <argv...>) [--port <n>] [--https] [--coop] | register <name> (--url <u...> | --port <n>) | stop <name>)
         \\  protectorate rpc <Method> [<json>]
         \\  protectorate [--envoy] [--token-file <path>] [--as <name>] mcp
         \\

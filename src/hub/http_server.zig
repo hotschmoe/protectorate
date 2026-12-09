@@ -836,7 +836,7 @@ pub const HttpServer = struct {
             return self.respond(slot, 200, json_type, body, false, "");
         }
         if (req.method == .get and std.mem.eql(u8, path, "/api/events")) return self.submit_job(slot, .events);
-        if (req.method == .get and std.mem.startsWith(u8, path, "/api/client/")) return self.submit_job(slot, .client);
+        if (req.method == .get and (std.mem.startsWith(u8, path, "/api/client/") or std.mem.eql(u8, path, "/api/preview-ca.crt"))) return self.submit_job(slot, .client);
         if (std.mem.startsWith(u8, path, "/api/")) return self.respond(slot, 404, json_type, api_missing_body, false, "");
         if (is_get) return self.serve_asset(slot, path);
         self.respond(slot, 404, text_type, "not found", false, "");
@@ -1186,6 +1186,15 @@ pub const HttpServer = struct {
 
     fn run_client(self: *HttpServer, slot: *Slot, arena: std.mem.Allocator) Done {
         if (self.principal_of(slot) == null) return canned(401, json_type, unauthorized_body);
+        if (std.mem.eql(u8, slot.path, "/api/preview-ca.crt")) {
+            const ca_path = (self.rt.previews.ca_cert_path(arena) catch null) orelse return canned(404, json_type, asset_missing_body);
+            const file = std.Io.Dir.cwd().openFile(self.io, ca_path, .{}) catch return canned(404, json_type, asset_missing_body);
+            const st = file.stat(self.io) catch {
+                file.close(self.io);
+                return .failed;
+            };
+            return .{ .file = .{ .file = file, .size = st.size, .content_type = "application/x-x509-ca-cert" } };
+        }
         const name = slot.path["/api/client/".len..];
         const asset_path = (self.rt.resolve_client_asset_path(arena, name) catch null) orelse return canned(404, json_type, asset_missing_body);
         const file = std.Io.Dir.cwd().openFile(self.io, asset_path, .{}) catch return canned(404, json_type, asset_missing_body);

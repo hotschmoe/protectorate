@@ -58,7 +58,8 @@ fn classify(rel_path: []const u8) ?Classification {
     }
     if (std.mem.eql(u8, rel_path, "child_process.zig") or
         std.mem.eql(u8, rel_path, "qr.zig") or
-        std.mem.eql(u8, rel_path, "json_util.zig"))
+        std.mem.eql(u8, rel_path, "json_util.zig") or
+        std.mem.eql(u8, rel_path, "listening_ports.zig"))
     {
         return .{ .tier = .l1, .group = .root };
     }

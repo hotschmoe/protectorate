@@ -198,6 +198,28 @@ const CoreWorld = struct {
                         }
                     }
                 },
+                .notify_envoy => |ne| {
+                    if (self.st.sleeves.get(ne.sleeve_id)) |rsl| {
+                        tiger.assert(rsl.role == .root);
+                    }
+                    if (self.st.sleeves.get(ne.envoy_id)) |esl| {
+                        tiger.assert(esl.role == .envoy);
+                        if (esl.lifecycle != .removed and esl.lifecycle != .parked) {
+                            const prefix = if (ne.is_d9) "mail-erep" else "rep-envoy";
+                            const req_id = try std.fmt.allocPrint(self.gpa, "{s}-{d}", .{ prefix, self.next_id });
+                            defer self.gpa.free(req_id);
+                            self.next_id += 1;
+                            _ = try self.apply_checked(.{ .prompt_enqueued = .{
+                                .sleeve_id = ne.envoy_id,
+                                .request_id = req_id,
+                                .from = ne.sleeve_id,
+                                .kind = if (ne.is_d9) .agent_mail else .report,
+                                .mode = .queue,
+                                .text = "sleeve report",
+                            } }, &sub_intents);
+                        }
+                    }
+                },
                 .compact_incarnation => |ci| {
                     if (self.rng.boolean()) {
                         _ = try self.apply_checked(.{ .compacted = .{
@@ -305,13 +327,14 @@ const CoreWorld = struct {
                 if (self.sleeve_ids.items.len == 0) return;
                 const sid = self.sleeve_ids.items[self.rng.uintLessThan(usize, self.sleeve_ids.items.len)];
                 const is_mail = self.rng.boolean();
+                const from_envoy = is_mail and self.rng.boolean();
                 const req = try std.fmt.allocPrint(self.gpa, "{s}-{d}", .{ if (is_mail) "mail" else "own", self.next_id });
                 defer self.gpa.free(req);
                 self.next_id += 1;
                 _ = try self.apply_checked(.{ .prompt_enqueued = .{
                     .sleeve_id = sid,
                     .request_id = req,
-                    .from = if (is_mail) "sl-worker" else "owner",
+                    .from = if (from_envoy) "envoy" else if (is_mail) "sl-worker" else "owner",
                     .kind = if (is_mail) .mail else .prompt,
                     .mode = if (self.rng.uintLessThan(u8, 4) == 0) .steer else .queue,
                     .text = "do step work",
@@ -1579,8 +1602,211 @@ fn run_transition_gating_and_bounds_oracle(gpa: std.mem.Allocator) !void {
         .turn_end = .end_turn,
         .declared_status = .blocked,
     } } }, &intents));
+    sl_seq += 1;
     tiger.assert(sl_st.sleeves.get("sl-u").?.until_done_left == 0);
     for (intents.items) |it| tiger.assert(it != .deliver_prompt);
+
+    // Async root-to-Envoy settle notification: only when Envoy dispatched and sleeve settles idle.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .sleeve_created = .{
+        .sleeve_id = "envoy",
+        .name = "envoy",
+        .role = .envoy,
+        .path = "/tmp/envoy",
+        .workspace_id = "ws-envoy",
+        .layout = .shared,
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .provisioned = .{ .sleeve_id = "envoy" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .launched = .{
+        .sleeve_id = "envoy",
+        .g = 1,
+        .harness = .pi_local,
+        .mode = .headless,
+        .model_name = "m",
+        .provider = "p",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .session_bound = .{ .sleeve_id = "envoy", .g = 1, .native_id = "e1" } } }, &intents));
+    sl_seq += 1;
+
+    // Envoy dispatches root sleeve with --until-done 1: turn 1 continuing auto-continues without notifying Envoy.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-u",
+        .request_id = "env-req-1",
+        .from = "envoy",
+        .kind = .mail,
+        .mode = .queue,
+        .text = "build feature",
+        .until_done = 1,
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(sl_st.sleeves.get("sl-u").?.report_to_envoy);
+    tiger.assert(!sl_st.sleeves.get("sl-u").?.report_d9);
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "sl-u", .g = 1, .request_id = "env-req-1" } } }, &intents));
+    sl_seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-u",
+        .g = 1,
+        .turn_end = .end_turn,
+        .declared_status = .continuing,
+    } } }, &intents));
+    sl_seq += 1;
+    var saw_notify = false;
+    var saw_deliver = false;
+    for (intents.items) |it| {
+        if (it == .notify_envoy) saw_notify = true;
+        if (it == .deliver_prompt) saw_deliver = true;
+    }
+    tiger.assert(!saw_notify and saw_deliver);
+
+    // Continuation turn settles done -> now notifies Envoy (non-D9).
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "sl-u", .g = 1 } } }, &intents));
+    sl_seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-u",
+        .g = 1,
+        .turn_end = .end_turn,
+        .declared_status = .done,
+    } } }, &intents));
+    sl_seq += 1;
+    saw_notify = false;
+    for (intents.items) |it| {
+        if (it == .notify_envoy) {
+            saw_notify = true;
+            tiger.assert(std.mem.eql(u8, it.notify_envoy.envoy_id, "envoy"));
+            tiger.assert(std.mem.eql(u8, it.notify_envoy.sleeve_id, "sl-u"));
+            tiger.assert(it.notify_envoy.status == .done);
+            tiger.assert(!it.notify_envoy.is_d9);
+        }
+    }
+    tiger.assert(saw_notify);
+
+    // Owner direct prompt clears report_to_envoy so owner-only turns don't wake Envoy.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-u",
+        .request_id = "own-req-2",
+        .from = "owner",
+        .kind = .prompt,
+        .mode = .queue,
+        .text = "quick direct question",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(!sl_st.sleeves.get("sl-u").?.report_to_envoy);
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "sl-u", .g = 1, .request_id = "own-req-2" } } }, &intents));
+    sl_seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-u",
+        .g = 1,
+        .turn_end = .end_turn,
+    } } }, &intents));
+    sl_seq += 1;
+    for (intents.items) |it| tiger.assert(it != .notify_envoy);
+
+    // Explicit mail from root sleeve to Envoy during a turn suppresses duplicate auto-settle notify_envoy,
+    // and pi_local sleeve auto-compacts at sleeve_context_ceiling.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-u",
+        .request_id = "env-req-3",
+        .from = "envoy",
+        .kind = .mail,
+        .mode = .queue,
+        .text = "do work and mail me",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "sl-u", .g = 1, .request_id = "env-req-3" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "envoy",
+        .request_id = "mail-from-root-1",
+        .from = "sleeve:worker",
+        .kind = .mail,
+        .mode = .queue,
+        .text = "[from sleeve worker]\ndone",
+    } } }, &intents));
+    sl_seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-u",
+        .g = 1,
+        .turn_end = .end_turn,
+        .context_tokens = model.sleeve_context_ceiling,
+    } } }, &intents));
+    sl_seq += 1;
+    for (intents.items) |it| {
+        tiger.assert(it != .notify_envoy);
+        // Codex does not support native in-place compact, so sleeve ceiling must not resleeve it.
+        tiger.assert(it != .compact_incarnation);
+    }
+
+    // Child pi_local sleeve mailing parent during its turn suppresses duplicate notify_parent on normal settle,
+    // and auto-compacts at sleeve_context_ceiling.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .sleeve_created = .{
+        .sleeve_id = "sl-c",
+        .name = "c",
+        .role = .child,
+        .path = "/tmp/u-child",
+        .workspace_id = "ws-u",
+        .parent_id = "sl-u",
+        .layout = .worktree,
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .provisioned = .{ .sleeve_id = "sl-c" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .launched = .{
+        .sleeve_id = "sl-c",
+        .g = 1,
+        .harness = .pi_local,
+        .mode = .headless,
+        .model_name = "m",
+        .provider = "p",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .session_bound = .{ .sleeve_id = "sl-c", .g = 1, .native_id = "c1" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-c",
+        .request_id = "c-req-1",
+        .from = "sleeve:worker",
+        .kind = .mail,
+        .mode = .queue,
+        .text = "work",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "sl-c", .g = 1, .request_id = "c-req-1" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-u",
+        .request_id = "mail-from-child-1",
+        .from = "sleeve:c",
+        .kind = .mail,
+        .mode = .queue,
+        .text = "[from sleeve c]\ndone",
+    } } }, &intents));
+    sl_seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-c",
+        .g = 1,
+        .turn_end = .end_turn,
+        .context_tokens = model.sleeve_context_ceiling,
+    } } }, &intents));
+    var saw_compact = false;
+    for (intents.items) |it| {
+        tiger.assert(it != .notify_parent);
+        if (it == .compact_incarnation and std.mem.eql(u8, it.compact_incarnation.sleeve_id, "sl-c")) {
+            saw_compact = true;
+        }
+    }
+    tiger.assert(saw_compact);
 }
 
 pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {

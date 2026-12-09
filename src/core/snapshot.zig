@@ -5,7 +5,7 @@ const event = @import("event.zig");
 const intent = @import("intent.zig");
 const state = @import("state.zig");
 
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 2;
 pub const max_str_len: usize = 4 << 20;
 pub const max_items: usize = 65536;
 pub const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
@@ -177,6 +177,8 @@ pub fn encode_state(gpa: std.mem.Allocator, st: *const state.State) ![]u8 {
                 try put_opt_str(gpa, &out, inc.delivered_request_id);
                 try put_opt_enum(model.MsgKind, gpa, &out, inc.delivered_kind);
                 try put_bool(gpa, &out, inc.turn_is_agent_mail);
+                try put_bool(gpa, &out, inc.mailed_parent_in_turn);
+                try put_bool(gpa, &out, inc.mailed_envoy_in_turn);
                 if (inc.next_launch) |nl| {
                     try put_u8(gpa, &out, 1);
                     try put_u8(gpa, &out, @intFromEnum(nl.harness));
@@ -241,6 +243,8 @@ pub fn encode_state(gpa: std.mem.Allocator, st: *const state.State) ![]u8 {
             try put_time_window(16, gpa, &out, sl.strike_win);
             try put_opt_i64(gpa, &out, sl.last_oom_ms);
             try put_bool(gpa, &out, sl.oom_notice_pending);
+            try put_bool(gpa, &out, sl.report_to_envoy);
+            try put_bool(gpa, &out, sl.report_d9);
         }
     }
 
@@ -482,7 +486,7 @@ pub fn decode_state(gpa: std.mem.Allocator, raw: []const u8) SnapshotError!state
 
     var r = Reader{ .b = body };
     const ver = try r.r_u32();
-    if (ver != format_version) return error.UnsupportedVersion;
+    if (ver != 1 and ver != format_version) return error.UnsupportedVersion;
     st.event_seq = try r.r_u64();
     st.envoy_mail_win = try r.r_time_window(32);
 
@@ -526,6 +530,8 @@ pub fn decode_state(gpa: std.mem.Allocator, raw: []const u8) SnapshotError!state
                 const delivered_request_id = try r.r_opt_str(&st);
                 const delivered_kind = try r.r_opt_enum(model.MsgKind);
                 const turn_is_agent_mail = try r.r_bool();
+                const mailed_parent_in_turn = if (ver >= 2) try r.r_bool() else false;
+                const mailed_envoy_in_turn = if (ver >= 2) try r.r_bool() else false;
                 const next_launch: ?state.PendingLaunch = switch (try r.r_u8()) {
                     0 => null,
                     1 => .{
@@ -575,6 +581,8 @@ pub fn decode_state(gpa: std.mem.Allocator, raw: []const u8) SnapshotError!state
                     .delivered_request_id = delivered_request_id,
                     .delivered_kind = delivered_kind,
                     .turn_is_agent_mail = turn_is_agent_mail,
+                    .mailed_parent_in_turn = mailed_parent_in_turn,
+                    .mailed_envoy_in_turn = mailed_envoy_in_turn,
                     .next_launch = next_launch,
                     .classified_exit = classified_exit,
                 };
@@ -641,6 +649,8 @@ pub fn decode_state(gpa: std.mem.Allocator, raw: []const u8) SnapshotError!state
             .strike_win = try r.r_time_window(16),
             .last_oom_ms = try r.r_opt_i64(),
             .oom_notice_pending = try r.r_bool(),
+            .report_to_envoy = if (ver >= 2) try r.r_bool() else false,
+            .report_d9 = if (ver >= 2) try r.r_bool() else false,
         };
         try st.sleeves.put(a, id, sl);
     }

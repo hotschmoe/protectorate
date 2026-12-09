@@ -68,3 +68,19 @@ void _flush() {
 String? pageOrigin() => null;
 
 void dropQueryParam(String key) {}
+
+Future<void> openUrl(String url) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
+  try {
+    if (Platform.isAndroid) {
+      await const MethodChannel('protectorate/files').invokeMethod<void>('openUrl', {'url': url});
+    } else if (Platform.isMacOS) {
+      await Process.start('open', [url], mode: ProcessStartMode.detached);
+    } else if (Platform.isWindows) {
+      await Process.start('cmd', ['/c', 'start', '', url], mode: ProcessStartMode.detached);
+    } else {
+      await Process.start('xdg-open', [url], mode: ProcessStartMode.detached);
+    }
+  } catch (_) {}
+}
