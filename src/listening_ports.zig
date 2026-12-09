@@ -38,9 +38,24 @@ pub fn is_non_loopback_host(host: []const u8) bool {
     return true;
 }
 
+fn read_proc_file(arena: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) ?[]const u8 {
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var out: std.ArrayList(u8) = .empty;
+    var tmp: [8192]u8 = undefined;
+    var bufs = [_][]u8{&tmp};
+    while (out.items.len < max_bytes) {
+        const n = f.readStreaming(io, &bufs) catch break;
+        if (n == 0) break;
+        out.appendSlice(arena, tmp[0..n]) catch break;
+    }
+    if (out.items.len == 0) return null;
+    return out.items;
+}
+
 pub fn primary_lan_ip(arena: std.mem.Allocator, io: std.Io) ?[]const u8 {
     if (comptime builtin.os.tag != .linux) return null;
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, "/proc/net/fib_trie", arena, .limited(512 * 1024)) catch return null;
+    const raw = read_proc_file(arena, io, "/proc/net/fib_trie", 512 * 1024) orelse return null;
     var best_rfc1918: ?[]const u8 = null;
     var best_other: ?[]const u8 = null;
     var prev_ip: ?[]const u8 = null;
@@ -161,7 +176,7 @@ fn parse_proc_net_tcp(
     is_v4: bool,
     out: *std.ArrayList(RawSock),
 ) void {
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(512 * 1024)) catch return;
+    const raw = read_proc_file(arena, io, path, 512 * 1024) orelse return;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     _ = lines.next(); // header
     while (lines.next()) |raw_line| {
