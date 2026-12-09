@@ -26,6 +26,9 @@ enum Glyph {
   menu,
   alert,
   download,
+  copy,
+  previews,
+  external,
 }
 
 class Icon16 extends StatelessWidget {
@@ -194,6 +197,36 @@ class _GlyphPainter extends CustomPainter {
         poly([const Offset(4.5, 6.75), const Offset(8, 10.25), const Offset(11.5, 6.75)]);
         poly([const Offset(2.5, 11), const Offset(2.5, 13.5), const Offset(13.5, 13.5),
             const Offset(13.5, 11)]);
+      case Glyph.copy:
+        canvas.drawRRect(rr(5.5, 5.5, 13.25, 13.25, 1.5), s);
+        final back = Path()
+          ..moveTo(10.5, 5.5)
+          ..lineTo(10.5, 3.75)
+          ..arcToPoint(const Offset(9.25, 2.5), radius: const Radius.circular(1.25), clockwise: false)
+          ..lineTo(3.75, 2.5)
+          ..arcToPoint(const Offset(2.5, 3.75), radius: const Radius.circular(1.25), clockwise: false)
+          ..lineTo(2.5, 9.25)
+          ..arcToPoint(const Offset(3.75, 10.5), radius: const Radius.circular(1.25), clockwise: false)
+          ..lineTo(5.5, 10.5);
+        canvas.drawPath(back, s);
+      case Glyph.previews:
+        canvas.drawCircle(const Offset(8, 8), 5.75, s);
+        line(2.25, 8, 13.75, 8);
+        canvas.drawOval(const Rect.fromLTWH(5.25, 2.25, 5.5, 11.5), s);
+      case Glyph.external:
+        poly([
+          const Offset(9.5, 2.5),
+          const Offset(13.5, 2.5),
+          const Offset(13.5, 6.5),
+        ]);
+        line(7.5, 8.5, 13.5, 2.5);
+        poly([
+          const Offset(7, 3.5),
+          const Offset(3, 3.5),
+          const Offset(3, 13),
+          const Offset(12.5, 13),
+          const Offset(12.5, 9),
+        ]);
     }
   }
 

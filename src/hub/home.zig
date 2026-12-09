@@ -39,6 +39,8 @@ pub const ConfigFile = struct {
     quota_local_provider: ?[]const u8 = null,
     projects_dir: ?[]const u8 = null,
     max_artifacts_mb: u64 = 512,
+    preview_port_min: u32 = 8100,
+    preview_port_max: u32 = 8199,
 
     pub fn sleeve_memory_limit(self: *const ConfigFile, sleeve_name: []const u8) ?u64 {
         const limit = self.sleeve_memory_max_overrides.map.get(sleeve_name) orelse self.sleeve_memory_max;
@@ -74,6 +76,7 @@ pub const HubHome = struct {
     clients_path: []const u8,
     cache_path: []const u8,
     guides_path: []const u8,
+    previews_path: []const u8,
 
     mu: std.Io.Mutex = .init,
     hub_keypair: noise.KeyPair,
@@ -124,6 +127,8 @@ pub const HubHome = struct {
         errdefer gpa.free(cache_path);
         const guides_path = try std.fs.path.join(gpa, &.{ root_path, "guides" });
         errdefer gpa.free(guides_path);
+        const previews_path = try std.fs.path.join(gpa, &.{ root_path, "previews" });
+        errdefer gpa.free(previews_path);
 
         for ([_][]const u8{
             "journal",
@@ -134,10 +139,14 @@ pub const HubHome = struct {
             "releases",
             "clients",
             "guides",
+            "previews",
             "cache/zig",
             "cache/cargo",
             "cache/go-build",
             "cache/go-mod",
+            "cache/gopath",
+            "cache/gopath/bin",
+            "cache/gopath/pkg/sumdb",
             "cache/pub",
         }) |sub| {
             try root_dir.createDirPath(io, sub);
@@ -158,6 +167,7 @@ pub const HubHome = struct {
             .clients_path = clients_path,
             .cache_path = cache_path,
             .guides_path = guides_path,
+            .previews_path = previews_path,
             .hub_keypair = undefined,
             .owner_token = "",
             .envoy_token = "",
@@ -180,6 +190,7 @@ pub const HubHome = struct {
         self.gpa.free(self.clients_path);
         self.gpa.free(self.cache_path);
         self.gpa.free(self.guides_path);
+        self.gpa.free(self.previews_path);
         self.gpa.free(self.owner_token);
         self.gpa.free(self.envoy_token);
         self.gpa.free(self.hub_secret_hex);

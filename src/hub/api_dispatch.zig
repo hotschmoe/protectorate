@@ -374,11 +374,30 @@ pub fn dispatch(
 
         if (req.message) |msg_txt| {
             const rid = try rt.gen_id(a, "req");
+            var msg_from: []const u8 = "owner";
+            var msg_kind: model.MsgKind = .prompt;
+            switch (caller) {
+                .envoy => {
+                    msg_from = "envoy";
+                    msg_kind = .mail;
+                },
+                .sleeve => |caller_sid| {
+                    var caller_name: []const u8 = caller_sid;
+                    rt.state_mu.lockUncancelable(rt.io);
+                    if (rt.core_state.sleeves.get(caller_sid)) |csl| {
+                        caller_name = try a.dupe(u8, csl.name);
+                    }
+                    rt.state_mu.unlock(rt.io);
+                    msg_from = try std.fmt.allocPrint(a, "sleeve:{s}", .{caller_name});
+                    msg_kind = .mail;
+                },
+                .owner, .device => {},
+            }
             rt.commit(.{ .prompt_enqueued = .{
                 .sleeve_id = sid,
                 .request_id = rid,
-                .from = "owner",
-                .kind = .prompt,
+                .from = msg_from,
+                .kind = msg_kind,
                 .mode = .queue,
                 .text = msg_txt,
                 .until_done = req.until_done,
@@ -1282,6 +1301,92 @@ pub fn dispatch(
             .quarantined = rep.quarantined,
             .detail = rep.detail,
         });
+    } else if (std.mem.eql(u8, method, "ListPreviews")) {
+        return ok_json(rt.gpa, try rt.view_previews(a));
+    } else if (std.mem.eql(u8, method, "StartPreview")) {
+        var req = schema.decode_arena(schema.StartPreviewRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| {
+                if (req.sleeve_id == null) req.sleeve_id = caller_sid;
+                var ws_path: ?[]const u8 = null;
+                rt.state_mu.lockUncancelable(rt.io);
+                if (rt.core_state.sleeves.get(caller_sid)) |csl| {
+                    ws_path = a.dupe(u8, csl.path) catch null;
+                }
+                rt.state_mu.unlock(rt.io);
+                if (ws_path) |ws| {
+                    if (req.dir) |d| {
+                        if (!std.fs.path.isAbsolute(d)) {
+                            req.dir = try std.fs.path.join(a, &.{ ws, d });
+                        }
+                    }
+                    if (req.cwd) |c| {
+                        if (!std.fs.path.isAbsolute(c)) {
+                            req.cwd = try std.fs.path.join(a, &.{ ws, c });
+                        }
+                    } else if (req.argv.len > 0) {
+                        req.cwd = ws;
+                    }
+                }
+            },
+            else => {},
+        };
+        if (req.sleeve_id) |sid| {
+            if (rt.resolve_sleeve_id(a, sid)) |resolved| {
+                req.sleeve_id = resolved;
+                if (req.dir) |d| {
+                    if (!std.fs.path.isAbsolute(d)) {
+                        rt.state_mu.lockUncancelable(rt.io);
+                        const ws = if (rt.core_state.sleeves.get(resolved)) |sl| (a.dupe(u8, sl.path) catch null) else null;
+                        rt.state_mu.unlock(rt.io);
+                        if (ws) |w| req.dir = try std.fs.path.join(a, &.{ w, d });
+                    }
+                }
+            }
+        }
+        const prev = rt.previews.start(a, rt.env, req) catch |err| return switch (err) {
+            error.InvalidName => err_json(rt.gpa, .invalid, "invalid preview name"),
+            error.MissingTarget => err_json(rt.gpa, .invalid, "specify --dir or command argv"),
+            error.AmbiguousTarget => err_json(rt.gpa, .invalid, "specify either --dir or command argv, not both"),
+            error.DirNotFound => err_json(rt.gpa, .not_found, "preview directory not found"),
+            error.InvalidPort => err_json(rt.gpa, .invalid, "invalid port (use 1024-65535)"),
+            error.PortInUse => err_json(rt.gpa, .conflict, "port already in use"),
+            error.NoFreePort => err_json(rt.gpa, .unavailable, "no free preview port in configured range"),
+            error.TlsCertGenFailed => err_json(rt.gpa, .internal, "failed to generate TLS cert with openssl"),
+            else => err_json(rt.gpa, .internal, @errorName(err)),
+        };
+        rt.stream_hub.publish_raw(.{ .preview = .{ .seq = 0, .preview = prev } });
+        rt.record_hub_event(.hub, "preview", prev.name, prev.url, .info);
+        return ok_json(rt.gpa, prev);
+    } else if (std.mem.eql(u8, method, "RegisterPreview")) {
+        var req = schema.decode_arena(schema.RegisterPreviewRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| {
+                if (req.sleeve_id == null) req.sleeve_id = caller_sid;
+            },
+            else => {},
+        };
+        if (req.sleeve_id) |sid| {
+            if (rt.resolve_sleeve_id(a, sid)) |resolved| req.sleeve_id = resolved;
+        }
+        if (req.node_id) |nid| {
+            if (rt.resolve_node_id(a, nid)) |resolved| req.node_id = resolved;
+        }
+        const prev = rt.previews.register(a, req) catch |err| return switch (err) {
+            error.InvalidName => err_json(rt.gpa, .invalid, "invalid preview name"),
+            error.InvalidUrl => err_json(rt.gpa, .invalid, "url must start with http:// or https://"),
+            error.InvalidPort => err_json(rt.gpa, .invalid, "invalid port"),
+            else => err_json(rt.gpa, .internal, @errorName(err)),
+        };
+        rt.stream_hub.publish_raw(.{ .preview = .{ .seq = 0, .preview = prev } });
+        rt.record_hub_event(.hub, "preview", prev.name, prev.url, .info);
+        return ok_json(rt.gpa, prev);
+    } else if (std.mem.eql(u8, method, "StopPreview")) {
+        const req = schema.decode_arena(schema.PreviewRef, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const removed_id = (try rt.previews.stop(a, req.id_or_name)) orelse return err_json(rt.gpa, .not_found, "preview not found");
+        rt.stream_hub.publish_raw(.{ .preview_removed = .{ .seq = 0, .id = removed_id } });
+        rt.record_hub_event(.hub, "preview", req.id_or_name, "stopped", .info);
+        return ok_json(rt.gpa, schema.Empty{});
     } else if (std.mem.eql(u8, method, "ListDevices")) {
         const devs = try rt.hub_home.list_devices(a);
         return ok_json(rt.gpa, schema.DeviceList{ .devices = devs });

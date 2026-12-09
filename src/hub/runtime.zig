@@ -30,6 +30,8 @@ const brief = @import("brief.zig");
 const git = @import("git.zig");
 const fleet = @import("fleet.zig");
 const model_catalog = @import("model_catalog.zig");
+const previews_mod = @import("previews.zig");
+const listening_ports = @import("../listening_ports.zig");
 const guides_assets = @import("guides_assets");
 const gauge = @import("../net/gauge.zig");
 
@@ -58,11 +60,28 @@ const fence_lock_wait_ms: i64 = 2_000;
 pub const NodeTelemetry = struct {
     inventory: ?msg.Inventory = null,
     sample: ?msg.Sample = null,
+    lan_ip: ?[]u8 = null,
+    listening_ports: []msg.ListeningPort = &.{},
     presence: msg.Presence = .{ .state = .unknown },
     boot_id: []const u8 = "",
     quarantined: ?[]const u8 = null,
     last_error: ?[]const u8 = null,
     pending_update: ?[]const u8 = null,
+
+    fn free_dynamic(self: *NodeTelemetry, gpa: std.mem.Allocator) void {
+        if (self.lan_ip) |ip| {
+            gpa.free(ip);
+            self.lan_ip = null;
+        }
+        for (self.listening_ports) |p| {
+            gpa.free(p.bind);
+            gpa.free(p.process);
+        }
+        if (self.listening_ports.len > 0) {
+            gpa.free(self.listening_ports);
+            self.listening_ports = &.{};
+        }
+    }
 };
 
 pub const PendingReg = struct {
@@ -203,6 +222,7 @@ pub const Runtime = struct {
     transcripts: transcript.TranscriptStore,
     history: h_index.HistoryIndex,
     stream_hub: stream.StreamHub,
+    previews: previews_mod.PreviewManager,
     fleet_srv: fleet.FleetServer,
     pool_source_lock: std.atomic.Mutex = .unlocked,
     pool_source_context: ?*const anyopaque = null,
@@ -291,6 +311,24 @@ pub const Runtime = struct {
         var hub_stream = try stream.StreamHub.init(gpa, io);
         errdefer hub_stream.deinit();
 
+        var init_host_arena = std.heap.ArenaAllocator.init(gpa);
+        defer init_host_arena.deinit();
+        const default_preview_host = resolve_hub_lan_ip(
+            init_host_arena.allocator(),
+            io,
+            hh.config.advertise_addrs,
+            proxy_listen,
+        ) orelse "127.0.0.1";
+        var preview_mgr = try previews_mod.PreviewManager.init(
+            gpa,
+            io,
+            hh.previews_path,
+            hh.config.preview_port_min,
+            hh.config.preview_port_max,
+            default_preview_host,
+        );
+        errdefer preview_mgr.deinit();
+
         const rt = try gpa.create(Runtime);
         errdefer gpa.destroy(rt);
 
@@ -314,6 +352,7 @@ pub const Runtime = struct {
             .transcripts = tx_store,
             .history = h_idx,
             .stream_hub = hub_stream,
+            .previews = preview_mgr,
             .fleet_srv = undefined,
             .http_listen = http_listen,
             .proxy_listen = proxy_listen,
@@ -479,6 +518,7 @@ pub const Runtime = struct {
         while (drivers.next()) |dh| self.destroy_driver(dh.*, null);
         sessions.deinit(self.gpa);
 
+        self.previews.deinit();
         self.stream_hub.deinit();
         self.history.deinit();
         self.transcripts.deinit();
@@ -505,6 +545,8 @@ pub const Runtime = struct {
                 self.gpa.free(e.value_ptr.addrs);
             }
             self.pending_nodes.deinit(self.gpa);
+            var ntit = self.node_tele.valueIterator();
+            while (ntit.next()) |tel| tel.free_dynamic(self.gpa);
             self.node_tele.deinit(self.gpa);
             var jit = self.job_meta.iterator();
             while (jit.next()) |e| {
@@ -1084,7 +1126,7 @@ pub const Runtime = struct {
             },
             .write_brief => |wb| {
                 const summary = if (wb.cause == .handoff) "Context ceiling reached; auto-handoff" else "Auto handoff";
-                brief.write_handoff(self.gpa, self.io, self.hub_home.briefs_path, wb.sleeve_id, wb.g, wb.cause, summary) catch {};
+                self.write_sleeve_brief(ia, wb.sleeve_id, wb.g, wb.cause, summary);
             },
             .dispatch_job => |dj| {
                 self.dispatch_job_async(dj.job_id, dj.node_id);
@@ -1139,6 +1181,62 @@ pub const Runtime = struct {
                     } }) catch {};
                 }
             },
+            .notify_envoy => |ne| {
+                var deliver = false;
+                var sl_name: []const u8 = ne.sleeve_id;
+                {
+                    self.state_mu.lockUncancelable(self.io);
+                    if (self.core_state.sleeves.get(ne.envoy_id)) |esl| {
+                        if (esl.lifecycle != .removed and esl.lifecycle != .parked) deliver = true;
+                    }
+                    if (self.core_state.sleeves.get(ne.sleeve_id)) |rsl| {
+                        sl_name = ia.dupe(u8, rsl.name) catch ne.sleeve_id;
+                    }
+                    self.state_mu.unlock(self.io);
+                }
+                if (deliver) {
+                    const rid = self.gen_id(ia, "rep") catch "";
+                    const header = if (ne.park_reason) |pr|
+                        std.fmt.allocPrint(ia, "[sleeve report from {s} ({s})] parked reason={s} turn={d}", .{
+                            sl_name,
+                            ne.sleeve_id,
+                            @tagName(pr),
+                            ne.turn,
+                        }) catch "[sleeve report]"
+                    else blk: {
+                        const st_str: []const u8 = if (ne.status) |s| s.to_wire() else "settled";
+                        break :blk std.fmt.allocPrint(ia, "[sleeve report from {s} ({s})] turn={d} stop={s} status={s}", .{
+                            sl_name,
+                            ne.sleeve_id,
+                            ne.turn,
+                            @tagName(ne.turn_end),
+                            st_str,
+                        }) catch "[sleeve report]";
+                    };
+                    const raw_reply = self.transcripts.extract_reply(ia, ne.sleeve_id, null) catch "";
+                    const trimmed = std.mem.trim(u8, raw_reply, " \t\r\n");
+                    const txt = if (trimmed.len > 0) blk: {
+                        const clip = clip_utf8(trimmed, 2000);
+                        if (clip.len < trimmed.len) {
+                            break :blk std.fmt.allocPrint(ia, "{s}\n\n{s}\n... (truncated; run `protectorate sleeve transcript {s}` for full output)", .{
+                                header,
+                                clip,
+                                ne.sleeve_id,
+                            }) catch header;
+                        }
+                        break :blk std.fmt.allocPrint(ia, "{s}\n\n{s}", .{ header, clip }) catch header;
+                    } else header;
+                    const from = std.fmt.allocPrint(ia, "sleeve:{s}", .{sl_name}) catch sl_name;
+                    self.commit(.{ .prompt_enqueued = .{
+                        .sleeve_id = ne.envoy_id,
+                        .request_id = rid,
+                        .from = from,
+                        .kind = if (ne.is_d9) .agent_mail else .report,
+                        .mode = .queue,
+                        .text = txt,
+                    } }) catch {};
+                }
+            },
             .compact_incarnation => |ci| {
                 if (self.get_driver(ci.sleeve_id)) |dh| {
                     defer self.release_driver(dh);
@@ -1174,7 +1272,7 @@ pub const Runtime = struct {
             } else {
                 try out.appendSlice(arena, " | writable: workspace, $TMPDIR, build caches");
             }
-            try out.appendSlice(arena, " | guides: $PROTECTORATE_GUIDES | mail: `protectorate mail envoy \"<msg>\"` | end `--until-done` with `Status: done` or `Status: blocked`");
+            try out.appendSlice(arena, " | guides: $PROTECTORATE_GUIDES (see protectorate.md & pt-browse.mjs) | mail: `protectorate mail envoy \"<msg>\"` | preview: `protectorate preview start` | end `--until-done` with `Status: done` or `Status: blocked`");
         }
         if (h.memory_max_bytes) |limit| {
             const mib = limit / (1024 * 1024);
@@ -1245,22 +1343,28 @@ pub const Runtime = struct {
     pub fn sync_guides(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8) void {
         tiger.assert(dir_path.len > 0);
         std.Io.Dir.cwd().createDirPath(io, dir_path) catch return;
-        const stamp = std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ guide_stamp_prefix, version.version, guide_stamp_suffix }) catch return;
-        defer gpa.free(stamp);
+        const md_stamp = std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ guide_stamp_prefix, version.version, guide_stamp_suffix }) catch return;
+        defer gpa.free(md_stamp);
+        const js_prefix = "// protectorate-guide-version: ";
+        const js_stamp = std.fmt.allocPrint(gpa, "{s}{s}\n", .{ js_prefix, version.version }) catch return;
+        defer gpa.free(js_stamp);
 
         for (guides_assets.all) |guide| {
             const p = std.fs.path.join(gpa, &.{ dir_path, guide.name }) catch continue;
             defer gpa.free(p);
+            const is_js = std.mem.endsWith(u8, guide.name, ".mjs") or std.mem.endsWith(u8, guide.name, ".js");
+            const stamp = if (is_js) js_stamp else md_stamp;
+            const prefix = if (is_js) js_prefix else guide_stamp_prefix;
+            const stamped = std.mem.concat(gpa, u8, &.{ stamp, guide.body }) catch continue;
+            defer gpa.free(stamped);
             const should_write = blk: {
                 const existing = std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(256 * 1024)) catch break :blk true;
                 defer gpa.free(existing);
-                if (std.mem.startsWith(u8, existing, stamp)) break :blk false;
-                if (std.mem.startsWith(u8, existing, guide_stamp_prefix)) break :blk true;
+                if (std.mem.eql(u8, existing, stamped)) break :blk false;
+                if (std.mem.startsWith(u8, existing, prefix)) break :blk true;
                 break :blk false;
             };
             if (should_write) {
-                const stamped = std.mem.concat(gpa, u8, &.{ stamp, guide.body }) catch continue;
-                defer gpa.free(stamped);
                 std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = stamped }) catch {};
             }
         }
@@ -1280,7 +1384,7 @@ pub const Runtime = struct {
             const should_write = blk: {
                 const existing = std.Io.Dir.cwd().readFileAlloc(io, instr_p, gpa, .limited(256 * 1024)) catch break :blk true;
                 defer gpa.free(existing);
-                if (std.mem.startsWith(u8, existing, stamp)) break :blk false;
+                if (std.mem.eql(u8, existing, stamped)) break :blk false;
                 if (std.mem.startsWith(u8, existing, envoy_stamp_prefix)) break :blk true;
                 // Upgrade legacy hub-written unstamped envoy.md files without clobbering custom user docs.
                 if (std.mem.startsWith(u8, existing, "# Envoy\n")) break :blk true;
@@ -1384,6 +1488,8 @@ pub const Runtime = struct {
             const sleeve_tmp = std.Io.Dir.cwd().realPathFileAlloc(self.io, sleeve_tmp_raw, a) catch sleeve_tmp_raw;
             const xdg_cache = try std.fs.path.join(a, &.{ sleeve_tmp, "cache" });
             try std.Io.Dir.cwd().createDirPath(self.io, xdg_cache);
+            const xdg_config = try std.fs.path.join(a, &.{ sleeve_tmp, "config" });
+            try std.Io.Dir.cwd().createDirPath(self.io, xdg_config);
             const cargo_target: ?[]const u8 = if (sl_layout == .readonly) blk: {
                 const ct = try std.fs.path.join(a, &.{ sleeve_tmp, "target" });
                 try std.Io.Dir.cwd().createDirPath(self.io, ct);
@@ -1394,19 +1500,31 @@ pub const Runtime = struct {
             const cargo_home = try std.fs.path.join(a, &.{ cache_root, "cargo" });
             const go_cache = try std.fs.path.join(a, &.{ cache_root, "go-build" });
             const go_mod_cache = try std.fs.path.join(a, &.{ cache_root, "go-mod" });
+            const go_path = try std.fs.path.join(a, &.{ cache_root, "gopath" });
+            const go_bin = try std.fs.path.join(a, &.{ go_path, "bin" });
+            const go_env_file = try std.fs.path.join(a, &.{ sleeve_tmp, "go-env" });
             const pub_cache = try std.fs.path.join(a, &.{ cache_root, "pub" });
+            const sleeve_path = if (self.env.get("PATH")) |p|
+                try std.fmt.allocPrint(a, "{s}:{s}", .{ p, go_bin })
+            else
+                go_bin;
 
             for (s_spec.stripped_nested_env_keys) |k| {
                 _ = child_env.swapRemove(k);
             }
+            try child_env.put("PATH", sleeve_path);
             try child_env.put("TMPDIR", sleeve_tmp);
             try child_env.put("TEMP", sleeve_tmp);
             try child_env.put("TMP", sleeve_tmp);
             try child_env.put("XDG_CACHE_HOME", xdg_cache);
+            try child_env.put("XDG_CONFIG_HOME", xdg_config);
             try child_env.put("ZIG_GLOBAL_CACHE_DIR", zig_cache);
             try child_env.put("CARGO_HOME", cargo_home);
+            try child_env.put("GOPATH", go_path);
             try child_env.put("GOCACHE", go_cache);
             try child_env.put("GOMODCACHE", go_mod_cache);
+            try child_env.put("GOTMPDIR", sleeve_tmp);
+            try child_env.put("GOENV", go_env_file);
             try child_env.put("PUB_CACHE", pub_cache);
             if (cargo_target) |ct| try child_env.put("CARGO_TARGET_DIR", ct);
 
@@ -1461,14 +1579,16 @@ pub const Runtime = struct {
 
                     var env_set: std.ArrayList(s_spec.EnvVar) = .empty;
                     for (s_spec.default_env_allow_keys) |ek| {
-                        if (self.env.get(ek)) |ev| {
+                        if (std.mem.eql(u8, ek, "PATH")) {
+                            try env_set.append(a, .{ .key = "PATH", .value = sleeve_path });
+                        } else if (self.env.get(ek)) |ev| {
                             try env_set.append(a, .{ .key = ek, .value = ev });
                         }
                     }
                     if (host_home) |hh| {
                         try env_set.append(a, .{ .key = "HOME", .value = hh });
                     }
-                    for ([_][]const u8{ "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "XDG_CONFIG_HOME", "XDG_DATA_HOME" }) |ek| {
+                    for ([_][]const u8{ "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "XDG_DATA_HOME" }) |ek| {
                         if (self.env.get(ek)) |ev| {
                             try env_set.append(a, .{ .key = ek, .value = ev });
                         }
@@ -1478,10 +1598,14 @@ pub const Runtime = struct {
                         .{ .key = "TEMP", .value = sleeve_tmp },
                         .{ .key = "TMP", .value = sleeve_tmp },
                         .{ .key = "XDG_CACHE_HOME", .value = xdg_cache },
+                        .{ .key = "XDG_CONFIG_HOME", .value = xdg_config },
                         .{ .key = "ZIG_GLOBAL_CACHE_DIR", .value = zig_cache },
                         .{ .key = "CARGO_HOME", .value = cargo_home },
+                        .{ .key = "GOPATH", .value = go_path },
                         .{ .key = "GOCACHE", .value = go_cache },
                         .{ .key = "GOMODCACHE", .value = go_mod_cache },
+                        .{ .key = "GOTMPDIR", .value = sleeve_tmp },
+                        .{ .key = "GOENV", .value = go_env_file },
                         .{ .key = "PUB_CACHE", .value = pub_cache },
                         .{ .key = "PROTECTORATE_SLEEVE", .value = li.sleeve_id },
                         .{ .key = "PROTECTORATE_WORKSPACE", .value = sl_path },
@@ -2433,7 +2557,42 @@ pub const Runtime = struct {
                 .collected_at_ms = inv.collected_at_ms,
             };
         }
-        if (hello.sample) |smp| tel.sample = smp;
+        if (hello.sample) |smp| {
+            tel.free_dynamic(self.gpa);
+            var clean_smp = smp;
+            clean_smp.lan_ip = null;
+            clean_smp.listening_ports = &.{};
+            tel.sample = clean_smp;
+            if (smp.lan_ip) |ip| {
+                if (listening_ports.is_non_loopback_host(ip)) {
+                    tel.lan_ip = self.gpa.dupe(u8, ip) catch null;
+                }
+            }
+            if (smp.listening_ports.len > 0) {
+                const cap = @min(smp.listening_ports.len, 48);
+                if (self.gpa.alloc(msg.ListeningPort, cap)) |dst| {
+                    var filled: usize = 0;
+                    for (smp.listening_ports[0..cap]) |lp| {
+                        const bind_dup = self.gpa.dupe(u8, lp.bind) catch break;
+                        const proc_dup = self.gpa.dupe(u8, lp.process) catch {
+                            self.gpa.free(bind_dup);
+                            break;
+                        };
+                        dst[filled] = .{ .port = lp.port, .bind = bind_dup, .process = proc_dup };
+                        filled += 1;
+                    }
+                    if (filled == cap) {
+                        tel.listening_ports = dst;
+                    } else {
+                        for (dst[0..filled]) |lp| {
+                            self.gpa.free(lp.bind);
+                            self.gpa.free(lp.process);
+                        }
+                        self.gpa.free(dst);
+                    }
+                } else |_| {}
+            }
+        }
         if (hello.boot_id.len > 0) tel.boot_id = a.dupe(u8, hello.boot_id) catch tel.boot_id;
         tel.quarantined = if (hello.quarantined) |q| (a.dupe(u8, q) catch tel.quarantined) else null;
         tel.presence = .{
@@ -2583,10 +2742,18 @@ pub const Runtime = struct {
                 break :blk hn_buf[0..hn.len];
             } else |_| break :blk self.hub_home.config.hub_name;
         } else self.hub_home.config.hub_name;
+        const lan_ip = resolve_hub_lan_ip(arena, self.io, self.hub_home.config.advertise_addrs, self.proxy_listen);
+        const raw_ports = listening_ports.collect(arena, self.io, 48);
+        const hub_ports = try arena.alloc(schema.ListeningPort, raw_ports.len);
+        for (raw_ports, 0..) |p, i| {
+            hub_ports[i] = .{ .port = p.port, .bind = p.bind, .process = p.process };
+        }
         return .{
             .name = try arena.dupe(u8, name),
             .version = version.version,
             .started_at_ms = .{ .ms = self.started_at_ms },
+            .lan_ip = lan_ip,
+            .listening_ports = hub_ports,
             .restore_error = self.restore_error,
             .clients = try self.list_client_assets(arena),
             .job_artifact_max_bytes = limits.artifact_max_bytes,
@@ -2726,9 +2893,11 @@ pub const Runtime = struct {
             q_list = try quotas_to_schema(arena, self.cached_quotas, self.local_tok_per_sec_x10.load(.acquire));
         }
 
+        const hub_info = try self.view_hub_info(arena);
+        const prev_list = try self.view_previews_with_hub(arena, hub_info, nodes_list.items);
         return .{
             .seq = seq,
-            .hub = try self.view_hub_info(arena),
+            .hub = hub_info,
             .workspaces = ws_list.items,
             .sleeves = sleeves_list.items,
             .approvals = approvals_list.items,
@@ -2736,6 +2905,78 @@ pub const Runtime = struct {
             .jobs = jobs_list.items,
             .quotas = q_list,
             .events = ev_list.items,
+            .previews = prev_list.previews,
+            .discovered_ports = prev_list.discovered,
+        };
+    }
+
+    pub fn view_previews(self: *Runtime, arena: std.mem.Allocator) !schema.PreviewList {
+        const hub_info = try self.view_hub_info(arena);
+        var nodes_list: std.ArrayList(schema.Node) = .empty;
+        {
+            self.state_mu.lockUncancelable(self.io);
+            defer self.state_mu.unlock(self.io);
+            var nit = self.core_state.nodes.iterator();
+            while (nit.next()) |e| {
+                if (e.value_ptr.removed or !e.value_ptr.approved) continue;
+                try nodes_list.append(arena, try self.node_to_schema_unlocked(arena, e.value_ptr.*));
+            }
+        }
+        return try self.view_previews_with_hub(arena, hub_info, nodes_list.items);
+    }
+
+    fn view_previews_with_hub(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        hub_info: schema.HubInfo,
+        nodes: []const schema.Node,
+    ) !schema.PreviewList {
+        const prevs = try self.previews.list(arena);
+        var discovered: std.ArrayList(schema.DiscoveredPort) = .empty;
+
+        const hub_host = hub_info.lan_ip orelse "127.0.0.1";
+        for (hub_info.listening_ports) |lp| {
+            if (is_port_covered(prevs, null, lp.port)) continue;
+            const host = if (listening_ports.is_non_loopback_host(lp.bind)) lp.bind else hub_host;
+            const scheme: []const u8 = if (lp.port == 443 or lp.port == 8443) "https" else "http";
+            const url = try std.fmt.allocPrint(arena, "{s}://{s}:{d}/", .{ scheme, host, lp.port });
+            try discovered.append(arena, .{
+                .node_id = null,
+                .node_name = hub_info.name,
+                .host = host,
+                .port = lp.port,
+                .bind = lp.bind,
+                .process = lp.process,
+                .url = url,
+            });
+        }
+
+        for (nodes) |n| {
+            if (!n.online) continue;
+            const smp = n.sample orelse continue;
+            const node_host = smp.lan_ip orelse if (n.inventory) |inv| inv.hostname else n.name;
+            for (smp.listening_ports) |lp| {
+                if (is_port_covered(prevs, n.id, lp.port)) continue;
+                const host = if (listening_ports.is_non_loopback_host(lp.bind)) lp.bind else node_host;
+                const scheme: []const u8 = if (lp.port == 443 or lp.port == 8443) "https" else "http";
+                const url = try std.fmt.allocPrint(arena, "{s}://{s}:{d}/", .{ scheme, host, lp.port });
+                try discovered.append(arena, .{
+                    .node_id = n.id,
+                    .node_name = n.name,
+                    .host = host,
+                    .port = lp.port,
+                    .bind = lp.bind,
+                    .process = lp.process,
+                    .url = url,
+                });
+            }
+        }
+
+        const has_ca = (self.previews.ca_cert_path(arena) catch null) != null;
+        return .{
+            .previews = prevs,
+            .discovered = discovered.items,
+            .ca_cert_available = has_ca,
         };
     }
 
@@ -2808,12 +3049,22 @@ pub const Runtime = struct {
                 };
             }
             if (t.sample) |smp| {
+                const lports = try arena.alloc(schema.ListeningPort, t.listening_ports.len);
+                for (t.listening_ports, 0..) |lp, i| {
+                    lports[i] = .{
+                        .port = lp.port,
+                        .bind = try arena.dupe(u8, lp.bind),
+                        .process = try arena.dupe(u8, lp.process),
+                    };
+                }
                 smp_s = .{
                     .sampled_at_ms = .{ .ms = smp.sampled_at_ms },
                     .cpu_pct = smp.cpu_pct,
                     .load1 = smp.load1,
                     .mem_avail_bytes = smp.mem_avail_bytes,
                     .swap_used_bytes = smp.swap_used_bytes,
+                    .lan_ip = if (t.lan_ip) |ip| try arena.dupe(u8, ip) else null,
+                    .listening_ports = lports,
                 };
             }
             pres_s = .{
@@ -2945,17 +3196,57 @@ pub const Runtime = struct {
         self.record_hub_event(.sleeve, "takeover", sleeve_id, "terminal takeover handoff", .info);
 
         if (need_stop) {
-            brief.write_handoff(
-                self.gpa,
-                self.io,
-                self.hub_home.briefs_path,
-                sleeve_id,
-                cur_g,
-                .manual,
-                "Terminal takeover handoff",
-            ) catch {};
+            var brief_arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer brief_arena.deinit();
+            self.write_sleeve_brief(brief_arena.allocator(), sleeve_id, cur_g, .manual, "Terminal takeover handoff");
             try self.commit(.{ .stop_requested = .{ .sleeve_id = sleeve_id, .by = .owner } });
         }
+    }
+
+    fn write_sleeve_brief(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        sleeve_id: []const u8,
+        g: model.Gen,
+        cause: model.Cause,
+        summary: []const u8,
+    ) void {
+        var sl_name: ?[]const u8 = null;
+        var sl_path: ?[]const u8 = null;
+        var sl_branch: ?[]const u8 = null;
+        {
+            self.state_mu.lockUncancelable(self.io);
+            if (self.core_state.sleeves.get(sleeve_id)) |sl| {
+                sl_name = arena.dupe(u8, sl.name) catch null;
+                sl_path = arena.dupe(u8, sl.path) catch null;
+                if (sl.branch) |b| sl_branch = arena.dupe(u8, b) catch null;
+            }
+            self.state_mu.unlock(self.io);
+        }
+        var commits: ?[]const u8 = null;
+        var status_txt: ?[]const u8 = null;
+        if (sl_path) |ws| {
+            if (sl_branch == null) {
+                sl_branch = git.current_branch(arena, self.io, ws) catch null;
+            }
+            commits = git.recent_log(arena, self.io, ws) catch null;
+            if (git.status_short(arena, self.io, ws) catch null) |raw_st| {
+                status_txt = clip_utf8(raw_st, 2000);
+            }
+        }
+        var last_reply: ?[]const u8 = null;
+        if (self.transcripts.extract_reply(arena, sleeve_id, null) catch null) |raw_rep| {
+            const trimmed = std.mem.trim(u8, raw_rep, " \t\r\n");
+            if (trimmed.len > 0) last_reply = clip_utf8(trimmed, 1500);
+        }
+        brief.write_handoff(self.gpa, self.io, self.hub_home.briefs_path, sleeve_id, g, cause, summary, .{
+            .sleeve_name = sl_name,
+            .workspace = sl_path,
+            .branch = sl_branch,
+            .recent_commits = commits,
+            .git_status = status_txt,
+            .last_reply = last_reply,
+        }) catch {};
     }
 
     pub const D9Action = enum {
@@ -3673,4 +3964,37 @@ fn approval_to_schema(arena: std.mem.Allocator, ar: state.ApprovalRecord) !schem
         } else null,
         .decided_at_ms = if (ar.decided_at_ms) |m| .{ .ms = m } else null,
     };
+}
+
+fn clip_utf8(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
+
+fn resolve_hub_lan_ip(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    advertise_addrs: []const []const u8,
+    proxy_listen: ?[]const u8,
+) ?[]const u8 {
+    for (advertise_addrs) |addr| {
+        const h = listening_ports.extract_host(addr);
+        if (listening_ports.is_non_loopback_host(h)) return arena.dupe(u8, h) catch null;
+    }
+    if (proxy_listen) |pl| {
+        const h = listening_ports.extract_host(pl);
+        if (listening_ports.is_non_loopback_host(h)) return arena.dupe(u8, h) catch null;
+    }
+    return listening_ports.primary_lan_ip(arena, io);
+}
+
+fn is_port_covered(previews: []const schema.Preview, node_id: ?[]const u8, port: u32) bool {
+    for (previews) |p| {
+        if (p.port != port) continue;
+        if (node_id == null and p.node_id == null) return true;
+        if (node_id != null and p.node_id != null and std.mem.eql(u8, node_id.?, p.node_id.?)) return true;
+    }
+    return false;
 }

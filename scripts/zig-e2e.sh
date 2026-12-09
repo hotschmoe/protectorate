@@ -1131,6 +1131,54 @@ DID8="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["device"]["id"])
 "$PT" $U8 --json device list | grep -q "$DID8"
 "$PT" $U8 device revoke "$DID8" >/dev/null
 
+# Verify embedded guides + pt-browse helper + managed HTTP/HTTPS/external previews.
+test -f "$HUB8/guides/protectorate.md"
+test -f "$HUB8/guides/pt-browse.mjs"
+if command -v node >/dev/null 2>&1; then
+  node --check "$HUB8/guides/pt-browse.mjs"
+fi
+
+PRV_DIR8="$TMP_ROOT/prv8"
+mkdir -p "$PRV_DIR8"
+printf '<h1>PREVIEW_OK_8</h1>' > "$PRV_DIR8/index.html"
+printf '\x00asm' > "$PRV_DIR8/app.wasm"
+
+PRV_HTTP8="$("$PT" $U8 --json preview start e2e-static --dir "$PRV_DIR8" --coop --note "static test")"
+PRV_PORT8="$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["name"]=="e2e-static" and d["kind"]=="static" and d["coop"] and d["alive"], d; print(d["port"])' <<<"$PRV_HTTP8")"
+curl -sfD "$TMP_ROOT/prv8.hdr" "http://127.0.0.1:${PRV_PORT8}/" | grep -q 'PREVIEW_OK_8'
+grep -qi '^cross-origin-opener-policy: *same-origin' "$TMP_ROOT/prv8.hdr"
+grep -qi '^cache-control: *no-store' "$TMP_ROOT/prv8.hdr"
+curl -sfI "http://127.0.0.1:${PRV_PORT8}/app.wasm" | grep -qi '^content-type: *application/wasm'
+"$PT" $U8 --json preview list | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(p["name"]=="e2e-static" for p in d["previews"]), d'
+"$PT" $U8 preview stop e2e-static >/dev/null
+if curl -s --max-time 2 "http://127.0.0.1:${PRV_PORT8}/" >/dev/null 2>&1; then
+  echo "expected stopped preview on port $PRV_PORT8 to be closed" >&2
+  exit 1
+fi
+
+if command -v openssl >/dev/null 2>&1; then
+  PRV_HTTPS8="$("$PT" $U8 --json preview start e2e-tls --dir "$PRV_DIR8" --https)"
+  PRV_TLS_PORT8="$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["https"] and d["alive"], d; print(d["port"])' <<<"$PRV_HTTPS8")"
+  TLS_OK=0
+  for _ in $(seq 1 30); do
+    if curl -skf --max-time 2 "https://127.0.0.1:${PRV_TLS_PORT8}/" 2>/dev/null | grep -q 'PREVIEW_OK_8'; then
+      TLS_OK=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$TLS_OK" -ne 1 ]]; then
+    echo "HTTPS preview did not answer on port $PRV_TLS_PORT8" >&2
+    exit 1
+  fi
+  curl -sf -H "Authorization: Bearer ${TOK8}" "http://127.0.0.1:${HTTP8}/api/preview-ca.crt" | grep -q 'BEGIN CERTIFICATE'
+  "$PT" $U8 preview stop e2e-tls >/dev/null
+fi
+
+"$PT" $U8 --json preview register e2e-ext --url "http://127.0.0.1:${HTTP8}/health" --note "ext" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["name"]=="e2e-ext" and d["kind"]=="external", d'
+"$PT" $U8 preview list | grep -q 'e2e-ext'
+"$PT" $U8 preview stop e2e-ext >/dev/null
+
 ETOK8="$("$PT" $U8 envoy token)"
 test -n "$ETOK8"
 "$PT" $U8 --json envoy read --from 0 --limit 5 | python3 -c 'import json,sys; assert "entries" in json.load(sys.stdin)'

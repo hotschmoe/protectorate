@@ -27,6 +27,11 @@ abstract class HubClient {
   Future<void> stop(String sleeveId);
   Future<void> resleeve(ResleeveRequest req);
   Future<void> decide(String approvalId, Decision decision);
+  Future<void> removeNode(String nodeId);
+  Future<PreviewList> refreshPreviews();
+  Future<Preview> startPreview(StartPreviewRequest req);
+  Future<Preview> registerPreview(RegisterPreviewRequest req);
+  Future<void> stopPreview(String idOrName);
   Future<void> markEventsRead();
 
   void close();

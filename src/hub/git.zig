@@ -77,6 +77,14 @@ pub fn current_branch(gpa: std.mem.Allocator, io: std.Io, workdir: []const u8) !
     return revision(gpa, io, .current_branch, workdir, &.{ "rev-parse", "--abbrev-ref", "HEAD" });
 }
 
+pub fn recent_log(gpa: std.mem.Allocator, io: std.Io, workdir: []const u8) !?[]const u8 {
+    return revision(gpa, io, .recent_log, workdir, &.{ "log", "--oneline", "-n", "5" });
+}
+
+pub fn status_short(gpa: std.mem.Allocator, io: std.Io, workdir: []const u8) !?[]const u8 {
+    return revision(gpa, io, .status_short, workdir, &.{ "status", "--short" });
+}
+
 pub fn init_project_repo(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
     const init_res = try git_process.run(gpa, io, .init_repo, dir_path, &.{ "init", "-b", "main" }, 16 * 1024);

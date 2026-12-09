@@ -1014,12 +1014,20 @@ pub const Inventory = struct {
     collected_at_ms: TimeMs,
 };
 
+pub const ListeningPort = struct {
+    port: u32,
+    bind: []const u8,
+    process: []const u8 = "",
+};
+
 pub const Sample = struct {
     sampled_at_ms: TimeMs,
     cpu_pct: ?f64 = null,
     load1: ?f64 = null,
     mem_avail_bytes: ?u64 = null,
     swap_used_bytes: ?u64 = null,
+    lan_ip: ?[]const u8 = null,
+    listening_ports: []const ListeningPort = &.{},
 };
 
 pub const HubInfo = struct {
@@ -1028,6 +1036,8 @@ pub const HubInfo = struct {
     started_at_ms: TimeMs,
     inventory: ?Inventory = null,
     sample: ?Sample = null,
+    lan_ip: ?[]const u8 = null,
+    listening_ports: []const ListeningPort = &.{},
     history_capped: []const []const u8 = &.{},
     restore_error: ?[]const u8 = null,
     clients: []const []const u8 = &.{},
@@ -1210,6 +1220,80 @@ pub const Quota = struct {
     note: []const u8 = "",
 };
 
+pub const PreviewKind = enum {
+    static,
+    command,
+    external,
+    unknown,
+
+    pub fn jsonParseFromValue(a: std.mem.Allocator, s: std.json.Value, o: std.json.ParseOptions) !PreviewKind {
+        _ = a;
+        _ = o;
+        return wire_enum_parse(PreviewKind, s);
+    }
+};
+
+pub const Preview = struct {
+    id: []const u8,
+    name: []const u8,
+    kind: PreviewKind,
+    url: []const u8,
+    host: []const u8,
+    port: u32,
+    https: bool = false,
+    coop: bool = false,
+    alive: bool = true,
+    sleeve_id: ?[]const u8 = null,
+    node_id: ?[]const u8 = null,
+    dir: ?[]const u8 = null,
+    command: []const []const u8 = &.{},
+    started_at_ms: TimeMs,
+    note: []const u8 = "",
+};
+
+pub const DiscoveredPort = struct {
+    node_id: ?[]const u8 = null,
+    node_name: []const u8,
+    host: []const u8,
+    port: u32,
+    bind: []const u8,
+    process: []const u8 = "",
+    url: []const u8,
+};
+
+pub const PreviewList = struct {
+    previews: []const Preview = &.{},
+    discovered: []const DiscoveredPort = &.{},
+    ca_cert_available: bool = false,
+};
+
+pub const StartPreviewRequest = struct {
+    name: []const u8,
+    dir: ?[]const u8 = null,
+    argv: []const []const u8 = &.{},
+    cwd: ?[]const u8 = null,
+    port: ?u32 = null,
+    https: bool = false,
+    coop: bool = false,
+    sleeve_id: ?[]const u8 = null,
+    note: []const u8 = "",
+};
+
+pub const RegisterPreviewRequest = struct {
+    name: []const u8,
+    url: ?[]const u8 = null,
+    host: ?[]const u8 = null,
+    port: ?u32 = null,
+    https: bool = false,
+    sleeve_id: ?[]const u8 = null,
+    node_id: ?[]const u8 = null,
+    note: []const u8 = "",
+};
+
+pub const PreviewRef = struct {
+    id_or_name: []const u8,
+};
+
 pub const HubState = struct {
     seq: u64,
     hub: HubInfo,
@@ -1220,6 +1304,8 @@ pub const HubState = struct {
     jobs: []const Job = &.{},
     quotas: []const Quota = &.{},
     events: []const HubEvent = &.{},
+    previews: []const Preview = &.{},
+    discovered_ports: []const DiscoveredPort = &.{},
 };
 
 pub const HubUpdate = struct {
@@ -1690,6 +1776,16 @@ pub const HubStreamMessageEvent = struct {
     event: HubEvent,
 };
 
+pub const HubStreamMessagePreview = struct {
+    seq: u64,
+    preview: Preview,
+};
+
+pub const HubStreamMessagePreviewRemoved = struct {
+    seq: u64,
+    id: []const u8,
+};
+
 pub const HubStreamMessage = union(enum) {
     snapshot: HubStreamMessageSnapshot,
     live: HubStreamMessageLive,
@@ -1704,6 +1800,8 @@ pub const HubStreamMessage = union(enum) {
     job: HubStreamMessageJob,
     quota: HubStreamMessageQuota,
     event: HubStreamMessageEvent,
+    preview: HubStreamMessagePreview,
+    preview_removed: HubStreamMessagePreviewRemoved,
     unknown: JsonValue,
 
     pub fn jsonStringify(self: HubStreamMessage, jw: anytype) !void {
@@ -1828,6 +1926,10 @@ pub const methods = [_]MethodSpec{
     .{ .name = "VerifyEpoch", .dart_name = "verifyEpoch", .scope = .sleeve, .Req = VerifyEpochRequest, .Resp = VerifyEpochResult },
     .{ .name = "GetNodeAdmission", .dart_name = "getNodeAdmission", .scope = .sleeve, .Req = NodeRef, .Resp = NodeAdmission },
     .{ .name = "ClearNodeQuarantine", .dart_name = "clearNodeQuarantine", .scope = .owner, .Req = NodeRef, .Resp = ClearQuarantineResult },
+    .{ .name = "ListPreviews", .dart_name = "listPreviews", .scope = .sleeve, .Req = Empty, .Resp = PreviewList, .default_empty = true },
+    .{ .name = "StartPreview", .dart_name = "startPreview", .scope = .sleeve, .Req = StartPreviewRequest, .Resp = Preview },
+    .{ .name = "RegisterPreview", .dart_name = "registerPreview", .scope = .sleeve, .Req = RegisterPreviewRequest, .Resp = Preview },
+    .{ .name = "StopPreview", .dart_name = "stopPreview", .scope = .sleeve, .Req = PreviewRef, .Resp = Empty },
 };
 
 pub const wire_enums = .{
@@ -1854,6 +1956,7 @@ pub const wire_enums = .{
     NodeJobs,
     OnPresent,
     PresenceState,
+    PreviewKind,
     QuotaReading,
     ReleaseChannel,
     SleeveRole,
@@ -1890,6 +1993,7 @@ pub const wire_records = .{
     Device,
     DeviceList,
     DeviceRef,
+    DiscoveredPort,
     Disk,
     DoctorHarness,
     DoctorReport,
@@ -1946,6 +2050,8 @@ pub const wire_records = .{
     HubStreamMessageLive,
     HubStreamMessageNode,
     HubStreamMessageNodeRemoved,
+    HubStreamMessagePreview,
+    HubStreamMessagePreviewRemoved,
     HubStreamMessageQuota,
     HubStreamMessageSleeve,
     HubStreamMessageSleeveRemoved,
@@ -1969,6 +2075,7 @@ pub const wire_records = .{
     ListApprovalsRequest,
     ListEventsRequest,
     ListJobsRequest,
+    ListeningPort,
     MarkEventsReadRequest,
     ModelCatalog,
     ModelCatalogRequest,
@@ -1985,6 +2092,9 @@ pub const wire_records = .{
     PoolStat,
     PendingNode,
     Presence,
+    Preview,
+    PreviewList,
+    PreviewRef,
     QueuedMessage,
     QueuedTurnReport,
     Quota,
@@ -1992,6 +2102,7 @@ pub const wire_records = .{
     QuotaList,
     QuotaWindow,
     ReadHistoryRequest,
+    RegisterPreviewRequest,
     ReleaseLeaseRequest,
     ReleaseLeaseResult,
     RemoveNodeRequest,
@@ -2010,6 +2121,7 @@ pub const wire_records = .{
     SleeveList,
     SleeveRef,
     SpawnSleeveRequest,
+    StartPreviewRequest,
     StartSleeveRequest,
     TicketInfo,
     Toolchain,

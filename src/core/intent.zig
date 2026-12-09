@@ -81,6 +81,15 @@ pub const Intent = union(enum) {
         turn: u64,
         status: ?model.DeclaredStatus,
     },
+    notify_envoy: struct {
+        envoy_id: []const u8,
+        sleeve_id: []const u8,
+        turn: u64,
+        turn_end: model.TurnEnd,
+        status: ?model.DeclaredStatus,
+        park_reason: ?model.ParkReason = null,
+        is_d9: bool = false,
+    },
     emit_notice: struct {
         sleeve_id: ?[]const u8,
         code: []const u8,

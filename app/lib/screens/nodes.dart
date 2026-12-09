@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../api/api.g.dart';
 import '../derived.dart';
 import '../icons.dart';
+import '../local.dart';
 import '../scope.dart';
 import '../theme.dart';
 import '../widgets.dart';
@@ -217,17 +220,31 @@ class NodesMini extends StatelessWidget {
   }
 }
 
-class NodeDetail extends StatelessWidget {
+class NodeDetail extends StatefulWidget {
   const NodeDetail({super.key, this.nodeId});
 
   final String? nodeId;
+
+  @override
+  State<NodeDetail> createState() => _NodeDetailState();
+}
+
+class _NodeDetailState extends State<NodeDetail> {
+  bool _confirmRemove = false;
+
+  @override
+  void didUpdateWidget(NodeDetail old) {
+    super.didUpdateWidget(old);
+    if (old.nodeId != widget.nodeId) _confirmRemove = false;
+  }
 
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final p = pal(context);
     final phone = Look.of(context).phone;
-    final n = nodeId == null ? null : app.state.node(nodeId!);
+    final nodeId = widget.nodeId;
+    final n = nodeId == null ? null : app.state.node(nodeId);
     if (nodeId != null && n == null) return EmptyState('No node $nodeId', glyph: Glyph.nodes);
     final inv = n == null ? app.state.hub.inventory : n.inventory;
     final current = n == null ? app.state.hub.sample : n.sample;
@@ -344,6 +361,98 @@ class NodeDetail extends StatelessWidget {
                 Expanded(child: b),
               ]),
             );
+      final removePanel = n == null ? null : Panel(
+        title: 'Danger zone',
+        child: _confirmRemove
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  T('Remove ${n.name} (${n.id})? It will need a new join token to reconnect.',
+                      color: p.alarm, maxLines: 2),
+                  const SizedBox(height: 10),
+                  Buttons([
+                    Btn('Remove ${n.name}', kind: BtnKind.danger, glyph: Glyph.close, onTap: () {
+                      final id = n.id;
+                      final name = n.name;
+                      unawaited(app.act(() async {
+                        await app.hub.removeNode(id);
+                        app.go(Screen.nodes);
+                      }, done: 'Removed $name'));
+                    }),
+                    Btn('Cancel', onTap: () => setState(() => _confirmRemove = false)),
+                  ]),
+                ],
+              )
+            : Row(
+                children: [
+                  Expanded(child: T('Remove this node from the hub.', color: p.dim, maxLines: 2)),
+                  const SizedBox(width: 12),
+                  Btn('Remove node', kind: BtnKind.danger, glyph: Glyph.close,
+                      onTap: () => setState(() => _confirmRemove = true)),
+                ],
+              ),
+      );
+      final nodePreviews = app.state.previews.where((pr) => pr.nodeId == nodeId).toList();
+      final nodePorts = app.state.discoveredPorts.where((dp) => dp.nodeId == nodeId).toList();
+      final portsPanel = (nodePreviews.isEmpty && nodePorts.isEmpty)
+          ? null
+          : Panel(
+              title: 'Served previews & ports (${nodePreviews.length + nodePorts.length})',
+              trailing: Btn('All previews', dense: true, onTap: () => app.go(Screen.previews)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final pr in nodePreviews)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        children: [
+                          Dot(pr.alive ? p.ok : p.alarm, size: 7),
+                          const SizedBox(width: 8),
+                          T(pr.name, weight: FontWeight.w500),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              child: GestureDetector(
+                                onTap: () => unawaited(openUrl(pr.url)),
+                                child: T(pr.url, mono: true, size: kSmall, color: p.info),
+                              ),
+                            ),
+                          ),
+                          Btn('Open', dense: true, glyph: Glyph.external, onTap: () => unawaited(openUrl(pr.url))),
+                        ],
+                      ),
+                    ),
+                  for (final dp in nodePorts)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        children: [
+                          Dot(p.warn, size: 7),
+                          const SizedBox(width: 8),
+                          T(':${dp.port}', mono: true, weight: FontWeight.w500),
+                          if (dp.process.isNotEmpty) ...[
+                            const SizedBox(width: 6),
+                            Pill(dp.process, color: p.dim),
+                          ],
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              child: GestureDetector(
+                                onTap: () => unawaited(openUrl(dp.url)),
+                                child: T(dp.url, mono: true, size: kSmall, color: p.info),
+                              ),
+                            ),
+                          ),
+                          Btn('Open', dense: true, glyph: Glyph.external, onTap: () => unawaited(openUrl(dp.url))),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            );
       return ListView(
         padding: const EdgeInsets.symmetric(vertical: 20),
         children: [
@@ -352,7 +461,9 @@ class NodeDetail extends StatelessWidget {
           if (presence != null) pair(presence, disks) else disks,
           const SizedBox(height: 12),
           pair(gpus, tools),
+          if (portsPanel != null) ...[const SizedBox(height: 12), portsPanel],
           if (n != null) ...[const SizedBox(height: 12), jobsPanel],
+          if (removePanel != null) ...[const SizedBox(height: 12), removePanel],
         ],
       );
     });

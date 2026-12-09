@@ -30,6 +30,13 @@ class MainActivity : FlutterActivity() {
                         InstallRecord.clear(this)
                         result.success(null)
                     }
+                    "openUrl" -> {
+                        val u = call.argument<String>("url") ?: ""
+                        if (u.startsWith("http://") || u.startsWith("https://")) {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+                        }
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }

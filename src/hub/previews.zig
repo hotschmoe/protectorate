@@ -1,0 +1,983 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const tiger = @import("../tiger.zig");
+const schema = @import("../api/schema.zig");
+const listening_ports = @import("../listening_ports.zig");
+
+const tls_helper_py =
+    \\import http.client, http.server, mimetypes, os, ssl, sys
+    \\
+    \\mimetypes.add_type("application/wasm", ".wasm")
+    \\mimetypes.add_type("application/javascript", ".mjs")
+    \\mimetypes.add_type("text/plain; charset=utf-8", ".wgsl")
+    \\
+    \\mode = sys.argv[1]
+    \\port = int(sys.argv[2])
+    \\cert = sys.argv[3]
+    \\key = sys.argv[4]
+    \\coop = sys.argv[5] == "1"
+    \\target = sys.argv[6]
+    \\
+    \\def add_headers(h):
+    \\    h.send_header("Cache-Control", "no-store")
+    \\    if coop:
+    \\        h.send_header("Cross-Origin-Opener-Policy", "same-origin")
+    \\        h.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+    \\
+    \\if mode == "static":
+    \\    class StaticHandler(http.server.SimpleHTTPRequestHandler):
+    \\        def __init__(self, *args, **kwargs):
+    \\            super().__init__(*args, directory=target, **kwargs)
+    \\        def end_headers(self):
+    \\            add_headers(self)
+    \\            super().end_headers()
+    \\        def log_message(self, fmt, *args):
+    \\            pass
+    \\    handler = StaticHandler
+    \\else:
+    \\    up_port = int(target)
+    \\    class ProxyHandler(http.server.BaseHTTPRequestHandler):
+    \\        def _proxy(self):
+    \\            length = int(self.headers.get("Content-Length", "0") or "0")
+    \\            body = self.rfile.read(length) if length > 0 else None
+    \\            conn = http.client.HTTPConnection("127.0.0.1", up_port, timeout=30)
+    \\            try:
+    \\                hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
+    \\                conn.request(self.command, self.path, body=body, headers=hdrs)
+    \\                resp = conn.getresponse()
+    \\                data = resp.read()
+    \\                self.send_response(resp.status, resp.reason)
+    \\                for k, v in resp.getheaders():
+    \\                    if k.lower() in ("transfer-encoding", "connection", "content-length", "cache-control"):
+    \\                        continue
+    \\                    self.send_header(k, v)
+    \\                self.send_header("Content-Length", str(len(data)))
+    \\                add_headers(self)
+    \\                self.end_headers()
+    \\                if self.command != "HEAD":
+    \\                    self.wfile.write(data)
+    \\            except Exception as e:
+    \\                msg = ("upstream error: " + str(e)).encode("utf-8")
+    \\                self.send_response(502)
+    \\                self.send_header("Content-Length", str(len(msg)))
+    \\                self.end_headers()
+    \\                self.wfile.write(msg)
+    \\            finally:
+    \\                conn.close()
+    \\        do_GET = _proxy
+    \\        do_HEAD = _proxy
+    \\        do_POST = _proxy
+    \\        do_PUT = _proxy
+    \\        do_DELETE = _proxy
+    \\        do_PATCH = _proxy
+    \\        do_OPTIONS = _proxy
+    \\        def log_message(self, fmt, *args):
+    \\            pass
+    \\    handler = ProxyHandler
+    \\
+    \\class ReuseServer(http.server.ThreadingHTTPServer):
+    \\    allow_reuse_address = True
+    \\    daemon_threads = True
+    \\
+    \\srv = ReuseServer(("0.0.0.0", port), handler)
+    \\ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    \\ctx.load_cert_chain(certfile=cert, keyfile=key)
+    \\srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    \\srv.serve_forever()
+;
+
+const StaticServer = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    port: u16,
+    coop: bool,
+    server: std.Io.net.Server,
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+
+    fn create(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, port: u16, coop: bool) !*StaticServer {
+        const addr = try std.Io.net.IpAddress.parse("0.0.0.0", port);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        errdefer srv.deinit(io);
+        const self = try gpa.create(StaticServer);
+        errdefer gpa.destroy(self);
+        const dir_dup = try gpa.dupe(u8, dir_path);
+        errdefer gpa.free(dir_dup);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .dir_path = dir_dup,
+            .port = port,
+            .coop = coop,
+            .server = srv,
+        };
+        self.thread = try std.Thread.spawn(.{}, serve_loop, .{self});
+        return self;
+    }
+
+    fn stop_and_destroy(self: *StaticServer) void {
+        self.stopping.store(true, .release);
+        if (std.Io.net.IpAddress.parse("127.0.0.1", self.port)) |wake_addr| {
+            if (wake_addr.connect(self.io, .{ .mode = .stream })) |st| {
+                st.close(self.io);
+            } else |_| {}
+        } else |_| {}
+        if (self.thread) |t| t.join();
+        self.server.deinit(self.io);
+        self.gpa.free(self.dir_path);
+        self.gpa.destroy(self);
+    }
+
+    fn serve_loop(self: *StaticServer) void {
+        while (!self.stopping.load(.acquire)) {
+            const stream = self.server.accept(self.io) catch {
+                if (self.stopping.load(.acquire)) break;
+                continue;
+            };
+            if (self.stopping.load(.acquire)) {
+                stream.close(self.io);
+                break;
+            }
+            handle_http_conn(self, stream);
+        }
+    }
+};
+
+fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
+    defer stream.close(srv.io);
+    var rbuf: [8192]u8 = undefined;
+    var wbuf: [16384]u8 = undefined;
+    var r = stream.reader(srv.io, &rbuf);
+    var w = stream.writer(srv.io, &wbuf);
+
+    const req_line = r.interface.takeDelimiter('\n') catch return orelse return;
+    const trimmed = std.mem.trimEnd(u8, req_line, "\r");
+    var parts = std.mem.splitScalar(u8, trimmed, ' ');
+    const method = parts.next() orelse return;
+    const raw_target = parts.next() orelse return;
+    // Drain headers
+    while (true) {
+        const hline = r.interface.takeDelimiter('\n') catch break orelse break;
+        if (std.mem.trimEnd(u8, hline, "\r").len == 0) break;
+    }
+
+    const is_head = std.mem.eql(u8, method, "HEAD");
+    if (!std.mem.eql(u8, method, "GET") and !is_head) {
+        write_simple_resp(&w.interface, "405 Method Not Allowed", "method not allowed\n", srv.coop, is_head);
+        return;
+    }
+
+    const path_only = if (std.mem.findScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    var rel_buf: [1024]u8 = undefined;
+    const rel = sanitize_url_path(path_only, &rel_buf) orelse {
+        write_simple_resp(&w.interface, "400 Bad Request", "bad path\n", srv.coop, is_head);
+        return;
+    };
+
+    var arena_st = std.heap.ArenaAllocator.init(srv.gpa);
+    defer arena_st.deinit();
+    const a = arena_st.allocator();
+
+    var dir = std.Io.Dir.cwd().openDir(srv.io, srv.dir_path, .{}) catch {
+        write_simple_resp(&w.interface, "500 Internal Server Error", "dir unavailable\n", srv.coop, is_head);
+        return;
+    };
+    defer dir.close(srv.io);
+
+    var target_rel: []const u8 = if (rel.len == 0) "index.html" else rel;
+    var file = dir.openFile(srv.io, target_rel, .{}) catch |err| switch (err) {
+        error.IsDir => blk: {
+            target_rel = std.fmt.allocPrint(a, "{s}/index.html", .{target_rel}) catch {
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                return;
+            };
+            break :blk dir.openFile(srv.io, target_rel, .{}) catch {
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                return;
+            };
+        },
+        else => {
+            // Check if rel is a directory (some platforms return FileNotFound or NotDir on openFile)
+            if (dir.openDir(srv.io, target_rel, .{})) |sub_val| {
+                var sub = sub_val;
+                sub.close(srv.io);
+                target_rel = std.fmt.allocPrint(a, "{s}/index.html", .{target_rel}) catch {
+                    write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                    return;
+                };
+                if (dir.openFile(srv.io, target_rel, .{})) |idx_f| {
+                    // opened index.html inside subdir
+                    serve_open_file(srv.io, idx_f, target_rel, &w.interface, srv.coop, is_head);
+                    return;
+                } else |_| {}
+            } else |_| {}
+            write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+            return;
+        },
+    };
+    if (file.stat(srv.io)) |st| {
+        if (st.kind == .directory) {
+            file.close(srv.io);
+            target_rel = std.fmt.allocPrint(a, "{s}/index.html", .{target_rel}) catch {
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                return;
+            };
+            file = dir.openFile(srv.io, target_rel, .{}) catch {
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                return;
+            };
+        }
+    } else |_| {}
+    serve_open_file(srv.io, file, target_rel, &w.interface, srv.coop, is_head);
+}
+
+fn serve_open_file(io: std.Io, file_in: std.Io.File, rel_name: []const u8, out: anytype, coop: bool, is_head: bool) void {
+    var file = file_in;
+    defer file.close(io);
+    const len = file.length(io) catch {
+        write_simple_resp(out, "500 Internal Server Error", "stat failed\n", coop, is_head);
+        return;
+    };
+    const mime = mime_for_path(rel_name);
+    out.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        .{ mime, len },
+    ) catch return;
+    if (coop) {
+        out.writeAll("Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n") catch return;
+    }
+    out.writeAll("\r\n") catch return;
+    if (!is_head) {
+        var fbuf: [16384]u8 = undefined;
+        var off: u64 = 0;
+        while (off < len) {
+            const want: usize = @intCast(@min(@as(u64, fbuf.len), len - off));
+            const n = file.readPositionalAll(io, fbuf[0..want], off) catch break;
+            if (n == 0) break;
+            out.writeAll(fbuf[0..n]) catch break;
+            off += n;
+        }
+    }
+    out.flush() catch {};
+}
+
+fn write_simple_resp(out: anytype, status: []const u8, body: []const u8, coop: bool, is_head: bool) void {
+    out.print(
+        "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        .{ status, body.len },
+    ) catch return;
+    if (coop) {
+        out.writeAll("Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n") catch return;
+    }
+    out.writeAll("\r\n") catch return;
+    if (!is_head) out.writeAll(body) catch {};
+    out.flush() catch {};
+}
+
+fn sanitize_url_path(raw: []const u8, buf: []u8) ?[]const u8 {
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        var c = raw[i];
+        if (c == '%' and i + 2 < raw.len) {
+            const hi = hex_nibble(raw[i + 1]) orelse return null;
+            const lo = hex_nibble(raw[i + 2]) orelse return null;
+            c = (hi << 4) | lo;
+            i += 3;
+        } else {
+            i += 1;
+        }
+        if (c == 0 or c == '\\') return null;
+        if (out_len >= buf.len) return null;
+        buf[out_len] = c;
+        out_len += 1;
+    }
+    const decoded = std.mem.trim(u8, buf[0..out_len], "/");
+    var segs = std.mem.splitScalar(u8, decoded, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..") or std.mem.eql(u8, seg, ".")) return null;
+    }
+    return decoded;
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+fn mime_for_path(p: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, p, ".html") or std.mem.endsWith(u8, p, ".htm")) return "text/html; charset=utf-8";
+    if (std.mem.endsWith(u8, p, ".js") or std.mem.endsWith(u8, p, ".mjs")) return "application/javascript; charset=utf-8";
+    if (std.mem.endsWith(u8, p, ".wasm")) return "application/wasm";
+    if (std.mem.endsWith(u8, p, ".css")) return "text/css; charset=utf-8";
+    if (std.mem.endsWith(u8, p, ".json")) return "application/json; charset=utf-8";
+    if (std.mem.endsWith(u8, p, ".svg")) return "image/svg+xml";
+    if (std.mem.endsWith(u8, p, ".png")) return "image/png";
+    if (std.mem.endsWith(u8, p, ".jpg") or std.mem.endsWith(u8, p, ".jpeg")) return "image/jpeg";
+    if (std.mem.endsWith(u8, p, ".webp")) return "image/webp";
+    if (std.mem.endsWith(u8, p, ".ico")) return "image/x-icon";
+    if (std.mem.endsWith(u8, p, ".woff2")) return "font/woff2";
+    if (std.mem.endsWith(u8, p, ".ttf")) return "font/ttf";
+    if (std.mem.endsWith(u8, p, ".wgsl") or std.mem.endsWith(u8, p, ".txt") or std.mem.endsWith(u8, p, ".md")) return "text/plain; charset=utf-8";
+    return "application/octet-stream";
+}
+
+const ManagedEntry = struct {
+    id: []u8,
+    name: []u8,
+    kind: schema.PreviewKind,
+    url: []u8,
+    host: []u8,
+    port: u32,
+    https: bool,
+    coop: bool,
+    sleeve_id: ?[]u8 = null,
+    node_id: ?[]u8 = null,
+    dir: ?[]u8 = null,
+    command: [][]u8 = &.{},
+    started_at_ms: i64,
+    note: []u8,
+    static_srv: ?*StaticServer = null,
+    child: ?std.process.Child = null,
+    proxy_child: ?std.process.Child = null,
+
+    fn stop_runtime(self: *ManagedEntry, io: std.Io) void {
+        if (self.static_srv) |srv| {
+            srv.stop_and_destroy();
+            self.static_srv = null;
+        }
+        if (self.proxy_child) |*pc| {
+            kill_child(io, pc);
+            self.proxy_child = null;
+        }
+        if (self.child) |*ch| {
+            kill_child(io, ch);
+            self.child = null;
+        }
+    }
+
+    fn free_fields(self: *ManagedEntry, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.name);
+        gpa.free(self.url);
+        gpa.free(self.host);
+        if (self.sleeve_id) |s| gpa.free(s);
+        if (self.node_id) |n| gpa.free(n);
+        if (self.dir) |d| gpa.free(d);
+        for (self.command) |c| gpa.free(c);
+        if (self.command.len > 0) gpa.free(self.command);
+        gpa.free(self.note);
+    }
+
+    fn is_alive(self: *ManagedEntry, io: std.Io) bool {
+        switch (self.kind) {
+            .static => {
+                if (self.static_srv != null) return true;
+                if (self.proxy_child) |*pc| return child_alive(io, pc);
+                return false;
+            },
+            .command => {
+                if (self.child) |*ch| {
+                    if (!child_alive(io, ch)) return false;
+                } else return false;
+                if (self.proxy_child) |*pc| {
+                    if (!child_alive(io, pc)) return false;
+                }
+                return true;
+            },
+            .external => {
+                if (self.port == 0 or self.port > 65535) return false;
+                const probe_host = if (std.mem.eql(u8, self.host, "0.0.0.0") or std.mem.eql(u8, self.host, "::"))
+                    "127.0.0.1"
+                else
+                    self.host;
+                const addr = std.Io.net.IpAddress.parse(probe_host, @intCast(self.port)) catch return true;
+                if (addr.connect(io, .{ .mode = .stream })) |st| {
+                    st.close(io);
+                    return true;
+                } else |_| return false;
+            },
+            .unknown => return false,
+        }
+    }
+
+    fn to_schema(self: *ManagedEntry, arena: std.mem.Allocator, io: std.Io) !schema.Preview {
+        const cmd = try arena.alloc([]const u8, self.command.len);
+        for (self.command, 0..) |c, i| cmd[i] = try arena.dupe(u8, c);
+        return .{
+            .id = try arena.dupe(u8, self.id),
+            .name = try arena.dupe(u8, self.name),
+            .kind = self.kind,
+            .url = try arena.dupe(u8, self.url),
+            .host = try arena.dupe(u8, self.host),
+            .port = self.port,
+            .https = self.https,
+            .coop = self.coop,
+            .alive = self.is_alive(io),
+            .sleeve_id = if (self.sleeve_id) |s| try arena.dupe(u8, s) else null,
+            .node_id = if (self.node_id) |n| try arena.dupe(u8, n) else null,
+            .dir = if (self.dir) |d| try arena.dupe(u8, d) else null,
+            .command = cmd,
+            .started_at_ms = .{ .ms = self.started_at_ms },
+            .note = try arena.dupe(u8, self.note),
+        };
+    }
+};
+
+fn kill_child(io: std.Io, ch: *std.process.Child) void {
+    if (ch.id) |id| {
+        if (comptime builtin.os.tag != .windows) {
+            std.posix.kill(-id, .TERM) catch {};
+            std.posix.kill(-id, .KILL) catch {};
+        }
+        ch.kill(io);
+    }
+}
+
+fn child_alive(io: std.Io, ch: *std.process.Child) bool {
+    const id = ch.id orelse return false;
+    if (comptime builtin.os.tag == .linux) {
+        var status: i32 = 0;
+        const rc = std.os.linux.waitpid(id, &status, std.os.linux.W.NOHANG);
+        const signed: isize = @bitCast(rc);
+        if (signed == 0) return true;
+        ch.id = null;
+        return false;
+    }
+    _ = io;
+    return true;
+}
+
+const ExternalPersist = struct {
+    id: []const u8,
+    name: []const u8,
+    url: []const u8,
+    host: []const u8,
+    port: u32,
+    https: bool = false,
+    sleeve_id: ?[]const u8 = null,
+    node_id: ?[]const u8 = null,
+    started_at_ms: i64 = 0,
+    note: []const u8 = "",
+};
+
+pub const PreviewManager = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    previews_dir: []const u8,
+    port_min: u32,
+    port_max: u32,
+    default_host: []u8,
+    mu: std.Io.Mutex = .init,
+    entries: std.ArrayList(*ManagedEntry) = .empty,
+    next_id: u64 = 1,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        previews_dir: []const u8,
+        port_min: u32,
+        port_max: u32,
+        default_host: []const u8,
+    ) !PreviewManager {
+        try std.Io.Dir.cwd().createDirPath(io, previews_dir);
+        const pmin = if (port_min >= 1024 and port_min <= 65000) port_min else 8100;
+        const pmax = if (port_max >= pmin and port_max <= 65535) port_max else pmin + 99;
+        var pm = PreviewManager{
+            .gpa = gpa,
+            .io = io,
+            .previews_dir = try gpa.dupe(u8, previews_dir),
+            .port_min = pmin,
+            .port_max = pmax,
+            .default_host = try gpa.dupe(u8, if (default_host.len > 0) default_host else "127.0.0.1"),
+        };
+        pm.load_externals();
+        return pm;
+    }
+
+    pub fn deinit(self: *PreviewManager) void {
+        self.mu.lockUncancelable(self.io);
+        for (self.entries.items) |e| {
+            e.stop_runtime(self.io);
+            e.free_fields(self.gpa);
+            self.gpa.destroy(e);
+        }
+        self.entries.deinit(self.gpa);
+        self.mu.unlock(self.io);
+        self.gpa.free(self.previews_dir);
+        self.gpa.free(self.default_host);
+    }
+
+    pub fn ca_cert_path(self: *const PreviewManager, arena: std.mem.Allocator) !?[]const u8 {
+        const p = try std.fs.path.join(arena, &.{ self.previews_dir, "ca.crt" });
+        if (std.Io.Dir.cwd().statFile(self.io, p, .{})) |st| {
+            if (st.kind == .file) return p;
+        } else |_| {}
+        return null;
+    }
+
+    pub fn list(self: *PreviewManager, arena: std.mem.Allocator) ![]schema.Preview {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const out = try arena.alloc(schema.Preview, self.entries.items.len);
+        for (self.entries.items, 0..) |e, i| {
+            out[i] = try e.to_schema(arena, self.io);
+        }
+        return out;
+    }
+
+    pub fn has_port_on_hub(self: *PreviewManager, port: u32) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.entries.items) |e| {
+            if (e.node_id == null and e.port == port) return true;
+        }
+        return false;
+    }
+
+    pub fn start(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        req: schema.StartPreviewRequest,
+    ) !schema.Preview {
+        const clean_name = std.mem.trim(u8, req.name, " \t\r\n");
+        if (clean_name.len == 0 or clean_name.len > 64) return error.InvalidName;
+        const has_dir = req.dir != null and req.dir.?.len > 0;
+        const has_argv = req.argv.len > 0;
+        if (!has_dir and !has_argv) return error.MissingTarget;
+        if (has_dir and has_argv) return error.AmbiguousTarget;
+
+        if (has_dir) {
+            var d = std.Io.Dir.cwd().openDir(self.io, req.dir.?, .{}) catch return error.DirNotFound;
+            d.close(self.io);
+        }
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        // Replace existing preview with same name cleanly.
+        self.remove_by_name_locked(clean_name);
+
+        const public_port: u16 = try self.alloc_port_locked(req.port);
+        const host = self.default_host;
+        const scheme: []const u8 = if (req.https) "https" else "http";
+        const url = try std.fmt.allocPrint(self.gpa, "{s}://{s}:{d}/", .{ scheme, host, public_port });
+        errdefer self.gpa.free(url);
+
+        const id = try std.fmt.allocPrint(self.gpa, "prv-{d}-{d}", .{
+            std.Io.Clock.real.now(self.io).toMilliseconds(),
+            self.next_id,
+        });
+        self.next_id += 1;
+        errdefer self.gpa.free(id);
+
+        const entry = try self.gpa.create(ManagedEntry);
+        errdefer self.gpa.destroy(entry);
+
+        const cmd_copy = try self.gpa.alloc([]u8, req.argv.len);
+        var cmd_init: usize = 0;
+        errdefer {
+            for (cmd_copy[0..cmd_init]) |c| self.gpa.free(c);
+            self.gpa.free(cmd_copy);
+        }
+        for (req.argv, 0..) |arg, idx| {
+            cmd_copy[idx] = try self.gpa.dupe(u8, arg);
+            cmd_init += 1;
+        }
+
+        entry.* = .{
+            .id = id,
+            .name = try self.gpa.dupe(u8, clean_name),
+            .kind = if (has_dir) .static else .command,
+            .url = url,
+            .host = try self.gpa.dupe(u8, host),
+            .port = public_port,
+            .https = req.https,
+            .coop = req.coop,
+            .sleeve_id = if (req.sleeve_id) |s| try self.gpa.dupe(u8, s) else null,
+            .node_id = null,
+            .dir = if (req.dir) |d| try self.gpa.dupe(u8, d) else null,
+            .command = cmd_copy,
+            .started_at_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
+            .note = try self.gpa.dupe(u8, req.note),
+        };
+        errdefer {
+            entry.stop_runtime(self.io);
+            entry.free_fields(self.gpa);
+        }
+
+        if (has_dir) {
+            if (req.https) {
+                const cert_paths = try self.ensure_tls_cert(arena, host);
+                entry.proxy_child = try self.spawn_tls_helper(
+                    arena,
+                    env,
+                    "static",
+                    public_port,
+                    cert_paths.cert,
+                    cert_paths.key,
+                    req.coop,
+                    req.dir.?,
+                );
+            } else {
+                entry.static_srv = try StaticServer.create(self.gpa, self.io, req.dir.?, public_port, req.coop);
+            }
+        } else {
+            // Dynamic command mode.
+            const app_port: u16 = if (req.https) try self.alloc_port_locked_excluding(null, public_port) else public_port;
+            var child_env = try env.clone(arena);
+            const port_str = try std.fmt.allocPrint(arena, "{d}", .{app_port});
+            try child_env.put("PORT", port_str);
+            try child_env.put("PROTECTORATE_PREVIEW_PORT", port_str);
+            try child_env.put("HOST", if (req.https) "127.0.0.1" else "0.0.0.0");
+
+            entry.child = try std.process.spawn(self.io, .{
+                .argv = req.argv,
+                .cwd = if (req.cwd) |c| .{ .path = c } else .inherit,
+                .environ_map = &child_env,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+                .pgid = if (builtin.os.tag == .windows) null else 0,
+                .create_no_window = true,
+            });
+
+            if (req.https) {
+                const cert_paths = try self.ensure_tls_cert(arena, host);
+                entry.proxy_child = try self.spawn_tls_helper(
+                    arena,
+                    env,
+                    "proxy",
+                    public_port,
+                    cert_paths.cert,
+                    cert_paths.key,
+                    req.coop,
+                    port_str,
+                );
+            }
+        }
+
+        try self.entries.append(self.gpa, entry);
+        return try entry.to_schema(arena, self.io);
+    }
+
+    pub fn register(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        req: schema.RegisterPreviewRequest,
+    ) !schema.Preview {
+        const clean_name = std.mem.trim(u8, req.name, " \t\r\n");
+        if (clean_name.len == 0 or clean_name.len > 64) return error.InvalidName;
+
+        var host: []const u8 = req.host orelse self.default_host;
+        var port: u32 = req.port orelse 0;
+        var https: bool = req.https;
+        var final_url: []const u8 = "";
+
+        if (req.url) |u| {
+            const trimmed = std.mem.trim(u8, u, " \t\r\n");
+            if (trimmed.len == 0) return error.InvalidUrl;
+            final_url = trimmed;
+            if (std.mem.startsWith(u8, trimmed, "https://")) {
+                https = true;
+                const rest = trimmed["https://".len..];
+                const authority = if (std.mem.findScalar(u8, rest, '/')) |s| rest[0..s] else rest;
+                host = listening_ports.extract_host(authority);
+                if (std.mem.findScalarLast(u8, authority, ':')) |c| {
+                    port = std.fmt.parseInt(u32, authority[c + 1 ..], 10) catch 443;
+                } else if (port == 0) {
+                    port = 443;
+                }
+            } else if (std.mem.startsWith(u8, trimmed, "http://")) {
+                https = false;
+                const rest = trimmed["http://".len..];
+                const authority = if (std.mem.findScalar(u8, rest, '/')) |s| rest[0..s] else rest;
+                host = listening_ports.extract_host(authority);
+                if (std.mem.findScalarLast(u8, authority, ':')) |c| {
+                    port = std.fmt.parseInt(u32, authority[c + 1 ..], 10) catch 80;
+                } else if (port == 0) {
+                    port = 80;
+                }
+            } else {
+                return error.InvalidUrl;
+            }
+        } else {
+            if (port == 0 or port > 65535) return error.InvalidPort;
+            const scheme: []const u8 = if (https) "https" else "http";
+            final_url = try std.fmt.allocPrint(arena, "{s}://{s}:{d}/", .{ scheme, host, port });
+        }
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        self.remove_by_name_locked(clean_name);
+
+        const id = try std.fmt.allocPrint(self.gpa, "prv-{d}-{d}", .{
+            std.Io.Clock.real.now(self.io).toMilliseconds(),
+            self.next_id,
+        });
+        self.next_id += 1;
+
+        const entry = try self.gpa.create(ManagedEntry);
+        entry.* = .{
+            .id = id,
+            .name = try self.gpa.dupe(u8, clean_name),
+            .kind = .external,
+            .url = try self.gpa.dupe(u8, final_url),
+            .host = try self.gpa.dupe(u8, host),
+            .port = port,
+            .https = https,
+            .coop = false,
+            .sleeve_id = if (req.sleeve_id) |s| try self.gpa.dupe(u8, s) else null,
+            .node_id = if (req.node_id) |n| try self.gpa.dupe(u8, n) else null,
+            .dir = null,
+            .command = &.{},
+            .started_at_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
+            .note = try self.gpa.dupe(u8, req.note),
+        };
+        try self.entries.append(self.gpa, entry);
+        self.save_externals_locked();
+        return try entry.to_schema(arena, self.io);
+    }
+
+    pub fn stop(self: *PreviewManager, arena: std.mem.Allocator, id_or_name: []const u8) !?[]const u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.entries.items, 0..) |e, i| {
+            if (std.mem.eql(u8, e.id, id_or_name) or std.mem.eql(u8, e.name, id_or_name)) {
+                const removed_id = try arena.dupe(u8, e.id);
+                const was_ext = e.kind == .external;
+                _ = self.entries.orderedRemove(i);
+                e.stop_runtime(self.io);
+                e.free_fields(self.gpa);
+                self.gpa.destroy(e);
+                if (was_ext) self.save_externals_locked();
+                return removed_id;
+            }
+        }
+        return null;
+    }
+
+    fn remove_by_name_locked(self: *PreviewManager, name: []const u8) void {
+        var i: usize = 0;
+        while (i < self.entries.items.len) {
+            const e = self.entries.items[i];
+            if (std.mem.eql(u8, e.name, name)) {
+                _ = self.entries.orderedRemove(i);
+                e.stop_runtime(self.io);
+                e.free_fields(self.gpa);
+                self.gpa.destroy(e);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn port_in_use_locked(self: *const PreviewManager, port: u16) bool {
+        for (self.entries.items) |e| {
+            if (e.node_id == null and e.port == port) return true;
+        }
+        const addr = std.Io.net.IpAddress.parse("0.0.0.0", port) catch return true;
+        if (addr.listen(self.io, .{ .reuse_address = true })) |srv_val| {
+            var srv = srv_val;
+            srv.deinit(self.io);
+            return false;
+        } else |_| {
+            return true;
+        }
+    }
+
+    fn alloc_port_locked(self: *const PreviewManager, preferred: ?u32) !u16 {
+        return self.alloc_port_locked_excluding(preferred, 0);
+    }
+
+    fn alloc_port_locked_excluding(self: *const PreviewManager, preferred: ?u32, exclude: u16) !u16 {
+        if (preferred) |p| {
+            if (p < 1024 or p > 65535) return error.InvalidPort;
+            const p16: u16 = @intCast(p);
+            if (p16 == exclude or self.port_in_use_locked(p16)) return error.PortInUse;
+            return p16;
+        }
+        var p: u32 = self.port_min;
+        while (p <= self.port_max) : (p += 1) {
+            const p16: u16 = @intCast(p);
+            if (p16 != exclude and !self.port_in_use_locked(p16)) return p16;
+        }
+        return error.NoFreePort;
+    }
+
+    const CertPaths = struct {
+        cert: []const u8,
+        key: []const u8,
+    };
+
+    fn ensure_tls_cert(self: *PreviewManager, arena: std.mem.Allocator, host: []const u8) !CertPaths {
+        const ca_key = try std.fs.path.join(arena, &.{ self.previews_dir, "ca.key" });
+        const ca_crt = try std.fs.path.join(arena, &.{ self.previews_dir, "ca.crt" });
+        const srv_key = try std.fs.path.join(arena, &.{ self.previews_dir, "server.key" });
+        const srv_crt = try std.fs.path.join(arena, &.{ self.previews_dir, "server.crt" });
+        const srv_csr = try std.fs.path.join(arena, &.{ self.previews_dir, "server.csr" });
+        const ext_file = try std.fs.path.join(arena, &.{ self.previews_dir, "server.ext" });
+
+        const have_ca = file_exists(self.io, ca_key) and file_exists(self.io, ca_crt);
+        if (!have_ca) {
+            const res = try std.process.run(arena, self.io, .{
+                .argv = &.{
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", ca_key, "-out", ca_crt, "-days", "3650",
+                    "-subj", "/CN=Protectorate Local Preview CA",
+                },
+            });
+            if (!res.term.success()) return error.TlsCertGenFailed;
+        }
+
+        const have_srv = file_exists(self.io, srv_key) and file_exists(self.io, srv_crt);
+        if (!have_srv) {
+            const san = if (is_ipv4_literal(host))
+                try std.fmt.allocPrint(arena, "subjectAltName=IP:127.0.0.1,DNS:localhost,IP:{s}\n", .{host})
+            else
+                try std.fmt.allocPrint(arena, "subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:{s}\n", .{host});
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = ext_file, .data = san });
+
+            const r1 = try std.process.run(arena, self.io, .{
+                .argv = &.{
+                    "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", srv_key, "-out", srv_csr,
+                    "-subj", "/CN=Protectorate Local Preview",
+                },
+            });
+            if (!r1.term.success()) return error.TlsCertGenFailed;
+
+            const r2 = try std.process.run(arena, self.io, .{
+                .argv = &.{
+                    "openssl", "x509", "-req", "-in", srv_csr,
+                    "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+                    "-out", srv_crt, "-days", "825", "-extfile", ext_file,
+                },
+            });
+            if (!r2.term.success()) return error.TlsCertGenFailed;
+        }
+
+        return .{ .cert = srv_crt, .key = srv_key };
+    }
+
+    fn spawn_tls_helper(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        mode: []const u8,
+        port: u16,
+        cert: []const u8,
+        key: []const u8,
+        coop: bool,
+        target: []const u8,
+    ) !std.process.Child {
+        const script_path = try std.fs.path.join(arena, &.{ self.previews_dir, "preview_server.py" });
+        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = script_path, .data = tls_helper_py });
+        const port_str = try std.fmt.allocPrint(arena, "{d}", .{port});
+        const py_bin: []const u8 = if (builtin.os.tag == .windows) "python" else "python3";
+        return try std.process.spawn(self.io, .{
+            .argv = &.{
+                py_bin,
+                script_path,
+                mode,
+                port_str,
+                cert,
+                key,
+                if (coop) "1" else "0",
+                target,
+            },
+            .environ_map = env,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .pgid = if (builtin.os.tag == .windows) null else 0,
+            .create_no_window = true,
+        });
+    }
+
+    fn save_externals_locked(self: *PreviewManager) void {
+        var arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_st.deinit();
+        const a = arena_st.allocator();
+        var items: std.ArrayList(ExternalPersist) = .empty;
+        for (self.entries.items) |e| {
+            if (e.kind != .external) continue;
+            items.append(a, .{
+                .id = e.id,
+                .name = e.name,
+                .url = e.url,
+                .host = e.host,
+                .port = e.port,
+                .https = e.https,
+                .sleeve_id = e.sleeve_id,
+                .node_id = e.node_id,
+                .started_at_ms = e.started_at_ms,
+                .note = e.note,
+            }) catch continue;
+        }
+        const bytes = std.json.Stringify.valueAlloc(a, items.items, .{}) catch return;
+        const p = std.fs.path.join(a, &.{ self.previews_dir, "external.json" }) catch return;
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = p, .data = bytes }) catch {};
+    }
+
+    fn load_externals(self: *PreviewManager) void {
+        var arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_st.deinit();
+        const a = arena_st.allocator();
+        const p = std.fs.path.join(a, &.{ self.previews_dir, "external.json" }) catch return;
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, p, a, .limited(1 << 20)) catch return;
+        const parsed = std.json.parseFromSliceLeaky([]ExternalPersist, a, raw, .{ .ignore_unknown_fields = true }) catch return;
+        for (parsed) |item| {
+            const entry = self.gpa.create(ManagedEntry) catch continue;
+            entry.* = .{
+                .id = self.gpa.dupe(u8, item.id) catch {
+                    self.gpa.destroy(entry);
+                    continue;
+                },
+                .name = self.gpa.dupe(u8, item.name) catch {
+                    self.gpa.destroy(entry);
+                    continue;
+                },
+                .kind = .external,
+                .url = self.gpa.dupe(u8, item.url) catch {
+                    self.gpa.destroy(entry);
+                    continue;
+                },
+                .host = self.gpa.dupe(u8, item.host) catch {
+                    self.gpa.destroy(entry);
+                    continue;
+                },
+                .port = item.port,
+                .https = item.https,
+                .coop = false,
+                .sleeve_id = if (item.sleeve_id) |s| self.gpa.dupe(u8, s) catch null else null,
+                .node_id = if (item.node_id) |n| self.gpa.dupe(u8, n) catch null else null,
+                .started_at_ms = item.started_at_ms,
+                .note = self.gpa.dupe(u8, item.note) catch "",
+            };
+            self.entries.append(self.gpa, entry) catch {
+                entry.free_fields(self.gpa);
+                self.gpa.destroy(entry);
+            };
+        }
+    }
+};
+
+fn file_exists(io: std.Io, path: []const u8) bool {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return st.kind == .file;
+}
+
+fn is_ipv4_literal(s: []const u8) bool {
+    if (s.len < 7 or s.len > 15) return false;
+    var dots: usize = 0;
+    for (s) |c| {
+        if (c == '.') dots += 1 else if (c < '0' or c > '9') return false;
+    }
+    return dots == 3;
+}

@@ -531,6 +531,26 @@ enum PresenceState {
   String toJson() => wire;
 }
 
+enum PreviewKind {
+  static('static'),
+  command('command'),
+  external('external'),
+  unknown('unknown');
+
+  const PreviewKind(this.wire);
+
+  final String wire;
+
+  static PreviewKind fromJson(Object? json) {
+    for (final v in values) {
+      if (v.wire == json) return v;
+    }
+    return unknown;
+  }
+
+  String toJson() => wire;
+}
+
 enum QuotaReading {
   unknown('unknown'),
   ok('ok'),
@@ -1357,6 +1377,8 @@ sealed class HubStreamMessage {
       'job' => HubStreamMessageJob._fromMap(j),
       'quota' => HubStreamMessageQuota._fromMap(j),
       'event' => HubStreamMessageEvent._fromMap(j),
+      'preview' => HubStreamMessagePreview._fromMap(j),
+      'preview_removed' => HubStreamMessagePreviewRemoved._fromMap(j),
       _ => HubStreamMessageUnknown(j),
     };
   }
@@ -1699,6 +1721,58 @@ final class HubStreamMessageEvent extends HubStreamMessage {
     'type': 'event',
     'seq': seq,
     'event': event.toJson(),
+  };
+}
+
+final class HubStreamMessagePreview extends HubStreamMessage {
+  const HubStreamMessagePreview({
+    required this.seq,
+    required this.preview,
+  });
+
+  factory HubStreamMessagePreview.fromJson(Object? json) => HubStreamMessagePreview._fromMap(_object(json, 'HubStreamMessagePreview'));
+
+  factory HubStreamMessagePreview._fromMap(Map<String, Object?> j) => HubStreamMessagePreview(
+      seq: _int(j['seq'], 'HubStreamMessagePreview.seq'),
+      preview: Preview.fromJson(j['preview']),
+  );
+
+  @override
+  final int seq;
+
+  final Preview preview;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'preview',
+    'seq': seq,
+    'preview': preview.toJson(),
+  };
+}
+
+final class HubStreamMessagePreviewRemoved extends HubStreamMessage {
+  const HubStreamMessagePreviewRemoved({
+    required this.seq,
+    required this.id,
+  });
+
+  factory HubStreamMessagePreviewRemoved.fromJson(Object? json) => HubStreamMessagePreviewRemoved._fromMap(_object(json, 'HubStreamMessagePreviewRemoved'));
+
+  factory HubStreamMessagePreviewRemoved._fromMap(Map<String, Object?> j) => HubStreamMessagePreviewRemoved(
+      seq: _int(j['seq'], 'HubStreamMessagePreviewRemoved.seq'),
+      id: _string(j['id'], 'HubStreamMessagePreviewRemoved.id'),
+  );
+
+  @override
+  final int seq;
+
+  final String id;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'preview_removed',
+    'seq': seq,
+    'id': id,
   };
 }
 
@@ -2293,6 +2367,55 @@ final class DeviceRef {
 
   Map<String, Object?> toJson() => {
     'device_id': deviceId,
+  };
+}
+
+final class DiscoveredPort {
+  const DiscoveredPort({
+    this.nodeId,
+    required this.nodeName,
+    required this.host,
+    required this.port,
+    required this.bind,
+    this.process = '',
+    required this.url,
+  });
+
+  factory DiscoveredPort.fromJson(Object? json) {
+    final j = _object(json, 'DiscoveredPort');
+    return DiscoveredPort(
+      nodeId: _opt(j['node_id'], (e0) => _string(e0, 'DiscoveredPort.node_id')),
+      nodeName: _string(j['node_name'], 'DiscoveredPort.node_name'),
+      host: _string(j['host'], 'DiscoveredPort.host'),
+      port: _int(j['port'], 'DiscoveredPort.port'),
+      bind: _string(j['bind'], 'DiscoveredPort.bind'),
+      process: _or(j['process'], '', (e0) => _string(e0, 'DiscoveredPort.process')),
+      url: _string(j['url'], 'DiscoveredPort.url'),
+    );
+  }
+
+  final String? nodeId;
+
+  final String nodeName;
+
+  final String host;
+
+  final int port;
+
+  final String bind;
+
+  final String process;
+
+  final String url;
+
+  Map<String, Object?> toJson() => {
+    if (nodeId case final v?) 'node_id': v,
+    'node_name': nodeName,
+    'host': host,
+    'port': port,
+    'bind': bind,
+    'process': process,
+    'url': url,
   };
 }
 
@@ -3280,6 +3403,8 @@ final class HubInfo {
     required this.startedAt,
     this.inventory,
     this.sample,
+    this.lanIp,
+    this.listeningPorts = const <ListeningPort>[],
     this.historyCapped = const <String>[],
     this.restoreError,
     this.clients = const <String>[],
@@ -3295,6 +3420,8 @@ final class HubInfo {
       startedAt: _time(j['started_at_ms'], 'HubInfo.started_at_ms'),
       inventory: _opt(j['inventory'], Inventory.fromJson),
       sample: _opt(j['sample'], Sample.fromJson),
+      lanIp: _opt(j['lan_ip'], (e0) => _string(e0, 'HubInfo.lan_ip')),
+      listeningPorts: _or(j['listening_ports'], const <ListeningPort>[], (e0) => _list(e0, 'HubInfo.listening_ports', ListeningPort.fromJson)),
       historyCapped: _or(j['history_capped'], const <String>[], (e0) => _list(e0, 'HubInfo.history_capped', (e0) => _string(e0, 'HubInfo.history_capped'))),
       restoreError: _opt(j['restore_error'], (e0) => _string(e0, 'HubInfo.restore_error')),
       clients: _or(j['clients'], const <String>[], (e0) => _list(e0, 'HubInfo.clients', (e0) => _string(e0, 'HubInfo.clients'))),
@@ -3313,6 +3440,10 @@ final class HubInfo {
 
   final Sample? sample;
 
+  final String? lanIp;
+
+  final List<ListeningPort> listeningPorts;
+
   final List<String> historyCapped;
 
   final String? restoreError;
@@ -3329,6 +3460,8 @@ final class HubInfo {
     'started_at_ms': startedAt.millisecondsSinceEpoch,
     if (inventory case final v?) 'inventory': v.toJson(),
     if (sample case final v?) 'sample': v.toJson(),
+    if (lanIp case final v?) 'lan_ip': v,
+    'listening_ports': [for (final e in listeningPorts) e.toJson()],
     'history_capped': historyCapped,
     if (restoreError case final v?) 'restore_error': v,
     'clients': clients,
@@ -3348,6 +3481,8 @@ final class HubState {
     this.jobs = const <Job>[],
     this.quotas = const <Quota>[],
     this.events = const <HubEvent>[],
+    this.previews = const <Preview>[],
+    this.discoveredPorts = const <DiscoveredPort>[],
   });
 
   factory HubState.fromJson(Object? json) {
@@ -3362,6 +3497,8 @@ final class HubState {
       jobs: _or(j['jobs'], const <Job>[], (e0) => _list(e0, 'HubState.jobs', Job.fromJson)),
       quotas: _or(j['quotas'], const <Quota>[], (e0) => _list(e0, 'HubState.quotas', Quota.fromJson)),
       events: _or(j['events'], const <HubEvent>[], (e0) => _list(e0, 'HubState.events', HubEvent.fromJson)),
+      previews: _or(j['previews'], const <Preview>[], (e0) => _list(e0, 'HubState.previews', Preview.fromJson)),
+      discoveredPorts: _or(j['discovered_ports'], const <DiscoveredPort>[], (e0) => _list(e0, 'HubState.discovered_ports', DiscoveredPort.fromJson)),
     );
   }
 
@@ -3383,6 +3520,10 @@ final class HubState {
 
   final List<HubEvent> events;
 
+  final List<Preview> previews;
+
+  final List<DiscoveredPort> discoveredPorts;
+
   Map<String, Object?> toJson() => {
     'seq': seq,
     'hub': hub.toJson(),
@@ -3393,6 +3534,8 @@ final class HubState {
     'jobs': [for (final e in jobs) e.toJson()],
     'quotas': [for (final e in quotas) e.toJson()],
     'events': [for (final e in events) e.toJson()],
+    'previews': [for (final e in previews) e.toJson()],
+    'discovered_ports': [for (final e in discoveredPorts) e.toJson()],
   };
 }
 
@@ -4110,6 +4253,35 @@ final class ListJobsRequest {
   };
 }
 
+final class ListeningPort {
+  const ListeningPort({
+    required this.port,
+    required this.bind,
+    this.process = '',
+  });
+
+  factory ListeningPort.fromJson(Object? json) {
+    final j = _object(json, 'ListeningPort');
+    return ListeningPort(
+      port: _int(j['port'], 'ListeningPort.port'),
+      bind: _string(j['bind'], 'ListeningPort.bind'),
+      process: _or(j['process'], '', (e0) => _string(e0, 'ListeningPort.process')),
+    );
+  }
+
+  final int port;
+
+  final String bind;
+
+  final String process;
+
+  Map<String, Object?> toJson() => {
+    'port': port,
+    'bind': bind,
+    'process': process,
+  };
+}
+
 final class MarkEventsReadRequest {
   const MarkEventsReadRequest({
     required this.upToSeq,
@@ -4699,6 +4871,143 @@ final class Presence {
   };
 }
 
+final class Preview {
+  const Preview({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.url,
+    required this.host,
+    required this.port,
+    this.https = false,
+    this.coop = false,
+    this.alive = true,
+    this.sleeveId,
+    this.nodeId,
+    this.dir,
+    this.command = const <String>[],
+    required this.startedAt,
+    this.note = '',
+  });
+
+  factory Preview.fromJson(Object? json) {
+    final j = _object(json, 'Preview');
+    return Preview(
+      id: _string(j['id'], 'Preview.id'),
+      name: _string(j['name'], 'Preview.name'),
+      kind: PreviewKind.fromJson(j['kind']),
+      url: _string(j['url'], 'Preview.url'),
+      host: _string(j['host'], 'Preview.host'),
+      port: _int(j['port'], 'Preview.port'),
+      https: _or(j['https'], false, (e0) => _bool(e0, 'Preview.https')),
+      coop: _or(j['coop'], false, (e0) => _bool(e0, 'Preview.coop')),
+      alive: _or(j['alive'], true, (e0) => _bool(e0, 'Preview.alive')),
+      sleeveId: _opt(j['sleeve_id'], (e0) => _string(e0, 'Preview.sleeve_id')),
+      nodeId: _opt(j['node_id'], (e0) => _string(e0, 'Preview.node_id')),
+      dir: _opt(j['dir'], (e0) => _string(e0, 'Preview.dir')),
+      command: _or(j['command'], const <String>[], (e0) => _list(e0, 'Preview.command', (e0) => _string(e0, 'Preview.command'))),
+      startedAt: _time(j['started_at_ms'], 'Preview.started_at_ms'),
+      note: _or(j['note'], '', (e0) => _string(e0, 'Preview.note')),
+    );
+  }
+
+  final String id;
+
+  final String name;
+
+  final PreviewKind kind;
+
+  final String url;
+
+  final String host;
+
+  final int port;
+
+  final bool https;
+
+  final bool coop;
+
+  final bool alive;
+
+  final String? sleeveId;
+
+  final String? nodeId;
+
+  final String? dir;
+
+  final List<String> command;
+
+  final DateTime startedAt;
+
+  final String note;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'kind': kind.toJson(),
+    'url': url,
+    'host': host,
+    'port': port,
+    'https': https,
+    'coop': coop,
+    'alive': alive,
+    if (sleeveId case final v?) 'sleeve_id': v,
+    if (nodeId case final v?) 'node_id': v,
+    if (dir case final v?) 'dir': v,
+    'command': command,
+    'started_at_ms': startedAt.millisecondsSinceEpoch,
+    'note': note,
+  };
+}
+
+final class PreviewList {
+  const PreviewList({
+    this.previews = const <Preview>[],
+    this.discovered = const <DiscoveredPort>[],
+    this.caCertAvailable = false,
+  });
+
+  factory PreviewList.fromJson(Object? json) {
+    final j = _object(json, 'PreviewList');
+    return PreviewList(
+      previews: _or(j['previews'], const <Preview>[], (e0) => _list(e0, 'PreviewList.previews', Preview.fromJson)),
+      discovered: _or(j['discovered'], const <DiscoveredPort>[], (e0) => _list(e0, 'PreviewList.discovered', DiscoveredPort.fromJson)),
+      caCertAvailable: _or(j['ca_cert_available'], false, (e0) => _bool(e0, 'PreviewList.ca_cert_available')),
+    );
+  }
+
+  final List<Preview> previews;
+
+  final List<DiscoveredPort> discovered;
+
+  final bool caCertAvailable;
+
+  Map<String, Object?> toJson() => {
+    'previews': [for (final e in previews) e.toJson()],
+    'discovered': [for (final e in discovered) e.toJson()],
+    'ca_cert_available': caCertAvailable,
+  };
+}
+
+final class PreviewRef {
+  const PreviewRef({
+    required this.idOrName,
+  });
+
+  factory PreviewRef.fromJson(Object? json) {
+    final j = _object(json, 'PreviewRef');
+    return PreviewRef(
+      idOrName: _string(j['id_or_name'], 'PreviewRef.id_or_name'),
+    );
+  }
+
+  final String idOrName;
+
+  Map<String, Object?> toJson() => {
+    'id_or_name': idOrName,
+  };
+}
+
 final class QueuedMessage {
   const QueuedMessage({
     required this.sender,
@@ -4949,6 +5258,60 @@ final class ReadHistoryRequest {
     'from_turn': fromTurn,
     if (toTurn case final v?) 'to_turn': v,
     if (afterDoc case final v?) 'after_doc': v,
+  };
+}
+
+final class RegisterPreviewRequest {
+  const RegisterPreviewRequest({
+    required this.name,
+    this.url,
+    this.host,
+    this.port,
+    this.https = false,
+    this.sleeveId,
+    this.nodeId,
+    this.note = '',
+  });
+
+  factory RegisterPreviewRequest.fromJson(Object? json) {
+    final j = _object(json, 'RegisterPreviewRequest');
+    return RegisterPreviewRequest(
+      name: _string(j['name'], 'RegisterPreviewRequest.name'),
+      url: _opt(j['url'], (e0) => _string(e0, 'RegisterPreviewRequest.url')),
+      host: _opt(j['host'], (e0) => _string(e0, 'RegisterPreviewRequest.host')),
+      port: _opt(j['port'], (e0) => _int(e0, 'RegisterPreviewRequest.port')),
+      https: _or(j['https'], false, (e0) => _bool(e0, 'RegisterPreviewRequest.https')),
+      sleeveId: _opt(j['sleeve_id'], (e0) => _string(e0, 'RegisterPreviewRequest.sleeve_id')),
+      nodeId: _opt(j['node_id'], (e0) => _string(e0, 'RegisterPreviewRequest.node_id')),
+      note: _or(j['note'], '', (e0) => _string(e0, 'RegisterPreviewRequest.note')),
+    );
+  }
+
+  final String name;
+
+  final String? url;
+
+  final String? host;
+
+  final int? port;
+
+  final bool https;
+
+  final String? sleeveId;
+
+  final String? nodeId;
+
+  final String note;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    if (url case final v?) 'url': v,
+    if (host case final v?) 'host': v,
+    if (port case final v?) 'port': v,
+    'https': https,
+    if (sleeveId case final v?) 'sleeve_id': v,
+    if (nodeId case final v?) 'node_id': v,
+    'note': note,
   };
 }
 
@@ -5290,6 +5653,8 @@ final class Sample {
     this.load1,
     this.memAvailBytes,
     this.swapUsedBytes,
+    this.lanIp,
+    this.listeningPorts = const <ListeningPort>[],
   });
 
   factory Sample.fromJson(Object? json) {
@@ -5300,6 +5665,8 @@ final class Sample {
       load1: _opt(j['load1'], (e0) => _double(e0, 'Sample.load1')),
       memAvailBytes: _opt(j['mem_avail_bytes'], (e0) => _int(e0, 'Sample.mem_avail_bytes')),
       swapUsedBytes: _opt(j['swap_used_bytes'], (e0) => _int(e0, 'Sample.swap_used_bytes')),
+      lanIp: _opt(j['lan_ip'], (e0) => _string(e0, 'Sample.lan_ip')),
+      listeningPorts: _or(j['listening_ports'], const <ListeningPort>[], (e0) => _list(e0, 'Sample.listening_ports', ListeningPort.fromJson)),
     );
   }
 
@@ -5313,12 +5680,18 @@ final class Sample {
 
   final int? swapUsedBytes;
 
+  final String? lanIp;
+
+  final List<ListeningPort> listeningPorts;
+
   Map<String, Object?> toJson() => {
     'sampled_at_ms': sampledAt.millisecondsSinceEpoch,
     if (cpuPct case final v?) 'cpu_pct': v,
     if (load1 case final v?) 'load1': v,
     if (memAvailBytes case final v?) 'mem_avail_bytes': v,
     if (swapUsedBytes case final v?) 'swap_used_bytes': v,
+    if (lanIp case final v?) 'lan_ip': v,
+    'listening_ports': [for (final e in listeningPorts) e.toJson()],
   };
 }
 
@@ -5716,6 +6089,65 @@ final class SpawnSleeveRequest {
     if (budget case final v?) 'budget': v,
     if (untilDone case final v?) 'until_done': v,
     if (taskSize case final v?) 'task_size': v.toJson(),
+  };
+}
+
+final class StartPreviewRequest {
+  const StartPreviewRequest({
+    required this.name,
+    this.dir,
+    this.argv = const <String>[],
+    this.cwd,
+    this.port,
+    this.https = false,
+    this.coop = false,
+    this.sleeveId,
+    this.note = '',
+  });
+
+  factory StartPreviewRequest.fromJson(Object? json) {
+    final j = _object(json, 'StartPreviewRequest');
+    return StartPreviewRequest(
+      name: _string(j['name'], 'StartPreviewRequest.name'),
+      dir: _opt(j['dir'], (e0) => _string(e0, 'StartPreviewRequest.dir')),
+      argv: _or(j['argv'], const <String>[], (e0) => _list(e0, 'StartPreviewRequest.argv', (e0) => _string(e0, 'StartPreviewRequest.argv'))),
+      cwd: _opt(j['cwd'], (e0) => _string(e0, 'StartPreviewRequest.cwd')),
+      port: _opt(j['port'], (e0) => _int(e0, 'StartPreviewRequest.port')),
+      https: _or(j['https'], false, (e0) => _bool(e0, 'StartPreviewRequest.https')),
+      coop: _or(j['coop'], false, (e0) => _bool(e0, 'StartPreviewRequest.coop')),
+      sleeveId: _opt(j['sleeve_id'], (e0) => _string(e0, 'StartPreviewRequest.sleeve_id')),
+      note: _or(j['note'], '', (e0) => _string(e0, 'StartPreviewRequest.note')),
+    );
+  }
+
+  final String name;
+
+  final String? dir;
+
+  final List<String> argv;
+
+  final String? cwd;
+
+  final int? port;
+
+  final bool https;
+
+  final bool coop;
+
+  final String? sleeveId;
+
+  final String note;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    if (dir case final v?) 'dir': v,
+    'argv': argv,
+    if (cwd case final v?) 'cwd': v,
+    if (port case final v?) 'port': v,
+    'https': https,
+    'coop': coop,
+    if (sleeveId case final v?) 'sleeve_id': v,
+    'note': note,
   };
 }
 
@@ -6532,5 +6964,21 @@ final class HubApi {
   /// `POST /api/ClearNodeQuarantine`, scope `owner`.
   Future<ClearQuarantineResult> clearNodeQuarantine(NodeRef request) =>
       _call('ClearNodeQuarantine', request.toJson(), ClearQuarantineResult.fromJson);
+
+  /// `POST /api/ListPreviews`, scope `sleeve`.
+  Future<PreviewList> listPreviews([Empty request = const Empty()]) =>
+      _call('ListPreviews', request.toJson(), PreviewList.fromJson);
+
+  /// `POST /api/StartPreview`, scope `sleeve`.
+  Future<Preview> startPreview(StartPreviewRequest request) =>
+      _call('StartPreview', request.toJson(), Preview.fromJson);
+
+  /// `POST /api/RegisterPreview`, scope `sleeve`.
+  Future<Preview> registerPreview(RegisterPreviewRequest request) =>
+      _call('RegisterPreview', request.toJson(), Preview.fromJson);
+
+  /// `POST /api/StopPreview`, scope `sleeve`.
+  Future<Empty> stopPreview(PreviewRef request) =>
+      _call('StopPreview', request.toJson(), Empty.fromJson);
 
 }

@@ -62,6 +62,8 @@ pub const IncarnationState = struct {
     delivered_request_id: ?[]const u8 = null,
     delivered_kind: ?model.MsgKind = null,
     turn_is_agent_mail: bool = false,
+    mailed_parent_in_turn: bool = false,
+    mailed_envoy_in_turn: bool = false,
     next_launch: ?PendingLaunch = null,
     classified_exit: ?event.ClassifiedExit = null,
 };
@@ -109,6 +111,8 @@ pub const SleeveState = struct {
     strike_win: TimeWindow(16) = .{},
     last_oom_ms: ?i64 = null,
     oom_notice_pending: bool = false,
+    report_to_envoy: bool = false,
+    report_d9: bool = false,
 };
 
 pub const ApprovalRecord = struct {
@@ -317,6 +321,8 @@ pub const State = struct {
             hash_u8(&h, @intFromEnum(sl.lifecycle));
             hash_u64(&h, sl.next_g);
             hash_u8(&h, if (sl.d9) 1 else 0);
+            hash_u8(&h, if (sl.report_to_envoy) 1 else 0);
+            hash_u8(&h, if (sl.report_d9) 1 else 0);
             hash_u64(&h, sl.queued.items.len);
             hash_u64(&h, sl.budget_used);
             hash_u64(&h, sl.until_done_left);

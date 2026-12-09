@@ -600,3 +600,57 @@ pub fn print_harness_updates(arena: std.mem.Allocator, io: std.Io, body: []const
         try print_out(io, "{s:<14} {s:<12} {s}\n", .{ p.program, @tagName(p.state), p.detail });
     }
 }
+
+pub fn print_ok(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    _ = arena;
+    _ = body;
+    try print_out(io, "ok\n", .{});
+}
+
+pub fn print_preview(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const p = try schema.decode_arena(schema.Preview, arena, body);
+    try print_out(io, "{s}  kind={s}  alive={}  url={s}", .{
+        p.name,
+        @tagName(p.kind),
+        p.alive,
+        p.url,
+    });
+    if (p.coop) try print_out(io, "  coop", .{});
+    if (p.sleeve_id) |s| try print_out(io, "  sleeve={s}", .{s});
+    if (p.note.len > 0) try print_out(io, "  note={s}", .{p.note});
+    try print_out(io, "\n", .{});
+}
+
+pub fn print_preview_list(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const pl = try schema.decode_arena(schema.PreviewList, arena, body);
+    if (pl.previews.len == 0 and pl.discovered.len == 0) {
+        try print_out(io, "no previews or listening ports\n", .{});
+        return;
+    }
+    if (pl.previews.len > 0) {
+        try print_out(io, "MANAGED / REGISTERED PREVIEWS\n", .{});
+        try print_out(io, "{s:<16} {s:<10} {s:<6} {s:<38} {s}\n", .{ "NAME", "KIND", "STATE", "URL", "NOTE" });
+        for (pl.previews) |p| {
+            try print_out(io, "{s:<16} {s:<10} {s:<6} {s:<38} {s}\n", .{
+                p.name,
+                @tagName(p.kind),
+                if (p.alive) "up" else "down",
+                p.url,
+                p.note,
+            });
+        }
+    }
+    if (pl.discovered.len > 0) {
+        if (pl.previews.len > 0) try print_out(io, "\n", .{});
+        try print_out(io, "DISCOVERED LISTENING PORTS\n", .{});
+        try print_out(io, "{s:<16} {s:<7} {s:<14} {s}\n", .{ "HOST", "PORT", "PROCESS", "URL" });
+        for (pl.discovered) |d| {
+            try print_out(io, "{s:<16} {d:<7} {s:<14} {s}\n", .{
+                d.node_name,
+                d.port,
+                if (d.process.len > 0) d.process else "-",
+                d.url,
+            });
+        }
+    }
+}

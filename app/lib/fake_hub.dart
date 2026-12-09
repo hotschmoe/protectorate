@@ -67,6 +67,9 @@ class FakeHub implements HubClient {
   final List<Json> _jobs = [];
   final List<Json> _quotas = [];
   final List<Json> _events = [];
+  final List<Json> _previews = [];
+  final List<Json> _discovered = [];
+  int _previewSeq = 1;
   final Map<String, List<Json>> _tx = {};
 
   final List<_Step> _steps = [];
@@ -303,6 +306,82 @@ class FakeHub implements HubClient {
       'by': 'owner',
     });
     _onDecide.remove(approvalId)?.call(approve);
+  }
+
+  @override
+  Future<void> removeNode(String nodeId) async {
+    _nodes.removeWhere((n) => n['id'] == nodeId);
+    _dirty = true;
+  }
+
+  @override
+  Future<PreviewList> refreshPreviews() async {
+    _dirty = true;
+    return PreviewList(
+      previews: [for (final p in _previews) Preview.fromJson(p)],
+      discovered: [for (final d in _discovered) DiscoveredPort.fromJson(d)],
+      caCertAvailable: false,
+    );
+  }
+
+  @override
+  Future<Preview> startPreview(StartPreviewRequest req) async {
+    final port = req.port ?? (8100 + _previewSeq);
+    final id = 'prv-fake-${_previewSeq++}';
+    final scheme = req.https ? 'https' : 'http';
+    final raw = <String, Object?>{
+      'id': id,
+      'name': req.name,
+      'kind': req.dir != null && req.dir!.isNotEmpty ? 'static' : 'command',
+      'url': '$scheme://192.168.10.41:$port/',
+      'host': '192.168.10.41',
+      'port': port,
+      'https': req.https,
+      'coop': req.coop,
+      'alive': true,
+      'sleeve_id': ?req.sleeveId,
+      'dir': ?req.dir,
+      'command': req.argv,
+      'started_at_ms': _now,
+      'note': req.note,
+    };
+    _previews.removeWhere((p) => p['name'] == req.name);
+    _previews.add(raw);
+    _dirty = true;
+    return Preview.fromJson(raw);
+  }
+
+  @override
+  Future<Preview> registerPreview(RegisterPreviewRequest req) async {
+    final id = 'prv-fake-${_previewSeq++}';
+    final host = req.host ?? '192.168.10.41';
+    final port = req.port ?? (req.https ? 443 : 80);
+    final url = req.url ?? '${req.https ? 'https' : 'http'}://$host:$port/';
+    final raw = <String, Object?>{
+      'id': id,
+      'name': req.name,
+      'kind': 'external',
+      'url': url,
+      'host': host,
+      'port': port,
+      'https': req.https || url.startsWith('https://'),
+      'coop': false,
+      'alive': true,
+      'sleeve_id': ?req.sleeveId,
+      'node_id': ?req.nodeId,
+      'started_at_ms': _now,
+      'note': req.note,
+    };
+    _previews.removeWhere((p) => p['name'] == req.name);
+    _previews.add(raw);
+    _dirty = true;
+    return Preview.fromJson(raw);
+  }
+
+  @override
+  Future<void> stopPreview(String idOrName) async {
+    _previews.removeWhere((p) => p['id'] == idOrName || p['name'] == idOrName);
+    _dirty = true;
   }
 
   @override
@@ -836,6 +915,8 @@ class FakeHub implements HubClient {
     'jobs': _jobs,
     'quotas': _quotas,
     'events': _events,
+    'previews': _previews,
+    'discovered_ports': _discovered,
   };
 
   // ---- seed data -----------------------------------------------------------------------------
@@ -1265,6 +1346,47 @@ class FakeHub implements HubClient {
         read: false);
     ev(47, 'approval', 'envoy', 'asks: node_job pacman -Syu on build-arm64 (a-32)', level: 'warn',
         read: false);
+
+    _previews.addAll([
+      {
+        'id': 'prv-demo-1',
+        'name': 'sandsim',
+        'kind': 'static',
+        'url': 'https://192.168.10.41:8100/',
+        'host': '192.168.10.41',
+        'port': 8100,
+        'https': true,
+        'coop': true,
+        'alive': true,
+        'dir': '/home/hotschmoe/github/sandsim/zig-out/web',
+        'started_at_ms': at(12),
+        'note': 'WebGPU falling-sand sim',
+      },
+      {
+        'id': 'prv-demo-2',
+        'name': 'dustline',
+        'kind': 'command',
+        'url': 'http://192.168.10.41:8101/',
+        'host': '192.168.10.41',
+        'port': 8101,
+        'https': false,
+        'coop': false,
+        'alive': true,
+        'started_at_ms': at(24),
+        'note': 'WASM driving preview',
+      },
+    ]);
+    _discovered.addAll([
+      {
+        'node_name': 'desk-amd64',
+        'node_id': 'node-desk',
+        'host': '192.168.10.42',
+        'port': 5173,
+        'bind': '0.0.0.0',
+        'process': 'vite',
+        'url': 'http://192.168.10.42:5173/',
+      },
+    ]);
   }
 }
 

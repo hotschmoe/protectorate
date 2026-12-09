@@ -121,12 +121,20 @@ pub const Inventory = struct {
     collected_at_ms: i64,
 };
 
+pub const ListeningPort = struct {
+    port: u32,
+    bind: []const u8,
+    process: []const u8 = "",
+};
+
 pub const Sample = struct {
     sampled_at_ms: i64,
     cpu_pct: ?f64 = null,
     load1: ?f64 = null,
     mem_avail_bytes: ?u64 = null,
     swap_used_bytes: ?u64 = null,
+    lan_ip: ?[]const u8 = null,
+    listening_ports: []const ListeningPort = &.{},
 };
 
 pub const Presence = struct {

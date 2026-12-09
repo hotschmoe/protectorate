@@ -38,6 +38,7 @@ pub const max_approvals: usize = 512;
 pub const envoy_mail_limit: u32 = 8;
 pub const envoy_mail_window_ms: Millis = 10 * 60_000;
 pub const envoy_context_ceiling: u64 = 500_000;
+pub const sleeve_context_ceiling: u64 = 260_000;
 
 pub const job_lease_ms: Millis = 5 * 60_000;
 pub const lost_abandon_ms: Millis = 24 * 60 * 60_000;
