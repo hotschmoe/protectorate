@@ -423,6 +423,8 @@ pub const HttpServer = struct {
         errdefer rt.stream_hub.set_waker(null, null);
         rt.set_pool_source(self, read_pools);
         errdefer rt.set_pool_source(null, null);
+        if (self.listener_count > 0) rt.set_bound_http_port(self.listeners[0].port);
+        errdefer rt.set_bound_http_port(0);
         tiger.assert(reserved_bytes <= 64 * 1024 * 1024);
         static.freeze();
 
@@ -459,6 +461,7 @@ pub const HttpServer = struct {
         if (self.abandoned) return true;
         self.rt.stream_hub.set_waker(null, null);
         self.rt.set_pool_source(null, null);
+        self.rt.set_bound_http_port(0);
         self.regular.stop(self.io);
         self.long.stop(self.io);
         self.reader.stop(self.io);

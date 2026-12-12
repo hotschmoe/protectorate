@@ -735,7 +735,9 @@ pub const PreviewManager = struct {
                     req.coop,
                     req.dir.?,
                 );
-                if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
+                if (comptime builtin.os.tag != .windows) {
+                    if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
+                }
             } else {
                 entry.static_srv = try StaticServer.create(self.gpa, self.io, req.dir.?, public_port, req.coop);
             }
@@ -762,7 +764,9 @@ pub const PreviewManager = struct {
                 .pgid = if (builtin.os.tag == .windows) null else 0,
                 .create_no_window = true,
             });
-            if (entry.child) |ch| entry.child_pgid = ch.id;
+            if (comptime builtin.os.tag != .windows) {
+                if (entry.child) |ch| entry.child_pgid = ch.id;
+            }
 
             if (req.https) {
                 const cp = cert_paths.?;
@@ -776,7 +780,9 @@ pub const PreviewManager = struct {
                     req.coop,
                     port_str,
                 );
-                if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
+                if (comptime builtin.os.tag != .windows) {
+                    if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
+                }
             }
         }
 

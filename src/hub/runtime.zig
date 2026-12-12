@@ -345,6 +345,7 @@ pub const Runtime = struct {
     pool_source: ?*const fn (*const anyopaque, *std.ArrayList(gauge.Reading), std.mem.Allocator) std.mem.Allocator.Error!void = null,
 
     http_listen: []const u8,
+    bound_http_port: std.atomic.Value(u16) = .init(0),
     proxy_listen: ?[]const u8 = null,
     trusted_proxies: []const []const u8 = &.{},
     fleet_listen: []const u8,
@@ -1667,7 +1668,7 @@ pub const Runtime = struct {
             .antigravity => .antigravity,
         };
 
-        const hub_url = try normalize_connect_url(a, self.http_listen);
+        const hub_url = try normalize_connect_url(a, self.http_listen, self.bound_http_port.load(.acquire));
         var guard_mode: s_spec.GuardMode = .none;
         var guard_exe: ?[]const u8 = if (cgroup_path != null) try std.process.executablePathAlloc(self.io, a) else null;
         var sb_spec: ?s_spec.SandboxSpec = null;
@@ -3133,6 +3134,11 @@ pub const Runtime = struct {
         self.pool_source = source;
     }
 
+    /// Publishes the resolved HTTP listener port (notably when listening on :0) for sleeve PROTECTORATE_URL.
+    pub fn set_bound_http_port(self: *Runtime, port: u16) void {
+        self.bound_http_port.store(port, .release);
+    }
+
     fn view_pools(self: *Runtime, arena: std.mem.Allocator) ![]const schema.PoolStat {
         var readings: std.ArrayList(gauge.Reading) = .empty;
         try self.fleet_srv.pools(&readings, arena);
@@ -4419,23 +4425,54 @@ fn resolve_hub_lan_ip(
     return listening_ports.primary_lan_ip(arena, io);
 }
 
-fn normalize_connect_url(arena: std.mem.Allocator, listen_addr: []const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, listen_addr, "0.0.0.0:")) {
-        return std.fmt.allocPrint(arena, "http://127.0.0.1:{s}", .{listen_addr["0.0.0.0:".len..]});
+fn normalize_connect_url(arena: std.mem.Allocator, listen_addr: []const u8, bound_port: u16) ![]const u8 {
+    var host: []const u8 = listen_addr;
+    var port_str: ?[]const u8 = null;
+    if (std.mem.startsWith(u8, listen_addr, "[")) {
+        if (std.mem.findScalar(u8, listen_addr, ']')) |close| {
+            host = listen_addr[1..close];
+            if (close + 1 < listen_addr.len and listen_addr[close + 1] == ':') {
+                port_str = listen_addr[close + 2 ..];
+            }
+        }
+    } else if (std.mem.startsWith(u8, listen_addr, ":::")) {
+        host = "::";
+        port_str = listen_addr[":::".len..];
+    } else if (std.mem.eql(u8, listen_addr, "::")) {
+        host = "::";
+    } else if (std.mem.findScalarLast(u8, listen_addr, ':')) |colon| {
+        if (std.mem.findScalar(u8, listen_addr[0..colon], ':') == null) {
+            host = listen_addr[0..colon];
+            port_str = listen_addr[colon + 1 ..];
+        }
     }
-    if (std.mem.eql(u8, listen_addr, "0.0.0.0")) {
-        return "http://127.0.0.1";
+
+    const connect_host: []const u8 = if (host.len == 0 or std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "*"))
+        "127.0.0.1"
+    else if (std.mem.eql(u8, host, "::"))
+        "::1"
+    else
+        host;
+    const bracket_host = std.mem.findScalar(u8, connect_host, ':') != null;
+
+    if (bound_port != 0) {
+        return if (bracket_host)
+            std.fmt.allocPrint(arena, "http://[{s}]:{d}", .{ connect_host, bound_port })
+        else
+            std.fmt.allocPrint(arena, "http://{s}:{d}", .{ connect_host, bound_port });
     }
-    if (std.mem.startsWith(u8, listen_addr, "[::]:")) {
-        return std.fmt.allocPrint(arena, "http://[::1]:{s}", .{listen_addr["[::]:".len..]});
+    if (port_str) |p| {
+        if (p.len > 0) {
+            return if (bracket_host)
+                std.fmt.allocPrint(arena, "http://[{s}]:{s}", .{ connect_host, p })
+            else
+                std.fmt.allocPrint(arena, "http://{s}:{s}", .{ connect_host, p });
+        }
     }
-    if (std.mem.eql(u8, listen_addr, "[::]") or std.mem.eql(u8, listen_addr, "::")) {
-        return "http://[::1]";
-    }
-    if (std.mem.startsWith(u8, listen_addr, ":::")) {
-        return std.fmt.allocPrint(arena, "http://[::1]:{s}", .{listen_addr[":::".len..]});
-    }
-    return std.fmt.allocPrint(arena, "http://{s}", .{listen_addr});
+    return if (bracket_host)
+        std.fmt.allocPrint(arena, "http://[{s}]", .{connect_host})
+    else
+        std.fmt.allocPrint(arena, "http://{s}", .{connect_host});
 }
 
 fn is_wildcard_bind(bind: []const u8) bool {
