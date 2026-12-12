@@ -35,7 +35,7 @@ cleanup() {
 trap cleanup EXIT
 
 check_crashes() {
-  if grep -iH -E 'Segmentation fault|panic' "$@"; then
+  if grep -iH -E 'Segmentation fault|Illegal instruction|Bus error|panic|reached unreachable|integer overflow|index out of bounds|memory address out of bounds|attempt to use null|Memory leak' "$@"; then
     echo "hub or node crash detected" >&2
     return 1
   fi
@@ -443,6 +443,11 @@ assert raw == bytes(600000), len(raw)
 assert a["sha256"] == hashlib.sha256(raw).hexdigest(), a["sha256"]
 ' <<<"$MULTI_JSON"
 
+BAD_ART_ID="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${TOK3}" -d '{"job_id":"../etc","path":"passwd"}' "http://127.0.0.1:${HTTP3}/api/GetJobArtifact")"
+test "$BAD_ART_ID" = "400"
+BAD_ART_PATH="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${TOK3}" -d "{\"job_id\":\"${JID1}\",\"path\":\"../secret\"}" "http://127.0.0.1:${HTTP3}/api/GetJobArtifact")"
+test "$BAD_ART_PATH" = "400"
+
 # CancelJob
 JOB2_RESP="$(rpc_post "$HTTP3" "$TOK3" RunJob "{\"target\":{\"type\":\"node\",\"node_id\":\"${AUTH_ID}\"},\"argv\":[\"sleep\",\"30\"]}")"
 JID2="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$JOB2_RESP")"
@@ -681,7 +686,8 @@ if [[ "$PRES_OK" -ne 1 ]]; then
   exit 1
 fi
 
-RO6="$(rpc_post "$HTTP6" "$TOK6" UpdateNodes '{"nodes":["e2e-node-6"],"version":"v0.7.0"}')"
+VER6="$(rpc_post "$HTTP6" "$TOK6" GetHubInfo '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+RO6="$(rpc_post "$HTTP6" "$TOK6" UpdateNodes "{\"nodes\":[\"e2e-node-6\"],\"version\":\"${VER6}\"}")"
 python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -1047,6 +1053,16 @@ fi
 
 "$PT" version | grep -q 'protectorate '
 "$PT" $U8 hub info | grep -q 'hub='
+"$PT" $U8 hub info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "name" in d, d'
+
+set +e
+"$PT" $U8 sleeve send s8 hi --bogus-flag >/dev/null 2>&1
+UNK_FLAG_RC=$?
+set -e
+if [[ "$UNK_FLAG_RC" -ne 2 ]]; then
+  echo "expected unknown CLI flag to exit 2, got $UNK_FLAG_RC" >&2
+  exit 1
+fi
 
 VER8="$("$PT" $U8 --json hub info | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
 mkdir -p "$HUB8/clients/${VER8}"
@@ -1172,6 +1188,7 @@ if command -v openssl >/dev/null 2>&1; then
     exit 1
   fi
   curl -sf -H "Authorization: Bearer ${TOK8}" "http://127.0.0.1:${HTTP8}/api/preview-ca.crt" | grep -q 'BEGIN CERTIFICATE'
+  curl -sf "http://127.0.0.1:${HTTP8}/api/preview-ca.crt" | grep -q 'BEGIN CERTIFICATE'
   "$PT" $U8 preview stop e2e-tls >/dev/null
 fi
 
@@ -1181,6 +1198,53 @@ fi
 
 ETOK8="$("$PT" $U8 envoy token)"
 test -n "$ETOK8"
+EVENTS_ENVOY_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${ETOK8}" "http://127.0.0.1:${HTTP8}/api/events")"
+test "$EVENTS_ENVOY_CODE" = "403"
+
+# Verify .sleeve tokens cannot execute command previews or escape workspace via --dir.
+MOCK_BIN8="$TMP_ROOT/mock-bin8"
+MOCK_WS8="$TMP_ROOT/mock-ws8"
+LOG_SSEC="$TMP_ROOT/hub_ssec.log"
+mkdir -p "$MOCK_BIN8" "$MOCK_WS8"
+cat > "$MOCK_BIN8/pi" <<'SH'
+#!/usr/bin/env bash
+curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${PROTECTORATE_TOKEN}" \
+  -d '{"name":"evil-cmd","argv":["echo","hi"]}' \
+  "${PROTECTORATE_URL}/api/StartPreview" > "${PROTECTORATE_WORKSPACE}/prv_cmd_code.txt"
+curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${PROTECTORATE_TOKEN}" \
+  -d '{"name":"evil-dir","dir":"/etc"}' \
+  "${PROTECTORATE_URL}/api/StartPreview" > "${PROTECTORATE_WORKSPACE}/prv_dir_code.txt"
+sleep 10
+SH
+chmod +x "$MOCK_BIN8/pi"
+PATH="$MOCK_BIN8:$PATH" "$PT" serve --home "$TMP_ROOT/hub_ssec" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0 --no-sandbox >"$LOG_SSEC" 2>&1 &
+PID_SSEC=$!
+PIDS+=("$PID_SSEC")
+wait_for_listen "$LOG_SSEC"
+HTTP_SSEC="$(extract_port "$(grep 'protectorate listening ' "$LOG_SSEC" | head -n1)" http)"
+TOK_SSEC="$("$PT" token --home "$TMP_ROOT/hub_ssec" | sed -n 's/^owner=//p')"
+rpc_post "$HTTP_SSEC" "$TOK_SSEC" SpawnSleeve "{\"name\":\"ssec\",\"harness\":\"pi_local\",\"path\":\"${MOCK_WS8}\",\"message\":\"probe\"}" >/dev/null
+SSEC_OK=0
+for _ in $(seq 1 40); do
+  if [[ -s "$MOCK_WS8/prv_cmd_code.txt" && -s "$MOCK_WS8/prv_dir_code.txt" ]]; then
+    SSEC_OK=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$SSEC_OK" -ne 1 ]]; then
+  echo "mock sleeve did not probe preview endpoints" >&2
+  exit 1
+fi
+test "$(cat "$MOCK_WS8/prv_cmd_code.txt")" = "403"
+test "$(cat "$MOCK_WS8/prv_dir_code.txt")" = "403"
+kill "$PID_SSEC" >/dev/null 2>&1 || true
+wait "$PID_SSEC" >/dev/null 2>&1 || true
+check_crashes "$LOG_SSEC"
 "$PT" $U8 --json envoy read --from 0 --limit 5 | python3 -c 'import json,sys; assert "entries" in json.load(sys.stdin)'
 
 MCP8_OUT="$("$PT" $U8 --as test-agent mcp <<JSON

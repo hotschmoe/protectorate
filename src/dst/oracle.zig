@@ -19,6 +19,8 @@ const upd_ver = @import("../update/version.zig");
 const qr = @import("../qr.zig");
 const schema = @import("../api/schema.zig");
 const admission = @import("../core/admission.zig");
+const q_select = @import("../quota/select.zig");
+const lports = @import("../listening_ports.zig");
 
 const CoreWorld = struct {
     gpa: std.mem.Allocator,
@@ -714,34 +716,70 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         try cl.on_line(a, "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"usage\":{\"input_tokens\":10,\"output_tokens\":2},\"duration_ms\":42}", &out);
 
         var saw_final_hello = false;
+        var final_text_count: usize = 0;
         for (out.events.items) |ev| {
             switch (ev.entry) {
                 .assistant_text => |at| {
-                    if (!at.delta and std.mem.eql(u8, at.text, "Hello")) saw_final_hello = true;
+                    if (!at.delta) {
+                        final_text_count += 1;
+                        if (std.mem.eql(u8, at.text, "Hello")) saw_final_hello = true;
+                    }
                 },
                 else => {},
             }
         }
-        tiger.assert(saw_final_hello);
+        tiger.assert(saw_final_hello and final_text_count == 1);
+
+        // 1b. Claude stream deduplication when full assistant message repeats streamed block + /compact fallback.
+        var cl_dedup = drv_claude.Claude{ .session_id = "s-d", .uuid_base = "ud-" };
+        var out_d = drv_proto.Out.init(a, 10);
+        try cl_dedup.on_line(a, "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}}", &out_d);
+        try cl_dedup.on_line(a, "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Streamed\"}}}", &out_d);
+        try cl_dedup.on_line(a, "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"Streamed\"}]}}", &out_d);
+        var dedup_finals: usize = 0;
+        for (out_d.events.items) |ev| {
+            if (ev.entry == .assistant_text and !ev.entry.assistant_text.delta) dedup_finals += 1;
+        }
+        tiger.assert(dedup_finals == 1);
+        try cl_dedup.on_line(a, "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}", &out_d);
+        tiger.assert(!cl_dedup.running);
+
+        // /compact followed by result without compact_boundary must emit .compaction and NO turn_settled.
+        const ev_before_cmp = out_d.events.items.len;
+        try cl_dedup.compact(&out_d);
+        try cl_dedup.on_line(a, "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}", &out_d);
+        tiger.assert(!cl_dedup.compacting);
+        var saw_cmp = false;
+        for (out_d.events.items[ev_before_cmp..]) |ev| {
+            tiger.assert(ev.entry != .turn_settled);
+            if (ev.entry == .compaction) saw_cmp = true;
+        }
+        tiger.assert(saw_cmp);
     }
 
-    // 2. Codex initialize -> thread -> turn -> deltas -> settle.
+    // 2. Codex initialize -> initialized -> thread -> turn -> deltas -> settle + steer & error recovery.
     {
         var cx = drv_codex.Codex{ .cwd = "/tmp/ws" };
         var out = drv_proto.Out.init(a, 2);
         try cx.start(&out);
         try cx.on_line(a, "{\"id\":1,\"result\":{}}", &out);
         var saw_danger_sandbox = false;
+        var saw_initialized = false;
         for (out.writes.items) |wr| {
             if (std.mem.findPos(u8, wr.json_line, 0, "\"sandbox\":\"danger-full-access\"") != null) {
                 saw_danger_sandbox = true;
             }
+            if (std.mem.findPos(u8, wr.json_line, 0, "\"method\":\"initialized\"") != null) {
+                saw_initialized = true;
+            }
         }
-        tiger.assert(saw_danger_sandbox);
+        tiger.assert(saw_danger_sandbox and saw_initialized);
         try cx.on_line(a, "{\"id\":2,\"result\":{\"thread\":{\"id\":\"th-1\"}}}", &out);
         try cx.send_user("r-1", "test", null, &out);
         try cx.on_line(a, "{\"id\":3,\"result\":{\"turn\":{\"id\":\"tu-1\"}}}", &out);
         try cx.on_line(a, "{\"method\":\"turn/started\",\"params\":{}}", &out);
+        // Empty steer "" must target the currently active turn.
+        try cx.send_user("r-steer", "nudge", "", &out);
         try cx.on_line(a, "{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m1\",\"delta\":\"ok\"}}", &out);
         try cx.on_line(a, "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"total\":{\"totalTokens\":14857,\"inputTokens\":14852,\"cachedInputTokens\":12288,\"cacheWriteInputTokens\":0,\"outputTokens\":5},\"last\":{\"totalTokens\":14857},\"modelContextWindow\":272000}}}", &out);
         try cx.on_line(a, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\",\"durationMs\":412}}}", &out);
@@ -758,6 +796,36 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
             }
         }
         tiger.assert(saw_cx_usage);
+
+        // Turn 2: full `last` block uses last-turn counts instead of cumulative `total`, and missing turn.id rejects cleanly.
+        const ev_t2 = out.events.items.len;
+        try cx.send_user("r-2", "second", null, &out);
+        try cx.on_line(a, "{\"id\":5,\"result\":{\"turn\":{\"id\":\"tu-2\"}}}", &out);
+        try cx.on_line(a, "{\"method\":\"turn/started\",\"params\":{}}", &out);
+        try cx.on_line(a, "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"total\":{\"totalTokens\":50000,\"inputTokens\":40000,\"outputTokens\":900,\"cachedInputTokens\":5000},\"last\":{\"totalTokens\":12000,\"inputTokens\":120,\"outputTokens\":30,\"cachedInputTokens\":40}}}}", &out);
+        try cx.on_line(a, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"failed\",\"error\":{\"message\":\"boom\"}}}}", &out);
+        var saw_last_usage = false;
+        var saw_cx_err = false;
+        for (out.events.items[ev_t2..]) |ev| {
+            if (ev.entry == .@"error") saw_cx_err = true;
+            if (ev.entry == .turn_settled) {
+                const ts = ev.entry.turn_settled;
+                if (ts.usage.input == 120 and ts.usage.output == 30 and ts.usage.cache_read == 40 and ts.usage.context_tokens == 12000 and ts.stop == .@"error") {
+                    saw_last_usage = true;
+                }
+            }
+        }
+        tiger.assert(saw_last_usage and saw_cx_err and !cx.turn_active);
+
+        const ev_t3 = out.events.items.len;
+        try cx.send_user("r-3", "missing-id", null, &out);
+        try cx.on_line(a, "{\"id\":6,\"result\":{\"turn\":{}}}", &out);
+        tiger.assert(!cx.turn_active);
+        var saw_rej_ack = false;
+        for (out.events.items[ev_t3..]) |ev| {
+            if (ev.entry == .prompt_ack and ev.entry.prompt_ack.ack == .rejected) saw_rej_ack = true;
+        }
+        tiger.assert(saw_rej_ack);
     }
 
     // 3. Pi RPC initialize -> prompt -> settle, abort via agent_end, willRetry, provider-without-model.
@@ -778,6 +846,8 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         try pi.send_user("pr-1", "ping", null, &out);
         try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-2\",\"success\":true}", &out);
         try pi.on_line(a, "{\"type\":\"agent_start\"}", &out);
+        // Empty steer "" must target the active Pi turn.
+        try pi.send_user("pr-steer", "nudge", "", &out);
         try pi.on_line(a, "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", &out);
         try pi.on_line(a, "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"pong\"}}", &out);
         try pi.on_line(a, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"durationMs\":250,\"usage\":{\"input\":5,\"output\":10,\"totalTokens\":15}}}", &out);
@@ -786,10 +856,20 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         try pi.on_line(a, "{\"type\":\"agent_settled\",\"aborted\":false}", &out);
         tiger.assert(pi.turn == null);
 
+        // Failed compact RPC must emit fallback .compaction so core unblocks .compacting.
+        const ev_pi_cmp = out.events.items.len;
+        try pi.compact(&out);
+        try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-4\",\"command\":\"compact\",\"success\":false,\"error\":\"nothing to compact\"}", &out);
+        var saw_pi_cmp = false;
+        for (out.events.items[ev_pi_cmp..]) |ev| {
+            if (ev.entry == .compaction) saw_pi_cmp = true;
+        }
+        tiger.assert(saw_pi_cmp);
+
         // Second turn: aborted via message_end + agent_end followed by agent_settled must settle once as cancelled.
         const ev_before = out.events.items.len;
         try pi.send_user("pr-2", "abort me", null, &out);
-        try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-3\",\"success\":true}", &out);
+        try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-5\",\"success\":true}", &out);
         try pi.on_line(a, "{\"type\":\"agent_start\"}", &out);
         try pi.on_line(a, "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", &out);
         try pi.on_line(a, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"aborted\",\"usage\":{\"input\":0,\"output\":0,\"totalTokens\":0}}}", &out);
@@ -840,6 +920,18 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
             }
         }
         tiger.assert(saw_gr_tool and saw_gr_usage);
+
+        // 4a-bis. Grok permission allow_always fallback + JSON-escaped optionId.
+        var gr_sup = drv_grok.Grok{ .cwd = "/tmp/ws", .supervised = true };
+        var gr_out = drv_proto.Out.init(a, 4);
+        try gr_sup.on_line(
+            a,
+            "{\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"bash\"},\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"opt-\\\"q\\\\s\"}]}}",
+            &gr_out,
+        );
+        try gr_sup.respond_approval("grok-9", .allow_once, &gr_out);
+        tiger.assert(gr_out.writes.items.len == 1);
+        tiger.assert(std.mem.findPos(u8, gr_out.writes.items[0].json_line, 0, "\"optionId\":\"opt-\\\"q\\\\s\"") != null);
 
         const garbage = [_][]const u8{
             "",
@@ -953,18 +1045,25 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         try ag.on_line(a, "{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-live\",\"status\":\"SUCCESS\",\"response\":\"Done\",\"duration_seconds\":1.5,\"num_turns\":1,\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_tokens\":10,\"total_tokens\":120}}}", &out);
         tiger.assert(!ag.turn_active);
 
-        // Turn 2 cumulative usage must emit delta (30 input, 10 output) not raw 130/30.
+        // Turn 2: huge/negative duration_seconds must not overflow @intFromFloat; repeated identical cid stays bounded.
         try ag.send_user("ag-req-2", "fail check", null, &out);
+        try ag.on_line(a, "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-live\",\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"duration_seconds\":1e25,\"tool_info\":{\"output\":\"x\"}}}", &out);
         try ag.on_line(a, "{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-live\",\"status\":\"ERROR\",\"response\":\"\",\"error\":\"rate limit exceeded\",\"duration_seconds\":2.5,\"num_turns\":2,\"usage\":{\"input_tokens\":130,\"output_tokens\":30,\"cache_read_tokens\":25,\"total_tokens\":160}}}", &out);
         tiger.assert(!ag.turn_active);
 
         var settles: usize = 0;
         var saw_file_delta = false;
+        var saw_clamped_dur = false;
         for (out.events.items) |ev| {
             switch (ev.entry) {
                 .file_change => |fc| {
                     if (fc.files.len > 0 and std.mem.eql(u8, fc.files[0].path, "/tmp/ws/a.txt")) {
                         saw_file_delta = true;
+                    }
+                },
+                .tool_result => |tr| {
+                    if (std.mem.eql(u8, tr.id, "agy-tool-2-0") and tr.duration_ms == null) {
+                        saw_clamped_dur = true;
                     }
                 },
                 .turn_settled => |ts| {
@@ -979,7 +1078,24 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
                 else => {},
             }
         }
-        tiger.assert(saw_file_delta and settles == 2);
+        tiger.assert(saw_file_delta and saw_clamped_dur and settles == 2);
+
+        // Repeated identical conversation_id must not leak in state_arena.
+        var ag_sa = std.heap.ArenaAllocator.init(gpa);
+        defer ag_sa.deinit();
+        var ag_la = std.heap.ArenaAllocator.init(gpa);
+        defer ag_la.deinit();
+        var ag_out = drv_proto.Out.init_split(ag_sa.allocator(), gpa, 1);
+        defer ag_out.deinit();
+        var ag3 = drv_agy.Antigravity{ .session_id = "conv-fixed" };
+        const base_ag_cap = ag_sa.queryCapacity();
+        for (0..500) |_| {
+            ag_out.event_alloc = ag_la.allocator();
+            try ag3.on_line(ag_la.allocator(), "{\"event\":\"step_update\",\"conversation_id\":\"conv-fixed\",\"step_update\":{\"conversation_id\":\"conv-fixed\",\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"checkpoint\"}}", &ag_out);
+            ag_out.events.clearRetainingCapacity();
+            _ = ag_la.reset(.{ .retain_with_limit = 64 * 1024 });
+        }
+        tiger.assert(ag_sa.queryCapacity() == base_ag_cap);
     }
 }
 
@@ -1119,13 +1235,62 @@ fn run_misc_oracle(gpa: std.mem.Allocator) !void {
         else => tiger.assert(false),
     }
 
-    // 5. Extractors line sanity.
+    // 5. Extractors line sanity (Pi, Claude, Codex).
     var ext_st = extract.ExtractState{ .harness = .pi_local, .session = "ps" };
     var items: std.ArrayList(extract.Item) = .empty;
     const pi_line = "{\"type\":\"message\",\"timestamp\":\"2026-11-22T01:02:03.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hello index\"}}";
     const pv = try std.json.parseFromSliceLeaky(std.json.Value, aa, pi_line, .{});
     _ = try extract.extract_pi_line(aa, pv, &ext_st, &items);
     tiger.assert(items.items.len == 1 and items.items[0].doc.turn == 1);
+
+    var cl_st = extract.ExtractState{ .harness = .claude, .session = "cs" };
+    items.clearRetainingCapacity();
+    const cl_u = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"type\":\"user\",\"timestamp\":\"2026-11-22T01:02:03Z\",\"message\":{\"content\":\"fix bug\"}}", .{});
+    const cl_a = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":50},\"content\":[{\"type\":\"text\",\"text\":\"fixed\"}]}}", .{});
+    _ = try extract.extract_claude_line(aa, cl_u, &cl_st, &items);
+    _ = try extract.extract_claude_line(aa, cl_a, &cl_st, &items);
+    tiger.assert(items.items.len == 3);
+
+    var cx_st = extract.ExtractState{ .harness = .codex, .session = "xs" };
+    items.clearRetainingCapacity();
+    const cx_u = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"check\"}]}}", .{});
+    const cx_e = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"Process exited with code 2\"}}", .{});
+    _ = try extract.extract_codex_line(aa, cx_u, &cx_st, &items);
+    _ = try extract.extract_codex_line(aa, cx_e, &cx_st, &items);
+    tiger.assert(items.items.len == 2 and items.items[1].doc.role == .tool_error);
+
+    // 6. Quota select: Antigravity unmetered with empty windows + 3-target fallback.
+    const now_q: i64 = 1_700_000_000_000;
+    const ag_only = [_]q_select.Candidate{.{ .harness = .antigravity }};
+    const ag_quotas = [_]q_select.Quota{
+        .{ .subscription = .antigravity, .reading = .ok, .fetched_at_ms = now_q, .windows = &.{} },
+        .{ .subscription = .claude, .reading = .ok, .fetched_at_ms = now_q, .windows = &.{.{ .label = "5h", .used_pct = 100.0 }} },
+        .{ .subscription = .grok, .reading = .ok, .fetched_at_ms = now_q, .windows = &.{.{ .label = "mo", .used_pct = 99.0 }} },
+        .{ .subscription = .codex, .reading = .ok, .fetched_at_ms = now_q, .windows = &.{.{ .label = "5h", .used_pct = 40.0, .resets_at_ms = now_q + 3_600_000, .length_ms = 5 * 3_600_000 }} },
+    };
+    tiger.assert(q_select.candidate_availability(now_q, .medium, ag_only[0], &ag_quotas) == .unmetered);
+    tiger.assert(q_select.select_with_fallback(&ag_only, &ag_quotas, .medium, now_q) == error.NoMeteredTarget);
+    const three_cands = [_]q_select.Candidate{
+        .{ .harness = .claude },
+        .{ .harness = .grok },
+        .{ .harness = .codex },
+    };
+    const third_pick = try q_select.select_with_fallback(&three_cands, &ag_quotas, .medium, now_q);
+    tiger.assert(third_pick.index == 2 and third_pick.candidate.harness == .codex);
+
+    // 7. Listening ports host parsing and non-loopback classification.
+    tiger.assert(std.mem.eql(u8, lports.extract_host("127.0.0.1:7470"), "127.0.0.1"));
+    tiger.assert(std.mem.eql(u8, lports.extract_host("[::1]:7470"), "::1"));
+    tiger.assert(std.mem.eql(u8, lports.extract_host("[fe80::1]"), "fe80::1"));
+    tiger.assert(!lports.is_non_loopback_host(""));
+    tiger.assert(!lports.is_non_loopback_host("0.0.0.0"));
+    tiger.assert(!lports.is_non_loopback_host("::"));
+    tiger.assert(!lports.is_non_loopback_host("127.0.0.1"));
+    tiger.assert(!lports.is_non_loopback_host("127.0.1.1"));
+    tiger.assert(!lports.is_non_loopback_host("::1"));
+    tiger.assert(!lports.is_non_loopback_host("localhost"));
+    tiger.assert(lports.is_non_loopback_host("192.168.10.41"));
+    tiger.assert(lports.is_non_loopback_host("10.0.0.5"));
 }
 
 fn check_admission_invariants(auth: *const admission.Authority, last_max_epoch: *u64) void {
@@ -1807,6 +1972,175 @@ fn run_transition_gating_and_bounds_oracle(gpa: std.mem.Allocator) !void {
         }
     }
     tiger.assert(saw_compact);
+
+    // Compaction clears .compacting -> .idle and drains queued prompt; 60s timeout unsticks .compacting.
+    tiger.assert(sl_st.sleeves.get("sl-c").?.inc.?.activity == .compacting);
+    intents.clearRetainingCapacity();
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-c",
+        .request_id = "c-queued-cmp",
+        .from = "owner",
+        .kind = .prompt,
+        .mode = .queue,
+        .text = "after compact",
+    } } }, &intents));
+    sl_seq += 1;
+    for (intents.items) |it| tiger.assert(it != .deliver_prompt);
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .compacted = .{
+        .sleeve_id = "sl-c",
+        .g = 1,
+        .tokens_after = 1200,
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(sl_st.sleeves.get("sl-c").?.inc.?.activity == .delivering);
+    var saw_post_compact_deliver = false;
+    for (intents.items) |it| {
+        if (it == .deliver_prompt and std.mem.eql(u8, it.deliver_prompt.request_id, "c-queued-cmp")) {
+            saw_post_compact_deliver = true;
+        }
+    }
+    tiger.assert(saw_post_compact_deliver);
+
+    // 60s timeout recovers stuck .compacting, and approvals fence on .stopped/.parked/.removed.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .approval_requested = .{
+        .approval_id = "app-fence-1",
+        .sleeve_id = "sl-c",
+        .g = 1,
+        .kind = .tool,
+        .title = "cmd",
+        .summary = "run",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(sl_st.approvals.contains("app-fence-1"));
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .stopped = .{ .sleeve_id = "sl-c" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(sl_st.approvals.get("app-fence-1").?.state == .fenced);
+
+    // Agent mail vs regular mail on Envoy: only .agent_mail sets d9, and queue batching stops at .agent_mail boundary.
+    // Settle the earlier mail-from-root-1 turn on envoy first so envoy is idle.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "envoy", .g = 1, .request_id = "mail-from-root-1" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{ .sleeve_id = "envoy", .g = 1, .turn_end = .end_turn } } }, &intents));
+    sl_seq += 1;
+    // Start a working turn on envoy, enqueue .mail + .agent_mail, and settle to trigger maybe_deliver_next batching check.
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "envoy",
+        .request_id = "env-w0",
+        .from = "owner",
+        .kind = .prompt,
+        .mode = .queue,
+        .text = "w0",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "envoy", .g = 1, .request_id = "env-w0" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "envoy",
+        .request_id = "env-m1",
+        .from = "sleeve:worker",
+        .kind = .mail,
+        .mode = .queue,
+        .text = "m1",
+    } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "envoy",
+        .request_id = "env-am1",
+        .from = "agent",
+        .kind = .agent_mail,
+        .mode = .queue,
+        .text = "am1",
+    } } }, &intents));
+    sl_seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{ .sleeve_id = "envoy", .g = 1, .turn_end = .end_turn } } }, &intents));
+    sl_seq += 1;
+    // Queue must still hold env-am1 (not merged into env-m1 batch).
+    tiger.assert(sl_st.sleeves.get("envoy").?.queued.items.len == 1);
+    tiger.assert(std.mem.eql(u8, sl_st.sleeves.get("envoy").?.queued.items[0].request_id, "env-am1"));
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "envoy", .g = 1, .request_id = "env-m1" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(!sl_st.sleeves.get("envoy").?.d9);
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_settled = .{ .sleeve_id = "envoy", .g = 1, .turn_end = .end_turn } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(try apply.apply(gpa, &sl_st, .{ .seq = sl_seq, .ts_ms = ts, .event = .{ .turn_started = .{ .sleeve_id = "envoy", .g = 1, .request_id = "env-am1" } } }, &intents));
+    sl_seq += 1;
+    tiger.assert(sl_st.sleeves.get("envoy").?.d9);
+
+    // NodeJobs.owner filtering, targeted job_failed non-exclusion, and job_verified lease refresh.
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_jobs_updated = .{
+        .node_id = "nd-1",
+        .jobs = .owner,
+    } } }, &intents));
+    seq += 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_queued = .{
+        .job_id = "job-envoy-blocked",
+        .requested_by = "envoy",
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(st.jobs.get("job-envoy-blocked").?.state == .queued);
+    for (intents.items) |it| tiger.assert(it != .dispatch_job);
+
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_queued = .{
+        .job_id = "job-owner-ok",
+        .target_node = "nd-1",
+        .requested_by = "owner",
+    } } }, &intents));
+    seq += 1;
+    var saw_owner_dispatch = false;
+    for (intents.items) |it| {
+        if (it == .dispatch_job and std.mem.eql(u8, it.dispatch_job.job_id, "job-owner-ok")) saw_owner_dispatch = true;
+    }
+    tiger.assert(saw_owner_dispatch);
+
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_submitted = .{
+        .job_id = "job-owner-ok",
+        .node_id = "nd-1",
+        .attempt = 1,
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_started = .{
+        .job_id = "job-owner-ok",
+        .attempt = 1,
+    } } }, &intents));
+    seq += 1;
+    // Tick past job_lease_ms increments verify_probes; job_verified resets verify_probes to 0.
+    ts += model.job_lease_ms + 1;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tick = .{} } }, &intents));
+    seq += 1;
+    tiger.assert(st.jobs.get("job-owner-ok").?.verify_probes == 1);
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_verified = .{
+        .job_id = "job-owner-ok",
+        .still_running = true,
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(st.jobs.get("job-owner-ok").?.verify_probes == 0 and st.jobs.get("job-owner-ok").?.state == .running);
+
+    // Targeted job_failed must NOT exclude nd-1.
+    const excl_before = st.nodes.get("nd-1").?.excluded_until_ms;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .job_failed = .{
+        .job_id = "job-owner-ok",
+        .attempt = 1,
+        .err = "exit 1",
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(st.nodes.get("nd-1").?.excluded_until_ms == excl_before);
+
+    // Full snapshot roundtrip on sleeve state with multiple sleeves/approvals/queues/d9.
+    const sl_snap = try snapshot.encode_state(gpa, &sl_st);
+    defer gpa.free(sl_snap);
+    var sl_dec = try snapshot.decode_state(gpa, sl_snap);
+    defer sl_dec.deinit();
+    tiger.assert(try sl_st.state_hash(gpa) == try sl_dec.state_hash(gpa));
 }
 
 pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
