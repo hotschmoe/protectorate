@@ -50,12 +50,21 @@ Stream<String> openSocket(Uri url, String? token) {
       socket = ws;
       ws.onmessage = ((_MessageEvent e) {
         final d = e.data;
-        if (d.isA<JSString>()) out.add((d as JSString).toDart);
+        if (d.isA<JSString>() && !out.isClosed) out.add((d as JSString).toDart);
       }).toJS;
-      ws.onerror = ((JSObject _) => out.addError(StateError('websocket error at $url'))).toJS;
-      ws.onclose = ((JSObject _) => unawaited(out.close())).toJS;
+      ws.onerror = ((JSObject _) {
+        if (!out.isClosed) out.addError(StateError('websocket error at $url'));
+      }).toJS;
+      ws.onclose = ((JSObject _) {
+        if (!out.isClosed) unawaited(out.close());
+      }).toJS;
     },
-    onCancel: () => socket?.close(),
+    onCancel: () {
+      socket?.onmessage = null;
+      socket?.onerror = null;
+      socket?.onclose = null;
+      socket?.close();
+    },
   );
   return out.stream;
 }

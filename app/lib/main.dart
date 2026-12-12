@@ -45,6 +45,8 @@ class _AppState extends State<App> {
       : (_q['hub'] ?? loadSetting('hub_url') ?? pageOrigin() ?? '');
   late String _token = _q['hub'] == 'fake' ? '' : (loadSetting('device_token') ?? '');
   late HubClient _hub = _open(_url, _token);
+  int _noticeSeq = 0;
+  ({int id, String text, Level level})? _notice;
 
   HubClient _open(String url, String token) => url.isEmpty
       ? FakeHub(update: _q['update'] == '1')
@@ -54,9 +56,25 @@ class _AppState extends State<App> {
   void initState() {
     super.initState();
     final code = _q['pair'];
-    if (code != null && _url.isNotEmpty) {
+    if (code != null && _q['hub'] != 'fake') {
       dropQueryParam('pair');
-      unawaited(_pair(code).catchError((Object _) => ''));
+      unawaited(_pairInitial(code));
+    }
+  }
+
+  Future<void> _pairInitial(String code) async {
+    try {
+      final name = await _pair(code);
+      if (!mounted) return;
+      setState(() {
+        _notice = (id: ++_noticeSeq, text: 'Paired as $name', level: Level.info);
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is StateError ? e.message : '$e';
+      setState(() {
+        _notice = (id: ++_noticeSeq, text: 'Pairing failed: $msg', level: Level.alarm);
+      });
     }
   }
 
@@ -100,20 +118,7 @@ class _AppState extends State<App> {
   @override
   Widget build(BuildContext context) {
     final p = _dark ? Palette.amber : Palette.paper;
-    final st = _hub.state;
-    final sleeve = _q['sleeve'];
-    final node = _q['node'];
-    final sleeveId = sleeve == null
-        ? null
-        : st.sleeves.where((s) => s.name == sleeve || s.id == sleeve).firstOrNull?.id;
-    final nodeId = node == null
-        ? null
-        : st.nodes.where((n) => n.name == node || n.id == node).firstOrNull?.id;
-    final screen = sleeveId != null
-        ? Screen.sleeve
-        : nodeId != null
-        ? Screen.node
-        : Screen.values.where((s) => s.name == _q['screen']).firstOrNull ?? Screen.envoy;
+    final screen = Screen.values.where((s) => s.name == _q['screen']).firstOrNull ?? Screen.envoy;
     return MaterialApp(
       title: 'Protectorate',
       debugShowCheckedModeBanner: false,
@@ -131,8 +136,10 @@ class _AppState extends State<App> {
         connect: _connect,
         pair: _pair,
         initial: screen,
-        initialSleeve: sleeveId,
-        initialNode: nodeId,
+        pendingSleeve: _q['sleeve'],
+        pendingNode: _q['node'],
+        notice: _notice,
+        onNoticeShown: () => _notice = null,
       ),
     );
   }

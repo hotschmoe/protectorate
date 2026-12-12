@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../api/api.g.dart';
 import '../derived.dart';
@@ -82,7 +83,7 @@ class NodesScreen extends StatelessWidget {
                 itemCount: nodes.length + 1,
                 itemBuilder: (c, i) {
                   final n = i == 0 ? null : nodes[i - 1];
-                  final online = n?.online ?? app.hub.connected;
+                  final online = n?.online ?? app.connected;
                   final (pw, pc) = n == null ? ('-', p.faint) : presenceWord(p, n.presence);
                   final (ow, oc) = n == null
                       ? (online ? 'Online' : 'Offline', online ? p.ok : p.alarm)
@@ -113,7 +114,17 @@ class NodesScreen extends StatelessWidget {
                       const SizedBox(width: 16),
                       Cell(110, child: T(pw, color: pc)),
                       Cell(110, child: Align(alignment: Alignment.centerLeft,
-                          child: Pill(online ? ow : 'Offline', color: oc, dot: true))),
+                          child: Pill(
+                            n != null && n.quarantined != null && n.quarantined!.isNotEmpty
+                                ? 'Quarantined'
+                                : (n != null && n.error != null && n.error!.isNotEmpty && online
+                                    ? 'Error'
+                                    : (online ? ow : 'Offline')),
+                            color: (n != null && ((n.quarantined != null && n.quarantined!.isNotEmpty) || (n.error != null && n.error!.isNotEmpty)))
+                                ? p.alarm
+                                : oc,
+                            dot: true,
+                          ))),
                     ],
                   );
                 },
@@ -137,13 +148,17 @@ class _PhoneNodeCard extends StatelessWidget {
     final app = AppScope.of(context);
     final p = pal(context);
     final n = node;
-    final online = n?.online ?? app.hub.connected;
+    final online = n?.online ?? app.connected;
     final inv = n == null ? app.state.hub.inventory : n.inventory;
     final sample = n == null ? app.state.hub.sample : n.sample;
     final (pw, pc) = n == null ? ('-', p.faint) : presenceWord(p, n.presence);
     final (ow, oc) = n == null
         ? (online ? 'Online' : 'Offline', online ? p.ok : p.alarm)
-        : onlineWord(p, n, now);
+        : (n.quarantined != null && n.quarantined!.isNotEmpty
+            ? ('Quarantined', p.alarm)
+            : (n.error != null && n.error!.isNotEmpty && online
+                ? ('Error', p.alarm)
+                : onlineWord(p, n, now)));
     return Hover(
       onTap: () => n == null ? app.go(Screen.hub) : app.openNode(n.id),
       builder: (c, hot, down, focus) => Container(
@@ -271,6 +286,10 @@ class _NodeDetailState extends State<NodeDetail> {
           KV(n == null ? 'Hub' : 'Node', T(n?.nodeVersion ?? app.state.hub.version,
               mono: true, size: 12.5, color: p.dim)),
           KV('State', T(ow, color: oc)),
+          if (n != null && n.quarantined != null && n.quarantined!.isNotEmpty)
+            KV('Quarantined', T(n.quarantined!, color: p.alarm, maxLines: 3)),
+          if (n != null && n.error != null && n.error!.isNotEmpty)
+            KV('Error', T(n.error!, color: p.alarm, maxLines: 3)),
         ]),
       );
       final sample = Panel(
@@ -294,11 +313,7 @@ class _NodeDetailState extends State<NodeDetail> {
           KV('State', T(presenceWord(p, n.presence).$1, color: presenceWord(p, n.presence).$2)),
           KV('Locked', T(n.presence.locked == null ? 'unknown' : (n.presence.locked! ? 'yes' : 'no'))),
           KV('Source', T(n.presence.source.isEmpty ? '-' : n.presence.source, mono: true, size: 12.5)),
-          KV('Jobs', T(switch (n.presence.state) {
-            PresenceState.away => 'Takes jobs',
-            PresenceState.present => 'Refuses jobs (someone is at it)',
-            PresenceState.unknown => 'Refuses jobs (unknown counts as present)',
-          }, color: p.dim, maxLines: 2)),
+          KV('Jobs', T(_nodeJobsLabel(n), color: _nodeJobsColor(p, n.jobs), maxLines: 3)),
         ]),
       );
       final disks = Panel(
@@ -349,7 +364,12 @@ class _NodeDetailState extends State<NodeDetail> {
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           if (jobs.isEmpty) const EmptyState('No jobs on this node', compact: true),
-          for (final j in jobs) _JobRow(job: j, now: now),
+          for (final j in jobs)
+            _JobRow(
+              job: j,
+              now: now,
+              onTap: () => unawaited(_showJobDetailDialog(context, app, j)),
+            ),
         ]),
       );
       Widget pair(Widget a, Widget b) => phone
@@ -415,12 +435,12 @@ class _NodeDetailState extends State<NodeDetail> {
                             child: MouseRegion(
                               cursor: SystemMouseCursors.click,
                               child: GestureDetector(
-                                onTap: () => unawaited(openUrl(pr.url)),
+                                onTap: () => unawaited(app.act(() => openUrl(pr.url))),
                                 child: T(pr.url, mono: true, size: kSmall, color: p.info),
                               ),
                             ),
                           ),
-                          Btn('Open', dense: true, glyph: Glyph.external, onTap: () => unawaited(openUrl(pr.url))),
+                          Btn('Open', dense: true, glyph: Glyph.external, onTap: () => unawaited(app.act(() => openUrl(pr.url)))),
                         ],
                       ),
                     ),
@@ -441,12 +461,12 @@ class _NodeDetailState extends State<NodeDetail> {
                             child: MouseRegion(
                               cursor: SystemMouseCursors.click,
                               child: GestureDetector(
-                                onTap: () => unawaited(openUrl(dp.url)),
+                                onTap: () => unawaited(app.act(() => openUrl(dp.url))),
                                 child: T(dp.url, mono: true, size: kSmall, color: p.info),
                               ),
                             ),
                           ),
-                          Btn('Open', dense: true, glyph: Glyph.external, onTap: () => unawaited(openUrl(dp.url))),
+                          Btn('Open', dense: true, glyph: Glyph.external, onTap: () => unawaited(app.act(() => openUrl(dp.url)))),
                         ],
                       ),
                     ),
@@ -470,46 +490,309 @@ class _NodeDetailState extends State<NodeDetail> {
   }
 }
 
+String _nodeJobsLabel(Node n) {
+  final base = switch (n.jobs) {
+    NodeJobs.any => 'any (takes all jobs)',
+    NodeJobs.owner => 'owner (owner-requested jobs only)',
+    NodeJobs.none => 'none (refuses jobs)',
+    NodeJobs.unknown => 'unknown',
+  };
+  final note = n.jobsNote;
+  if (note != null && note.isNotEmpty) return '$base - $note';
+  return base;
+}
+
+Color _nodeJobsColor(Palette p, NodeJobs jobs) => switch (jobs) {
+  NodeJobs.any => p.ok,
+  NodeJobs.owner => p.info,
+  NodeJobs.none => p.warn,
+  NodeJobs.unknown => p.dim,
+};
+
+bool _jobInFlight(JobState state) => switch (state) {
+  JobState.queued ||
+  JobState.submitting ||
+  JobState.submitUncertain ||
+  JobState.running ||
+  JobState.collecting => true,
+  _ => false,
+};
+
+(String, Color) _jobBadge(Palette p, JobState state) {
+  final color = switch (state) {
+    JobState.succeeded => p.ok,
+    JobState.failed || JobState.lost || JobState.abandoned => p.alarm,
+    JobState.running || JobState.collecting => p.ok,
+    JobState.submitUncertain || JobState.cancelling => p.warn,
+    _ => p.faint,
+  };
+  final word = switch (state) {
+    JobState.submitUncertain => 'Submit?',
+    _ => cap(state.wire),
+  };
+  return (word, color);
+}
+
+Future<void> _showJobDetailDialog(BuildContext context, AppScope app, Job job) {
+  final look = Look.of(context);
+  return showDialog<void>(
+    context: context,
+    builder: (ctx) => Look(
+      p: look.p,
+      phone: look.phone,
+      child: _JobDetailDialog(app: app, initialJob: job),
+    ),
+  );
+}
+
+class _JobDetailDialog extends StatefulWidget {
+  const _JobDetailDialog({required this.app, required this.initialJob});
+
+  final AppScope app;
+  final Job initialJob;
+
+  @override
+  State<_JobDetailDialog> createState() => _JobDetailDialogState();
+}
+
+class _JobDetailDialogState extends State<_JobDetailDialog> {
+  JobLog? _log;
+  String? _logError;
+  bool _loadingLog = true;
+  bool _cancelling = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadLog());
+  }
+
+  Future<void> _loadLog() async {
+    setState(() {
+      _loadingLog = true;
+      _logError = null;
+    });
+    try {
+      final log = await widget.app.hub.getJobLog(widget.initialJob.id);
+      if (mounted) {
+        setState(() {
+          _log = log;
+          _loadingLog = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _logError = e is StateError ? e.message : '$e';
+          _loadingLog = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _cancel(Job j) async {
+    if (_cancelling) return;
+    setState(() => _cancelling = true);
+    try {
+      await widget.app.act(() => widget.app.hub.cancelJob(j.id), done: 'Cancelling ${j.id}');
+    } finally {
+      if (mounted) setState(() => _cancelling = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    return StreamBuilder<HubState>(
+      stream: widget.app.hub.states,
+      initialData: widget.app.hub.state,
+      builder: (context, snapshot) {
+        final state = snapshot.data ?? widget.app.hub.state;
+        final j = state.jobs.where((x) => x.id == widget.initialJob.id).firstOrNull ?? widget.initialJob;
+        final (word, color) = _jobBadge(p, j.state);
+        final inFlight = _jobInFlight(j.state);
+        final start = j.startedAt;
+        final end = j.endedAt;
+        final dur = start == null ? '-' : span((end ?? DateTime.now()).difference(start));
+        return Center(
+          child: Material(
+            color: Colors.transparent,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 680, maxHeight: 680),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Panel(
+                  title: 'Job ${j.id}',
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Pill(word, color: color, dot: true),
+                      const SizedBox(width: 8),
+                      IconBtn(Glyph.close, tooltip: 'Close', onTap: () => Navigator.of(context).pop()),
+                    ],
+                  ),
+                  child: Flexible(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          KV('Command', T(j.command, mono: true, size: 12, maxLines: 4)),
+                          KV('Requested by', T('${j.requestedBy}  (attempt ${j.attempt})', color: p.dim)),
+                          KV('Duration', T(
+                            '$dur${j.exitCode == null ? '' : '  (exit ${j.exitCode})'}',
+                            color: p.dim,
+                          )),
+                          if (j.cwd != null && j.cwd!.isNotEmpty)
+                            KV('Working dir', T(j.cwd!, mono: true, size: 12, color: p.dim, maxLines: 2)),
+                          if (j.heldReason != null && j.heldReason!.isNotEmpty)
+                            KV('Held reason', T(j.heldReason!, color: p.warn, maxLines: 3)),
+                          if (j.error != null && j.error!.isNotEmpty)
+                            KV('Error', T(j.error!, color: p.alarm, maxLines: 4)),
+                          if (j.artifacts.isNotEmpty)
+                            KV(
+                              'Artifacts',
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  for (final a in j.artifacts)
+                                    T(
+                                      [
+                                        a.path,
+                                        if (a.sizeBytes != null) bytes(a.sizeBytes),
+                                        if (a.sha256 != null && a.sha256!.isNotEmpty)
+                                          a.sha256!.length > 12 ? a.sha256!.substring(0, 12) : a.sha256!,
+                                      ].join('  '),
+                                      mono: true,
+                                      size: 12,
+                                      color: p.dim,
+                                      maxLines: 2,
+                                    ),
+                                ],
+                              ),
+                            ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              const Label('Log'),
+                              const Spacer(),
+                              if (_log != null && _log!.text.isNotEmpty)
+                                IconBtn(
+                                  Glyph.copy,
+                                  tooltip: 'Copy log',
+                                  onTap: () {
+                                    unawaited(Clipboard.setData(ClipboardData(text: _log!.text)));
+                                    widget.app.say('Copied job log');
+                                  },
+                                ),
+                              Btn(
+                                _loadingLog ? 'Loading...' : 'Refresh',
+                                dense: true,
+                                onTap: _loadingLog ? null : () => unawaited(_loadLog()),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: p.dark ? p.side : p.raised,
+                              borderRadius: BorderRadius.circular(kRadius),
+                              border: Border.all(color: p.line),
+                            ),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 280),
+                              child: SingleChildScrollView(
+                                child: _loadingLog && _log == null
+                                    ? T('Loading log...', color: p.faint, size: kSmall)
+                                    : _logError != null
+                                        ? Row(
+                                            children: [
+                                              Expanded(
+                                                child: T(
+                                                  'Could not load log: $_logError',
+                                                  color: p.alarm,
+                                                  size: kSmall,
+                                                  maxLines: 3,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Btn('Retry', dense: true, onTap: () => unawaited(_loadLog())),
+                                            ],
+                                          )
+                                        : T(
+                                            (_log?.text ?? '').isEmpty ? '(no log output)' : _log!.text,
+                                            mono: true,
+                                            size: 12,
+                                            maxLines: null,
+                                            color: (_log?.text ?? '').isEmpty ? p.faint : p.fg,
+                                          ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Buttons([
+                            if (inFlight)
+                              Btn(
+                                _cancelling ? 'Cancelling...' : 'Cancel job',
+                                kind: BtnKind.danger,
+                                glyph: Glyph.interrupt,
+                                onTap: _cancelling ? null : () => unawaited(_cancel(j)),
+                              ),
+                            Btn('Close', kind: BtnKind.ghost, onTap: () => Navigator.of(context).pop()),
+                          ]),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _JobRow extends StatelessWidget {
-  const _JobRow({required this.job, required this.now});
+  const _JobRow({required this.job, required this.now, required this.onTap});
 
   final Job job;
   final DateTime now;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final p = pal(context);
     final j = job;
-    final color = switch (j.state) {
-      JobState.succeeded => p.ok,
-      JobState.failed || JobState.lost || JobState.abandoned => p.alarm,
-      JobState.running || JobState.collecting => p.ok,
-      JobState.submitUncertain || JobState.cancelling => p.warn,
-      _ => p.faint,
-    };
-    final word = switch (j.state) {
-      JobState.submitUncertain => 'Submit?',
-      _ => cap(j.state.wire),
-    };
+    final (word, color) = _jobBadge(p, j.state);
     final start = j.startedAt;
     final dur = start == null ? '-' : span((j.endedAt ?? now).difference(start));
     final phone = Look.of(context).phone;
-    return Container(
-      height: 34,
-      decoration: BoxDecoration(border: Border(top: BorderSide(color: p.line.withValues(alpha: 0.6)))),
-      child: Row(children: [
-        SizedBox(width: 70, child: T(j.id, mono: true, size: 12, color: p.dim)),
-        SizedBox(width: 100, child: Align(alignment: Alignment.centerLeft,
-            child: Pill(word, color: color, dot: true))),
-        Expanded(child: T(j.command, mono: true, size: 12)),
-        if (!phone) SizedBox(width: 120, child: T(j.requestedBy, color: p.dim, size: kSmall)),
-        SizedBox(width: 48, child: T(j.exitCode == null ? '' : 'rc ${j.exitCode}', color: p.dim,
-            size: kSmall, align: TextAlign.right)),
-        SizedBox(width: 64, child: T(dur, color: p.dim, size: kSmall, align: TextAlign.right)),
-        if (!phone)
-          SizedBox(width: 56, child: T(hhmm(j.endedAt ?? j.queuedAt), color: p.faint, size: kSmall,
-              align: TextAlign.right)),
-      ]),
+    return Hover(
+      onTap: onTap,
+      builder: (c, hot, down, focus) => Container(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        decoration: BoxDecoration(
+          color: down ? p.press : hot ? p.hover : null,
+          border: Border(top: BorderSide(color: p.line.withValues(alpha: 0.6))),
+        ),
+        child: Row(children: [
+          SizedBox(width: 70, child: T(j.id, mono: true, size: 12, color: p.dim)),
+          SizedBox(width: 100, child: Align(alignment: Alignment.centerLeft,
+              child: Pill(word, color: color, dot: true))),
+          Expanded(child: T(j.command, mono: true, size: 12)),
+          if (!phone) SizedBox(width: 120, child: T(j.requestedBy, color: p.dim, size: kSmall)),
+          SizedBox(width: 48, child: T(j.exitCode == null ? '' : 'rc ${j.exitCode}', color: p.dim,
+              size: kSmall, align: TextAlign.right)),
+          SizedBox(width: 64, child: T(dur, color: p.dim, size: kSmall, align: TextAlign.right)),
+          if (!phone)
+            SizedBox(width: 56, child: T(hhmm(j.endedAt ?? j.queuedAt), color: p.faint, size: kSmall,
+                align: TextAlign.right)),
+        ]),
+      ),
     );
   }
 }

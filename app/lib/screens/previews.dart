@@ -129,9 +129,24 @@ class _PreviewsScreenState extends State<PreviewsScreen> {
     });
   }
 
+  static String _sanitizeName(String raw) {
+    final clean = raw
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9._-]+'), '-')
+        .replaceAll(RegExp(r'-{2,}'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return clean.isEmpty ? 'port' : clean;
+  }
+
   Future<void> _pinDiscovered(DiscoveredPort d) async {
     final app = AppScope.of(context);
-    final name = d.process.isNotEmpty ? '${d.process}-${d.port}' : 'port-${d.port}';
+    final node = _sanitizeName(d.nodeName.isNotEmpty ? d.nodeName : 'hub');
+    final proc = _sanitizeName(d.process.isNotEmpty ? d.process : 'port');
+    final suffix = '-${d.port}';
+    final prefix = '$node-$proc';
+    final maxPrefix = 64 - suffix.length;
+    final trimmedPrefix = prefix.length > maxPrefix ? prefix.substring(0, maxPrefix) : prefix;
+    final name = '${_sanitizeName(trimmedPrefix)}$suffix';
     await app.act(() async {
       await app.hub.registerPreview(RegisterPreviewRequest(
         name: name,
@@ -149,8 +164,7 @@ class _PreviewsScreenState extends State<PreviewsScreen> {
     final base = app.hubUrl.isNotEmpty ? app.hubUrl : (pageOrigin() ?? '');
     if (base.isEmpty) return '';
     final clean = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
-    final tok = app.hubToken.isNotEmpty ? '?access_token=${Uri.encodeQueryComponent(app.hubToken)}' : '';
-    return '$clean/api/preview-ca.crt$tok';
+    return '$clean/api/preview-ca.crt';
   }
 
   @override
@@ -181,7 +195,7 @@ class _PreviewsScreenState extends State<PreviewsScreen> {
                 Btn(
                   'Download local HTTPS CA',
                   glyph: Glyph.download,
-                  onTap: () => unawaited(openUrl(caUrl)),
+                  onTap: () => unawaited(app.act(() => openUrl(caUrl))),
                 ),
             ]),
           ],
@@ -357,7 +371,7 @@ class _PreviewRow extends StatelessWidget {
               MouseRegion(
                 cursor: SystemMouseCursors.click,
                 child: GestureDetector(
-                  onTap: () => unawaited(openUrl(preview.url)),
+                  onTap: () => unawaited(app.act(() => openUrl(preview.url))),
                   child: T(
                     preview.url,
                     mono: true,
@@ -384,7 +398,7 @@ class _PreviewRow extends StatelessWidget {
             dense: true,
             kind: BtnKind.primary,
             glyph: Glyph.external,
-            onTap: () => unawaited(openUrl(preview.url)),
+            onTap: () => unawaited(app.act(() => openUrl(preview.url))),
           ),
           IconBtn(
             Glyph.copy,
@@ -442,7 +456,7 @@ class _DiscoveredRow extends StatelessWidget {
               MouseRegion(
                 cursor: SystemMouseCursors.click,
                 child: GestureDetector(
-                  onTap: () => unawaited(openUrl(port.url)),
+                  onTap: () => unawaited(app.act(() => openUrl(port.url))),
                   child: T(port.url, mono: true, size: kSmall, color: p.info),
                 ),
               ),
@@ -455,7 +469,7 @@ class _DiscoveredRow extends StatelessWidget {
             'Open',
             dense: true,
             glyph: Glyph.external,
-            onTap: () => unawaited(openUrl(port.url)),
+            onTap: () => unawaited(app.act(() => openUrl(port.url))),
           ),
           IconBtn(
             Glyph.copy,

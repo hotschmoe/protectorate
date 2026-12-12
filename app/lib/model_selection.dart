@@ -31,11 +31,36 @@ class _ModelSelectionFieldsState extends State<ModelSelectionFields> {
   final _modelText = TextEditingController();
   final _providerText = TextEditingController();
   final _effortText = TextEditingController();
-  late final _catalog = widget.hub.listModels(widget.harness);
+  late Future<ModelCatalog> _catalog;
   static const _default = -1;
   static const _custom = -2;
   int _choice = _default;
   String? _effort;
+
+  @override
+  void initState() {
+    super.initState();
+    _catalog = widget.hub.listModels(widget.harness);
+  }
+
+  @override
+  void didUpdateWidget(ModelSelectionFields old) {
+    super.didUpdateWidget(old);
+    if (old.harness != widget.harness || old.hub != widget.hub) {
+      _choice = _default;
+      _effort = null;
+      _modelText.clear();
+      _providerText.clear();
+      _effortText.clear();
+      _catalog = widget.hub.listModels(widget.harness);
+    }
+  }
+
+  void _retry() {
+    setState(() {
+      _catalog = widget.hub.listModels(widget.harness);
+    });
+  }
 
   @override
   void dispose() {
@@ -77,7 +102,25 @@ class _ModelSelectionFieldsState extends State<ModelSelectionFields> {
       future: _catalog,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
-          return T('Loading models…', color: p.dim, size: kSmall);
+          return T('Loading models...', color: p.dim, size: kSmall);
+        }
+        if (snapshot.hasError) {
+          return Row(
+            children: [
+              Icon16(Glyph.alert, color: p.alarm, size: 14),
+              const SizedBox(width: 8),
+              Expanded(
+                child: T(
+                  'Failed to load models: ${snapshot.error}',
+                  color: p.alarm,
+                  size: kSmall,
+                  maxLines: 2,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Btn('Retry', dense: true, onTap: widget.enabled ? _retry : null),
+            ],
+          );
         }
         final row = snapshot.data?.harnesses.firstOrNull;
         final models = row?.models ?? const <ModelChoice>[];

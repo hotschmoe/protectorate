@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import '../api/api.g.dart';
@@ -22,15 +20,32 @@ class EventsScreen extends StatefulWidget {
 
 class _EventsScreenState extends State<EventsScreen> {
   EventKind? _filter;
+  bool _marking = false;
+  int _lastMarkedSeq = 0;
 
   @override
-  void initState() {
-    super.initState();
-    if (widget.markRead) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(AppScope.of(context).hub.markEventsRead());
-      });
-    }
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _maybeMarkRead(AppScope.of(context));
+  }
+
+  void _maybeMarkRead(AppScope app) {
+    if (!widget.markRead || _marking) return;
+    final unread = app.state.events.where((e) => !e.read);
+    if (unread.isEmpty) return;
+    final maxUnread = unread.map((e) => e.seq).reduce((a, b) => a > b ? a : b);
+    if (maxUnread <= _lastMarkedSeq) return;
+    _marking = true;
+    _lastMarkedSeq = maxUnread;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        if (mounted) await app.hub.markEventsRead();
+      } on Object {
+        if (mounted) _lastMarkedSeq = 0;
+      } finally {
+        _marking = false;
+      }
+    });
   }
 
   Color _color(Palette p, HubEvent e) => switch (e.level) {
@@ -110,7 +125,7 @@ class _EventsScreenState extends State<EventsScreen> {
           padding: const EdgeInsets.only(top: 16, bottom: 8),
           child: Buttons(spacing: 6, [
             for (final k in const [null, EventKind.mail, EventKind.sleeve, EventKind.approval,
-                EventKind.job, EventKind.node, EventKind.guardrail])
+                EventKind.job, EventKind.node, EventKind.guardrail, EventKind.hub])
               Btn(k == null ? 'All' : cap(k.wire),
                   dense: true,
                   kind: BtnKind.ghost,
