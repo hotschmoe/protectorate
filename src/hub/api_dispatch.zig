@@ -11,6 +11,7 @@ const u_ver = @import("../update/version.zig");
 const u_store = @import("../update/store.zig");
 const doctor = @import("../doctor/doctor.zig");
 const claude = @import("../drivers/claude.zig");
+const artifact_sink = @import("artifact_sink.zig");
 const home = @import("home.zig");
 const git = @import("git.zig");
 const fleet = @import("fleet.zig");
@@ -27,6 +28,68 @@ fn expand_tilde_alloc(a: std.mem.Allocator, home_opt: ?[]const u8, p: []const u8
         if (home_opt) |h| return std.fs.path.join(a, &.{ h, trimmed[2..] });
     }
     return a.dupe(u8, trimmed);
+}
+
+const max_prompt_bytes: usize = 1024 * 1024;
+
+fn utf8_slice_bounds(raw: []const u8, req_off: u64, req_lim: ?u64) struct { off: usize, end: usize } {
+    var off: usize = @intCast(@min(req_off, raw.len));
+    while (off > 0 and off < raw.len and (raw[off] & 0xC0) == 0x80) : (off += 1) {}
+    const max_end: usize = if (req_lim) |l| @intCast(@min(@as(u64, raw.len), @as(u64, off) +| l)) else raw.len;
+    var end = max_end;
+    if (end < raw.len) {
+        var back: usize = 0;
+        while (end > off and back < 3 and (raw[end] & 0xC0) == 0x80) : (back += 1) {
+            end -= 1;
+        }
+    }
+    return .{ .off = off, .end = end };
+}
+
+fn sleeve_can_access(rt: *runtime.Runtime, principal: ?home.Principal, target_sid: []const u8) bool {
+    const p = principal orelse return false;
+    switch (p) {
+        .owner, .device, .envoy => return true,
+        .sleeve => |caller_sid| {
+            if (std.mem.eql(u8, caller_sid, target_sid)) return true;
+            rt.state_mu.lockUncancelable(rt.io);
+            defer rt.state_mu.unlock(rt.io);
+            var cur = rt.core_state.sleeves.get(target_sid);
+            var hops: usize = 0;
+            while (cur) |sl| : (hops += 1) {
+                if (hops >= 32) break;
+                if (std.mem.eql(u8, sl.id, caller_sid)) return true;
+                const pid = sl.parent_id orelse break;
+                if (std.mem.eql(u8, pid, caller_sid)) return true;
+                cur = rt.core_state.sleeves.get(pid);
+            }
+            return false;
+        },
+    }
+}
+
+fn collect_allowed_sleeves(rt: *runtime.Runtime, a: std.mem.Allocator, caller_sid: []const u8) ![]const []const u8 {
+    var allowed: std.ArrayList([]const u8) = .empty;
+    try allowed.append(a, try a.dupe(u8, caller_sid));
+    rt.state_mu.lockUncancelable(rt.io);
+    defer rt.state_mu.unlock(rt.io);
+    var sit = rt.core_state.sleeves.iterator();
+    while (sit.next()) |e| {
+        const sl = e.value_ptr.*;
+        if (std.mem.eql(u8, sl.id, caller_sid)) continue;
+        var cur: ?@TypeOf(sl) = sl;
+        var hops: usize = 0;
+        while (cur) |c| : (hops += 1) {
+            if (hops >= 32) break;
+            const pid = c.parent_id orelse break;
+            if (std.mem.eql(u8, pid, caller_sid)) {
+                try allowed.append(a, try a.dupe(u8, sl.id));
+                break;
+            }
+            cur = rt.core_state.sleeves.get(pid);
+        }
+    }
+    return allowed.items;
 }
 
 pub const DispatchResult = struct {
@@ -212,7 +275,8 @@ pub fn dispatch(
     } else if (std.mem.eql(u8, method, "GetInbox")) {
         const req = schema.decode_arena(schema.InboxRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const raw_sid = req.sleeve_id orelse "envoy";
-        const sid = rt.resolve_sleeve_id(a, raw_sid) orelse raw_sid;
+        const sid = rt.resolve_sleeve_id(a, raw_sid) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        if (!sleeve_can_access(rt, principal, sid)) return err_json(rt.gpa, .forbidden, "sleeve access denied");
         rt.state_mu.lockUncancelable(rt.io);
         defer rt.state_mu.unlock(rt.io);
         const sl = rt.core_state.sleeves.get(sid) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
@@ -224,24 +288,36 @@ pub fn dispatch(
     } else if (std.mem.eql(u8, method, "DropQueued")) {
         const req = schema.decode_arena(schema.SleeveRef, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        if (!sleeve_can_access(rt, principal, sid)) return err_json(rt.gpa, .forbidden, "sleeve access denied");
         rt.commit(.{ .drop_queued = .{ .sleeve_id = sid } }) catch return err_json(rt.gpa, .not_found, "sleeve not found");
         return ok_json(rt.gpa, schema.Empty{});
     } else if (std.mem.eql(u8, method, "GetTranscript")) {
         const req = schema.decode_arena(schema.GetTranscriptRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse req.sleeve_id;
+        const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        if (!sleeve_can_access(rt, principal, sid)) return err_json(rt.gpa, .forbidden, "sleeve access denied");
         const tx = try rt.transcripts.read(a, sid, req.from_seq, req.limit);
         return ok_json(rt.gpa, tx);
     } else if (std.mem.eql(u8, method, "SpawnSleeve")) {
         const req = schema.decode_arena(schema.SpawnSleeveRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         if (req.harness == .unknown or req.task_size == .unknown) return err_json(rt.gpa, .invalid, "unknown harness or task size");
+        if (req.message) |msg_txt| {
+            if (msg_txt.len > max_prompt_bytes) return err_json(rt.gpa, .invalid, "message exceeds 1 MiB limit");
+        }
+        if (req.auto_select and (req.model != null or req.provider != null)) {
+            return err_json(rt.gpa, .invalid, "--harness auto cannot be combined with --model or --provider");
+        }
         const caller = principal.?;
         if (req.task_size != null and caller == .sleeve) return err_json(rt.gpa, .forbidden, "task size requires owner or Envoy scope");
         if (provider_error(req.harness, req.provider, req.model)) |message| return err_json(rt.gpa, .invalid, message);
         var parent_sid: ?[]const u8 = null;
         var parent_path: ?[]const u8 = null;
+        var parent_ws_id: ?[]const u8 = null;
         if (req.parent_id) |raw_pid| {
             parent_sid = rt.resolve_sleeve_id(a, raw_pid) orelse return err_json(rt.gpa, .not_found, "parent sleeve not found");
-            if (try rt.view_sleeve(a, parent_sid.?)) |psv| parent_path = psv.path;
+            if (try rt.view_sleeve(a, parent_sid.?)) |psv| {
+                parent_path = psv.path;
+                parent_ws_id = psv.workspace_id;
+            }
         }
         const is_envoy = parent_sid == null and std.mem.eql(u8, req.name, "envoy");
         if (is_envoy) {
@@ -258,10 +334,7 @@ pub fn dispatch(
             }
             rt.state_mu.unlock(rt.io);
             if (dup_envoy) return err_json(rt.gpa, .conflict, "envoy sleeve already exists");
-        }
-        if (req.new_path != null) {
-            if (caller == .sleeve) return err_json(rt.gpa, .forbidden, "sleeves cannot create new project roots");
-            if (parent_sid != null or is_envoy) return err_json(rt.gpa, .invalid, "--new-path creates a new root sleeve only");
+        } else {
             rt.state_mu.lockUncancelable(rt.io);
             var dup_name = false;
             var sit = rt.core_state.sleeves.iterator();
@@ -274,6 +347,10 @@ pub fn dispatch(
             }
             rt.state_mu.unlock(rt.io);
             if (dup_name) return err_json(rt.gpa, .conflict, "sleeve name already in use");
+        }
+        if (req.new_path != null) {
+            if (caller == .sleeve) return err_json(rt.gpa, .forbidden, "sleeves cannot create new project roots");
+            if (parent_sid != null or is_envoy) return err_json(rt.gpa, .invalid, "--new-path creates a new root sleeve only");
         }
 
         const raw_base_path: []const u8 = if (req.path) |p|
@@ -318,7 +395,8 @@ pub fn dispatch(
             created_new_project = true;
         }
         const sid = if (is_envoy) "envoy" else try rt.gen_id(a, "slv");
-        const ws_id = if (is_envoy) "ws-envoy" else try rt.gen_id(a, "ws");
+        const inherit_parent_ws = parent_sid != null and req.path == null and req.new_path == null and parent_ws_id != null;
+        const ws_id = if (is_envoy) "ws-envoy" else if (inherit_parent_ws) parent_ws_id.? else try rt.gen_id(a, "ws");
         const layout: model.Layout = if (req.view) |v| switch (v) {
             .readonly => .readonly,
             .worktree => .worktree,
@@ -331,7 +409,7 @@ pub fn dispatch(
             sl_branch = try std.fmt.allocPrint(a, "pt/{s}", .{sid});
             try rt.register_worktree_base(sid, raw_base_path);
         }
-        try rt.register_workspace(ws_id, req.name, raw_base_path);
+        if (!inherit_parent_ws) try rt.register_workspace(ws_id, req.name, raw_base_path);
         rt.commit(.{ .sleeve_created = .{
             .sleeve_id = sid,
             .name = req.name,
@@ -344,6 +422,7 @@ pub fn dispatch(
             .budget_limit = req.budget,
             .until_done = req.until_done orelse 0,
         } }) catch |err| {
+            if (!inherit_parent_ws) rt.unregister_workspace(ws_id);
             if (created_new_project) std.Io.Dir.cwd().deleteTree(rt.io, raw_base_path) catch {};
             return map_commit_err(rt.gpa, err);
         };
@@ -401,7 +480,7 @@ pub fn dispatch(
                 .mode = .queue,
                 .text = msg_txt,
                 .until_done = req.until_done,
-            } }) catch {};
+            } }) catch |err| return map_commit_err(rt.gpa, err);
         }
 
         const sv = (try rt.view_sleeve(a, sid)) orelse return err_json(rt.gpa, .not_found, "sleeve missing");
@@ -439,6 +518,7 @@ pub fn dispatch(
         return ok_json(rt.gpa, schema.Accepted{});
     } else if (std.mem.eql(u8, method, "SendMessage")) {
         const req = schema.decode_arena(schema.SendMessageRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        if (req.text.len > max_prompt_bytes) return err_json(rt.gpa, .invalid, "message exceeds 1 MiB limit");
         const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
         const rid = try rt.gen_id(a, "req");
         const mode: model.SendMode = if (req.delivery == .steer) .steer else .queue;
@@ -596,15 +676,17 @@ pub fn dispatch(
             while (pit.next()) |pe| {
                 const pr = pe.value_ptr.*;
                 const nfp = noise.fingerprint_prefixed(pr.pub_key);
+                const addrs_copy = try a.alloc([]const u8, pr.addrs.len);
+                for (pr.addrs, 0..) |pa, i| addrs_copy[i] = try a.dupe(u8, pa);
                 try pending_list.append(a, .{
-                    .auth_id = pr.auth_id,
-                    .name = pr.name,
+                    .auth_id = try a.dupe(u8, pr.auth_id),
+                    .name = try a.dupe(u8, pr.name),
                     .control_key = try a.dupe(u8, &pr.pub_hex),
                     .seen_at_ms = .{ .ms = pr.seen_at_ms },
                     .expires_at_ms = .{ .ms = pr.expires_at_ms },
                     .key_matches = true,
                     .fingerprint = try a.dupe(u8, &nfp),
-                    .addrs = pr.addrs,
+                    .addrs = addrs_copy,
                 });
             }
         }
@@ -721,62 +803,88 @@ pub fn dispatch(
             return map_d9_err(rt.gpa, err);
         }
         const jid = try rt.gen_id(a, "job");
-        const jid_d = try rt.gpa.dupe(u8, jid);
-        const log_path = try std.fmt.allocPrint(rt.gpa, "{s}/{s}.log", .{ rt.hub_home.artifacts_path, jid });
-        const ca = rt.core_state.alloc();
-
-        const argv_c = try ca.alloc([]const u8, req.argv.len);
-        for (req.argv, 0..) |s, i| argv_c[i] = try ca.dupe(u8, s);
-        const arts_c = try ca.alloc([]const u8, req.artifacts.len);
-        for (req.artifacts, 0..) |s, i| arts_c[i] = try ca.dupe(u8, s);
-
-        const target_copy: schema.JobTarget = switch (req.target) {
-            .node => |n| .{ .node = .{ .node_id = rt.resolve_node_id(ca, n.node_id) orelse try ca.dupe(u8, n.node_id) } },
-            .arch => |ar| .{ .arch = .{ .arch = try ca.dupe(u8, ar.arch) } },
-            .unknown => .{ .arch = .{ .arch = "x86_64" } },
-        };
-        {
-            rt.meta_mu.lockUncancelable(rt.io);
-            defer rt.meta_mu.unlock(rt.io);
-            try rt.job_meta.put(rt.gpa, jid_d, .{
-                .target = target_copy,
-                .argv = argv_c,
-                .cwd = if (req.cwd) |c| try ca.dupe(u8, c) else null,
-                .decl_artifacts = arts_c,
-                .log_path = log_path,
-                .started_at_ms = std.Io.Clock.real.now(rt.io).toMilliseconds(),
-                .timeout_secs = req.timeout_secs,
-                .exclusive = req.exclusive,
-                .slots = if (req.slots == 0) 1 else req.slots,
-                .long_slots = req.long_slots,
-                .mem_bytes = req.mem_bytes,
-                .wait_ms = if (req.wait_ms) |w| @intCast(w) else null,
-                .lease_ttl_ms = if (req.lease_ttl_ms) |t| @intCast(t) else null,
-                .parent_epoch = req.parent_epoch,
-            });
-        }
-
-        const tnode: ?[]const u8 = switch (target_copy) {
-            .node => |n| n.node_id,
+        const resolved_node_opt: ?[]const u8 = switch (req.target) {
+            .node => |n| rt.resolve_node_id(a, n.node_id) orelse n.node_id,
             else => null,
         };
-        const tarch: ?[]const u8 = switch (req.target) {
+        const tarch_opt: ?[]const u8 = switch (req.target) {
             .arch => |ar| ar.arch,
             else => null,
         };
+        const target_copy: schema.JobTarget = switch (req.target) {
+            .node => .{ .node = .{ .node_id = try rt.gpa.dupe(u8, resolved_node_opt.?) } },
+            .arch => .{ .arch = .{ .arch = try rt.gpa.dupe(u8, tarch_opt.?) } },
+            .unknown => .{ .arch = .{ .arch = try rt.gpa.dupe(u8, "x86_64") } },
+        };
+        errdefer switch (target_copy) {
+            .node => |n| rt.gpa.free(n.node_id),
+            .arch => |ar| rt.gpa.free(ar.arch),
+            .unknown => {},
+        };
+        const log_path = try std.fmt.allocPrint(rt.gpa, "{s}/{s}.log", .{ rt.hub_home.artifacts_path, jid });
+        errdefer rt.gpa.free(log_path);
+
+        const argv_c = try rt.gpa.alloc([]const u8, req.argv.len);
+        var argv_init: usize = 0;
+        errdefer {
+            for (argv_c[0..argv_init]) |s| rt.gpa.free(s);
+            if (argv_c.len > 0) rt.gpa.free(argv_c);
+        }
+        for (req.argv, 0..) |s, i| {
+            argv_c[i] = try rt.gpa.dupe(u8, s);
+            argv_init += 1;
+        }
+        const arts_c = try rt.gpa.alloc([]const u8, req.artifacts.len);
+        var arts_init: usize = 0;
+        errdefer {
+            for (arts_c[0..arts_init]) |s| rt.gpa.free(s);
+            if (arts_c.len > 0) rt.gpa.free(arts_c);
+        }
+        for (req.artifacts, 0..) |s, i| {
+            arts_c[i] = try rt.gpa.dupe(u8, s);
+            arts_init += 1;
+        }
+        const cwd_copy: ?[]const u8 = if (req.cwd) |c| try rt.gpa.dupe(u8, c) else null;
+        errdefer if (cwd_copy) |c| rt.gpa.free(c);
+
+        try rt.put_job_meta(jid, .{
+            .target = target_copy,
+            .argv = argv_c,
+            .cwd = cwd_copy,
+            .decl_artifacts = arts_c,
+            .log_path = log_path,
+            .started_at_ms = std.Io.Clock.real.now(rt.io).toMilliseconds(),
+            .timeout_secs = req.timeout_secs,
+            .exclusive = req.exclusive,
+            .slots = if (req.slots == 0) 1 else req.slots,
+            .long_slots = req.long_slots,
+            .mem_bytes = req.mem_bytes,
+            .wait_ms = if (req.wait_ms) |w| @intCast(w) else null,
+            .lease_ttl_ms = if (req.lease_ttl_ms) |t| @intCast(t) else null,
+            .parent_epoch = req.parent_epoch,
+        });
+
+        const req_by: []const u8 = if (principal) |p| switch (p) {
+            .owner, .device => "owner",
+            .envoy => "envoy",
+            .sleeve => "sleeve",
+        } else "owner";
 
         rt.commit(.{ .job_queued = .{
             .job_id = jid,
-            .target_node = tnode,
-            .target_arch = tarch,
-            .requested_by = if (principal != null and principal.? == .envoy) "envoy" else "owner",
+            .target_node = resolved_node_opt,
+            .target_arch = tarch_opt,
+            .requested_by = req_by,
             .on_present = switch (req.on_present) {
                 .kill => .kill,
                 else => .idle,
             },
             .even_if_present = req.even_if_present,
             .maintenance = req.maintenance,
-        } }) catch |err| return map_commit_err(rt.gpa, err);
+        } }) catch |err| {
+            rt.remove_job_meta(jid);
+            return map_commit_err(rt.gpa, err);
+        };
 
         const jv = (try rt.view_job(a, jid)) orelse return err_json(rt.gpa, .not_found, "job missing");
         return ok_json(rt.gpa, jv);
@@ -809,18 +917,20 @@ pub fn dispatch(
         }
         if (lp.len == 0) return err_json(rt.gpa, .not_found, "job not found");
         const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, lp, a, .limited(16 << 20)) catch "";
-        const off: usize = @intCast(@min(req.offset, raw.len));
-        const lim: usize = @intCast(@min(req.limit orelse raw.len, raw.len - off));
+        const bounds = utf8_slice_bounds(raw, req.offset, req.limit);
         return ok_json(rt.gpa, schema.JobLog{
             .job_id = req.job_id,
-            .offset = off,
-            .next_offset = off + lim,
-            .text = raw[off .. off + lim],
-            .eof = (off + lim >= raw.len),
+            .offset = bounds.off,
+            .next_offset = bounds.end,
+            .text = raw[bounds.off..bounds.end],
+            .eof = (bounds.end >= raw.len),
         });
     } else if (std.mem.eql(u8, method, "GetJobArtifact")) {
         const req = schema.decode_arena(schema.GetJobArtifactRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        if (std.fs.path.isAbsolute(req.path) or std.mem.findPos(u8, req.path, 0, "..") != null) {
+        if (!artifact_sink.is_safe_id(req.job_id)) {
+            return err_json(rt.gpa, .invalid, "invalid job id");
+        }
+        if (!artifact_sink.is_valid_rel_path(req.path)) {
             return err_json(rt.gpa, .invalid, "invalid artifact path");
         }
         const art_path = try std.fs.path.join(a, &.{ rt.hub_home.artifacts_path, req.job_id, req.path });
@@ -966,21 +1076,23 @@ pub fn dispatch(
         while (true) {
             res_sleeves.clearRetainingCapacity();
             var match_count: usize = 0;
+            const cur_seq = rt.stream_hub.current_seq();
             for (req.sleeve_ids) |raw_sid| {
                 const sid = rt.resolve_sleeve_id(a, raw_sid) orelse raw_sid;
                 const sv = (try rt.view_sleeve(a, sid)) orelse continue;
                 const ok = switch (req.until) {
-                    .idle => sv.lifecycle == .stopped or (sv.incarnation != null and sv.incarnation.?.activity.state == .idle and sv.queued == 0),
-                    .done => sv.lifecycle == .stopped or (sv.incarnation != null and sv.incarnation.?.activity.state == .idle and sv.queued == 0),
+                    .idle => sv.lifecycle == .stopped or sv.lifecycle == .parked or (sv.incarnation != null and sv.incarnation.?.activity.state == .idle and sv.queued == 0),
+                    .done => sv.lifecycle == .stopped or sv.lifecycle == .parked or (sv.incarnation != null and sv.incarnation.?.activity.state == .idle and sv.queued == 0),
                     .blocked => sv.incarnation != null and sv.incarnation.?.activity.state == .blocked,
-                    .ended => sv.lifecycle == .stopped or sv.lifecycle == .removed,
+                    .ended => sv.lifecycle == .stopped or sv.lifecycle == .removed or sv.lifecycle == .parked,
                     .parked => sv.lifecycle == .parked,
                     .report, .unknown => sv.incarnation != null,
                 };
                 if (ok) match_count += 1;
-                try res_sleeves.append(a, .{ .reached = ok, .sleeve = sv, .seq = rt.stream_hub.current_seq() });
+                try res_sleeves.append(a, .{ .reached = ok, .sleeve = sv, .seq = cur_seq });
             }
-            if (req.sleeve_ids.len == 0 or (if (req.any) match_count > 0 else match_count == req.sleeve_ids.len)) {
+            const seq_ok = if (req.after_seq) |as| cur_seq > as else true;
+            if (seq_ok and (req.sleeve_ids.len == 0 or (if (req.any) match_count > 0 else match_count == req.sleeve_ids.len))) {
                 reached = true;
                 break;
             }
@@ -1018,8 +1130,34 @@ pub fn dispatch(
             .unknown => null,
         } else null;
 
+        var search_sleeves: []const []const u8 = req.sleeves;
+        if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| {
+                const allowed = try collect_allowed_sleeves(rt, a, caller_sid);
+                if (req.sleeves.len == 0) {
+                    search_sleeves = allowed;
+                } else {
+                    var filtered: std.ArrayList([]const u8) = .empty;
+                    for (req.sleeves) |want| {
+                        const r_want = rt.resolve_sleeve_id(a, want) orelse want;
+                        var ok_want = false;
+                        for (allowed) |al| {
+                            if (std.mem.eql(u8, al, r_want)) {
+                                ok_want = true;
+                                break;
+                            }
+                        }
+                        if (!ok_want) return err_json(rt.gpa, .forbidden, "sleeve history access denied");
+                        try filtered.append(a, r_want);
+                    }
+                    search_sleeves = filtered.items;
+                }
+            },
+            else => {},
+        };
+
         const res = try rt.history.search(a, req.query, hmode, .{
-            .sleeves = req.sleeves,
+            .sleeves = search_sleeves,
             .session = req.session,
             .harness = hhar,
             .since_ms = if (req.since_ms) |s| @intCast(@max(0, s.ms)) else null,
@@ -1054,7 +1192,14 @@ pub fn dispatch(
         return ok_json(rt.gpa, schema.HistoryHits{ .hits = hits, .indexed_docs = res.indexed_docs });
     } else if (std.mem.eql(u8, method, "ReadHistory")) {
         const req = schema.decode_arena(schema.ReadHistoryRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        const rr = try rt.history.read_docs(a, req.doc_id, req.session, req.from_turn, req.to_turn, req.after_doc, 50);
+        const allowed_sleeves: ?[]const []const u8 = if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| try collect_allowed_sleeves(rt, a, caller_sid),
+            else => null,
+        } else null;
+        const rr = rt.history.read_docs(a, req.doc_id, req.session, req.from_turn, req.to_turn, req.after_doc, 50, allowed_sleeves) catch |err| switch (err) {
+            error.PermissionDenied => return err_json(rt.gpa, .forbidden, "sleeve history access denied"),
+            else => return err,
+        };
         var docs = try a.alloc(schema.HistoryText, rr.docs.len);
         for (rr.docs, 0..) |d, i| {
             docs[i] = .{
@@ -1305,46 +1450,53 @@ pub fn dispatch(
         return ok_json(rt.gpa, try rt.view_previews(a));
     } else if (std.mem.eql(u8, method, "StartPreview")) {
         var req = schema.decode_arena(schema.StartPreviewRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        if (principal) |p| switch (p) {
-            .sleeve => |caller_sid| {
-                if (req.sleeve_id == null) req.sleeve_id = caller_sid;
-                var ws_path: ?[]const u8 = null;
-                rt.state_mu.lockUncancelable(rt.io);
-                if (rt.core_state.sleeves.get(caller_sid)) |csl| {
-                    ws_path = a.dupe(u8, csl.path) catch null;
+        const caller_sleeve: ?[]const u8 = if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| caller_sid,
+            else => null,
+        } else null;
+        if (caller_sleeve) |caller_sid| {
+            if (req.argv.len > 0) {
+                return err_json(rt.gpa, .forbidden, "sleeves may only start static --dir previews");
+            }
+            req.sleeve_id = caller_sid;
+            var ws_path: ?[]const u8 = null;
+            rt.state_mu.lockUncancelable(rt.io);
+            if (rt.core_state.sleeves.get(caller_sid)) |csl| {
+                ws_path = a.dupe(u8, csl.path) catch null;
+            }
+            rt.state_mu.unlock(rt.io);
+            const ws = ws_path orelse return err_json(rt.gpa, .not_found, "sleeve workspace not found");
+            const raw_dir = req.dir orelse return err_json(rt.gpa, .invalid, "specify --dir");
+            const joined_dir = if (std.fs.path.isAbsolute(raw_dir)) raw_dir else try std.fs.path.join(a, &.{ ws, raw_dir });
+            const real_ws = std.Io.Dir.cwd().realPathFileAlloc(rt.io, ws, a) catch return err_json(rt.gpa, .not_found, "sleeve workspace not found");
+            const real_dir = std.Io.Dir.cwd().realPathFileAlloc(rt.io, joined_dir, a) catch return err_json(rt.gpa, .not_found, "preview directory not found");
+            if (!path_within(real_dir, real_ws)) {
+                return err_json(rt.gpa, .forbidden, "preview directory must be inside sleeve workspace");
+            }
+            req.dir = real_dir;
+        } else {
+            if (principal != null and principal.? == .envoy and req.argv.len > 0) {
+                const summary = try std.mem.join(a, " ", req.argv);
+                if (rt.gate_d9(a, principal, .start_preview, summary)) |_| {} else |err| {
+                    return map_d9_err(rt.gpa, err);
                 }
-                rt.state_mu.unlock(rt.io);
-                if (ws_path) |ws| {
+            }
+            if (req.sleeve_id) |sid| {
+                if (rt.resolve_sleeve_id(a, sid)) |resolved| {
+                    req.sleeve_id = resolved;
                     if (req.dir) |d| {
                         if (!std.fs.path.isAbsolute(d)) {
-                            req.dir = try std.fs.path.join(a, &.{ ws, d });
+                            rt.state_mu.lockUncancelable(rt.io);
+                            const ws = if (rt.core_state.sleeves.get(resolved)) |sl| (a.dupe(u8, sl.path) catch null) else null;
+                            rt.state_mu.unlock(rt.io);
+                            if (ws) |w| req.dir = try std.fs.path.join(a, &.{ w, d });
                         }
-                    }
-                    if (req.cwd) |c| {
-                        if (!std.fs.path.isAbsolute(c)) {
-                            req.cwd = try std.fs.path.join(a, &.{ ws, c });
-                        }
-                    } else if (req.argv.len > 0) {
-                        req.cwd = ws;
-                    }
-                }
-            },
-            else => {},
-        };
-        if (req.sleeve_id) |sid| {
-            if (rt.resolve_sleeve_id(a, sid)) |resolved| {
-                req.sleeve_id = resolved;
-                if (req.dir) |d| {
-                    if (!std.fs.path.isAbsolute(d)) {
-                        rt.state_mu.lockUncancelable(rt.io);
-                        const ws = if (rt.core_state.sleeves.get(resolved)) |sl| (a.dupe(u8, sl.path) catch null) else null;
-                        rt.state_mu.unlock(rt.io);
-                        if (ws) |w| req.dir = try std.fs.path.join(a, &.{ w, d });
                     }
                 }
             }
         }
-        const prev = rt.previews.start(a, rt.env, req) catch |err| return switch (err) {
+        const prev = rt.previews.start(a, rt.env, req, caller_sleeve) catch |err| return switch (err) {
+            error.OwnershipMismatch => err_json(rt.gpa, .forbidden, "preview owned by another sleeve"),
             error.InvalidName => err_json(rt.gpa, .invalid, "invalid preview name"),
             error.MissingTarget => err_json(rt.gpa, .invalid, "specify --dir or command argv"),
             error.AmbiguousTarget => err_json(rt.gpa, .invalid, "specify either --dir or command argv, not both"),
@@ -1360,19 +1512,20 @@ pub fn dispatch(
         return ok_json(rt.gpa, prev);
     } else if (std.mem.eql(u8, method, "RegisterPreview")) {
         var req = schema.decode_arena(schema.RegisterPreviewRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        if (principal) |p| switch (p) {
-            .sleeve => |caller_sid| {
-                if (req.sleeve_id == null) req.sleeve_id = caller_sid;
-            },
-            else => {},
-        };
-        if (req.sleeve_id) |sid| {
+        const caller_sleeve: ?[]const u8 = if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| caller_sid,
+            else => null,
+        } else null;
+        if (caller_sleeve) |caller_sid| {
+            req.sleeve_id = caller_sid;
+        } else if (req.sleeve_id) |sid| {
             if (rt.resolve_sleeve_id(a, sid)) |resolved| req.sleeve_id = resolved;
         }
         if (req.node_id) |nid| {
             if (rt.resolve_node_id(a, nid)) |resolved| req.node_id = resolved;
         }
-        const prev = rt.previews.register(a, req) catch |err| return switch (err) {
+        const prev = rt.previews.register(a, req, caller_sleeve) catch |err| return switch (err) {
+            error.OwnershipMismatch => err_json(rt.gpa, .forbidden, "preview owned by another sleeve"),
             error.InvalidName => err_json(rt.gpa, .invalid, "invalid preview name"),
             error.InvalidUrl => err_json(rt.gpa, .invalid, "url must start with http:// or https://"),
             error.InvalidPort => err_json(rt.gpa, .invalid, "invalid port"),
@@ -1383,7 +1536,14 @@ pub fn dispatch(
         return ok_json(rt.gpa, prev);
     } else if (std.mem.eql(u8, method, "StopPreview")) {
         const req = schema.decode_arena(schema.PreviewRef, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        const removed_id = (try rt.previews.stop(a, req.id_or_name)) orelse return err_json(rt.gpa, .not_found, "preview not found");
+        const caller_sleeve: ?[]const u8 = if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| caller_sid,
+            else => null,
+        } else null;
+        const removed_id = (rt.previews.stop(a, req.id_or_name, caller_sleeve) catch |err| switch (err) {
+            error.OwnershipMismatch => return err_json(rt.gpa, .forbidden, "preview owned by another sleeve"),
+            else => return err,
+        }) orelse return err_json(rt.gpa, .not_found, "preview not found");
         rt.stream_hub.publish_raw(.{ .preview_removed = .{ .seq = 0, .id = removed_id } });
         rt.record_hub_event(.hub, "preview", req.id_or_name, "stopped", .info);
         return ok_json(rt.gpa, schema.Empty{});
@@ -1393,12 +1553,15 @@ pub fn dispatch(
     } else if (std.mem.eql(u8, method, "AddDevice")) {
         const req = schema.decode_arena(schema.AddDeviceRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const now = std.Io.Clock.real.now(rt.io).toMilliseconds();
-        const pc = try rt.hub_home.create_pairing(req.name, now);
+        const pc = try rt.hub_home.create_pairing(a, req.name, now);
         return ok_json(rt.gpa, pc);
     } else if (std.mem.eql(u8, method, "PairDevice")) {
         const req = schema.decode_arena(schema.PairDeviceRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const now = std.Io.Clock.real.now(rt.io).toMilliseconds();
-        const paired = (try rt.hub_home.claim_pairing(a, req.code, now)) orelse {
+        const paired = (rt.hub_home.claim_pairing(a, req.code, now) catch |err| switch (err) {
+            error.RateLimited => return err_json(rt.gpa, .unavailable, "too many failed pairing attempts; retry later"),
+            else => return err,
+        }) orelse {
             return err_json(rt.gpa, .unauthenticated, "invalid or expired pairing code");
         };
         return ok_json(rt.gpa, paired);

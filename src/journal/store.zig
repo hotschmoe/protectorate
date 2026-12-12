@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const tiger = @import("../tiger.zig");
 const jcodec = @import("codec.zig");
 const event = @import("../core/event.zig");
@@ -74,12 +75,13 @@ pub const JournalStore = struct {
             defer f.close(io);
             const st = try f.stat(io);
             if (st.size < header_len) {
-                if (is_last and st.size == 0) {
+                if (is_last) {
                     var hdr: [header_len]u8 = undefined;
                     @memcpy(hdr[0..8], journal_magic);
                     std.mem.writeInt(u32, hdr[8..12], header_version, .little);
                     try f.writePositionalAll(io, &hdr, 0);
                     try f.sync(io);
+                    try sync_dir(jdir);
                     continue;
                 }
                 return error.BadHeader;
@@ -116,6 +118,7 @@ pub const JournalStore = struct {
             std.mem.writeInt(u32, hdr[8..12], header_version, .little);
             try cf.writePositionalAll(io, &hdr, 0);
             try cf.sync(io);
+            try sync_dir(jdir);
             return .{
                 .gpa = gpa,
                 .io = io,
@@ -217,6 +220,7 @@ pub const JournalStore = struct {
                 self.dir.deleteFile(self.io, name) catch {};
             }
         }
+        sync_dir(self.dir) catch {};
     }
 
     fn load_latest_snapshot(self: *JournalStore, st: *state.State) !void {
@@ -266,6 +270,7 @@ pub const JournalStore = struct {
         std.mem.writeInt(u32, hdr[8..12], header_version, .little);
         try nf.writePositionalAll(self.io, &hdr, 0);
         try nf.sync(self.io);
+        try sync_dir(self.dir);
         self.cur_file.close(self.io);
         self.cur_file = nf;
         self.cur_seg_id = next_id;
@@ -304,10 +309,14 @@ pub const JournalStore = struct {
         var intents: std.ArrayList(intent.Intent) = .empty;
         defer intents.deinit(self.gpa);
 
-        for (seg_names.items) |name| {
+        for (seg_names.items, 0..) |name, idx| {
+            const is_last = (idx + 1 == seg_names.items.len);
             const raw = try self.dir.readFileAlloc(self.io, name, self.gpa, .limited(256 << 20));
             defer self.gpa.free(raw);
-            if (raw.len < header_len) return error.BadHeader;
+            if (raw.len < header_len) {
+                if (is_last) continue;
+                return error.BadHeader;
+            }
             const dec = try jcodec.decode_frames(self.gpa, raw[header_len..]);
             defer gpa_free_frames(self.gpa, dec.frames);
 
@@ -339,6 +348,7 @@ pub const JournalStore = struct {
         try f.writePositionalAll(self.io, data, header_len);
         try f.sync(self.io);
         try std.Io.Dir.rename(self.dir, tmp_name, self.dir, final_name, self.io);
+        try sync_dir(self.dir);
     }
 
     pub fn copy_for_update(self: *JournalStore, dst_path: []const u8) !void {
@@ -349,6 +359,21 @@ pub const JournalStore = struct {
         try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = dst_path, .data = raw });
     }
 };
+
+fn sync_dir(dir: std.Io.Dir) !void {
+    if (comptime builtin.os.tag == .windows) return;
+    while (true) {
+        switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .INVAL, .ROFS, .OPNOTSUPP => return,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .DQUOT => return error.DiskQuota,
+            else => return,
+        }
+    }
+}
 
 fn gpa_free_frames(gpa: std.mem.Allocator, frames: [][]const u8) void {
     gpa.free(frames);

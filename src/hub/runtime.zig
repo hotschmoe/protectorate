@@ -58,6 +58,8 @@ const teardown_wait_ms: i64 = 15_000;
 const fence_lock_wait_ms: i64 = 2_000;
 
 pub const NodeTelemetry = struct {
+    inv_arena: std.heap.ArenaAllocator.State = .{},
+    dyn_arena: std.heap.ArenaAllocator.State = .{},
     inventory: ?msg.Inventory = null,
     sample: ?msg.Sample = null,
     lan_ip: ?[]u8 = null,
@@ -81,6 +83,16 @@ pub const NodeTelemetry = struct {
             gpa.free(self.listening_ports);
             self.listening_ports = &.{};
         }
+    }
+
+    fn deinit(self: *NodeTelemetry, gpa: std.mem.Allocator) void {
+        self.free_dynamic(gpa);
+        var dyn = self.dyn_arena.promote(gpa);
+        dyn.deinit();
+        self.dyn_arena = .{};
+        var inv = self.inv_arena.promote(gpa);
+        inv.deinit();
+        self.inv_arena = .{};
     }
 };
 
@@ -118,6 +130,102 @@ pub const JobMeta = struct {
     epoch: ?u64 = null,
     lease_id: ?[]const u8 = null,
     status_failures: u8 = 0,
+
+    fn free_str_slice(gpa: std.mem.Allocator, s: []const []const u8) void {
+        for (s) |item| gpa.free(item);
+        if (s.len > 0) gpa.free(s);
+    }
+
+    fn free_artifacts(gpa: std.mem.Allocator, arts: []schema.JobArtifact) void {
+        for (arts) |ar| {
+            gpa.free(ar.path);
+            if (ar.sha256) |sh| gpa.free(sh);
+        }
+        if (arts.len > 0) gpa.free(arts);
+    }
+
+    pub fn deinit(self: *JobMeta, gpa: std.mem.Allocator) void {
+        switch (self.target) {
+            .node => |n| gpa.free(n.node_id),
+            .arch => |a| gpa.free(a.arch),
+            .unknown => {},
+        }
+        free_str_slice(gpa, self.argv);
+        if (self.cwd) |c| gpa.free(c);
+        free_str_slice(gpa, self.decl_artifacts);
+        free_artifacts(gpa, self.artifacts);
+        if (self.log_path.len > 0) gpa.free(self.log_path);
+        if (self.held_reason) |h| gpa.free(h);
+        if (self.approval_id) |a| gpa.free(a);
+        if (self.boot_id) |b| gpa.free(b);
+        if (self.lease_id) |l| gpa.free(l);
+        self.argv = &.{};
+        self.decl_artifacts = &.{};
+        self.artifacts = &.{};
+        self.log_path = "";
+        self.cwd = null;
+        self.held_reason = null;
+        self.approval_id = null;
+        self.boot_id = null;
+        self.lease_id = null;
+    }
+
+    fn set_runtime_fields(
+        self: *JobMeta,
+        gpa: std.mem.Allocator,
+        boot_id: ?[]const u8,
+        epoch: ?u64,
+        lease_id: ?[]const u8,
+        held_reason: ?[]const u8,
+    ) void {
+        if (boot_id) |bid| {
+            if (gpa.dupe(u8, bid)) |dup| {
+                if (self.boot_id) |old| gpa.free(old);
+                self.boot_id = dup;
+            } else |_| {}
+        }
+        if (epoch) |ep| self.epoch = ep;
+        if (lease_id) |lid| {
+            if (gpa.dupe(u8, lid)) |dup| {
+                if (self.lease_id) |old| gpa.free(old);
+                self.lease_id = dup;
+            } else |_| {}
+        }
+        if (held_reason) |hr| {
+            if (gpa.dupe(u8, hr)) |dup| {
+                if (self.held_reason) |old| gpa.free(old);
+                self.held_reason = dup;
+            } else |_| {}
+        } else {
+            if (self.held_reason) |old| gpa.free(old);
+            self.held_reason = null;
+        }
+    }
+
+    fn set_artifacts(self: *JobMeta, gpa: std.mem.Allocator, items: []const schema.JobArtifact) void {
+        const slice = gpa.alloc(schema.JobArtifact, items.len) catch return;
+        var init_n: usize = 0;
+        errdefer {
+            for (slice[0..init_n]) |ar| {
+                gpa.free(ar.path);
+                if (ar.sha256) |sh| gpa.free(sh);
+            }
+            if (slice.len > 0) gpa.free(slice);
+        }
+        for (items, 0..) |ar, i| {
+            const pdup = gpa.dupe(u8, ar.path) catch return;
+            errdefer gpa.free(pdup);
+            const sdup = if (ar.sha256) |sh| (gpa.dupe(u8, sh) catch return) else null;
+            slice[i] = .{
+                .path = pdup,
+                .size_bytes = ar.size_bytes,
+                .sha256 = sdup,
+            };
+            init_n += 1;
+        }
+        free_artifacts(gpa, self.artifacts);
+        self.artifacts = slice;
+    }
 };
 
 const DriverExit = packed struct(u8) {
@@ -131,6 +239,7 @@ const DriverHandle = struct {
     sleeve_id: []const u8,
     sleeve_name: []const u8,
     parent_name: ?[]const u8 = null,
+    brief_text: ?[]const u8 = null,
     readonly: bool = false,
     rt: *Runtime,
     sess: *d_session.Session,
@@ -203,14 +312,21 @@ pub const Runtime = struct {
     job_meta: std.StringHashMapUnmanaged(JobMeta) = .empty,
     hub_events: std.ArrayList(schema.HubEvent) = .empty,
     next_hub_event_seq: u64 = 1,
+    d9_turn_g: model.Gen = 0,
     d9_turn_id: u64 = 0,
     d9_turn_spawns: u32 = 0,
     next_id_seq: std.atomic.Value(u64) = .init(1),
     host_inventory: ?msg.Inventory = null,
+    meta_arena: std.heap.ArenaAllocator.State = .{},
+    cached_ports_at_ms: i64 = 0,
+    cached_ports_arena: std.heap.ArenaAllocator.State = .{},
+    cached_ports: []schema.ListeningPort = &.{},
     cached_quotas: []const q_select.Quota = &.{},
     cached_local_model: ?q_readers.LocalModel = null,
     cached_quotas_arena: std.heap.ArenaAllocator,
     model_catalog: model_catalog.Cache = .{},
+    quota_mu: std.Io.Mutex = .init,
+    quota_cond: std.Io.Condition = .init,
     quotas_remote_polled: std.atomic.Value(bool) = .init(false),
     local_tok_per_sec_x10: std.atomic.Value(u64) = .init(0),
     restore_error: ?[]const u8 = null,
@@ -435,11 +551,15 @@ pub const Runtime = struct {
     fn quota_bg_loop(self: *Runtime) void {
         self.refresh_quotas_sync(true);
         while (!self.stopping.load(.acquire)) {
-            var i: usize = 0;
-            while (i < 120 and !self.stopping.load(.acquire)) : (i += 1) {
-                self.io.sleep(.fromMilliseconds(1_000), .awake) catch break;
-            }
+            self.quota_mu.lockUncancelable(self.io);
+            defer self.quota_mu.unlock(self.io);
             if (self.stopping.load(.acquire)) break;
+            self.quota_cond.waitTimeout(self.io, &self.quota_mu, .{
+                .duration = .{ .raw = .fromSeconds(120), .clock = .awake },
+            }) catch {};
+            if (self.stopping.load(.acquire)) break;
+            self.quota_mu.unlock(self.io);
+            defer self.quota_mu.lockUncancelable(self.io);
             self.refresh_quotas_sync(true);
         }
     }
@@ -484,10 +604,12 @@ pub const Runtime = struct {
     }
 
     pub fn close_and_destroy(self: *Runtime) void {
-        self.model_catalog.deinit(self.gpa);
         self.stopping.store(true, .release);
         self.stream_hub.wake_all();
         self.fleet_srv.shutdown();
+        self.quota_mu.lockUncancelable(self.io);
+        self.quota_cond.broadcast(self.io);
+        self.quota_mu.unlock(self.io);
         self.launcher_mu.lockUncancelable(self.io);
         self.launcher_cond.broadcast(self.io);
         self.launcher_mu.unlock(self.io);
@@ -518,6 +640,7 @@ pub const Runtime = struct {
         while (drivers.next()) |dh| self.destroy_driver(dh.*, null);
         sessions.deinit(self.gpa);
 
+        self.model_catalog.deinit(self.gpa);
         self.previews.deinit();
         self.stream_hub.deinit();
         self.history.deinit();
@@ -545,13 +668,16 @@ pub const Runtime = struct {
                 self.gpa.free(e.value_ptr.addrs);
             }
             self.pending_nodes.deinit(self.gpa);
-            var ntit = self.node_tele.valueIterator();
-            while (ntit.next()) |tel| tel.free_dynamic(self.gpa);
+            var ntit = self.node_tele.iterator();
+            while (ntit.next()) |e| {
+                self.gpa.free(e.key_ptr.*);
+                e.value_ptr.deinit(self.gpa);
+            }
             self.node_tele.deinit(self.gpa);
             var jit = self.job_meta.iterator();
             while (jit.next()) |e| {
                 self.gpa.free(e.key_ptr.*);
-                self.gpa.free(e.value_ptr.log_path);
+                e.value_ptr.deinit(self.gpa);
             }
             self.job_meta.deinit(self.gpa);
             for (self.hub_events.items) |ev| {
@@ -561,6 +687,13 @@ pub const Runtime = struct {
             }
             self.hub_events.deinit(self.gpa);
             self.cached_quotas_arena.deinit();
+            var ma = self.meta_arena.promote(self.gpa);
+            ma.deinit();
+            self.meta_arena = .{};
+            var pa = self.cached_ports_arena.promote(self.gpa);
+            pa.deinit();
+            self.cached_ports_arena = .{};
+            self.cached_ports = &.{};
             self.meta_mu.unlock(self.io);
         }
 
@@ -655,13 +788,52 @@ pub const Runtime = struct {
     }
 
     pub fn register_workspace(self: *Runtime, ws_id: []const u8, name: []const u8, path: []const u8) !void {
+        const ws = blk: {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            if (self.workspaces.contains(ws_id)) return;
+            var ma = self.meta_arena.promote(self.gpa);
+            defer self.meta_arena = ma.state;
+            const a = ma.allocator();
+            const id_d = try a.dupe(u8, ws_id);
+            const name_d = try a.dupe(u8, name);
+            const path_d = try a.dupe(u8, path);
+            const rec = schema.Workspace{ .id = id_d, .name = name_d, .path = path_d };
+            try self.workspaces.put(self.gpa, id_d, rec);
+            break :blk rec;
+        };
+        self.stream_hub.publish_raw(.{ .workspace = .{ .seq = 0, .workspace = ws } });
+    }
+
+    pub fn put_job_meta(self: *Runtime, job_id: []const u8, meta: JobMeta) !void {
+        const key_d = try self.gpa.dupe(u8, job_id);
+        errdefer self.gpa.free(key_d);
         self.meta_mu.lockUncancelable(self.io);
         defer self.meta_mu.unlock(self.io);
-        if (self.workspaces.contains(ws_id)) return;
-        const id_d = try self.core_state.dupe_str(ws_id);
-        const name_d = try self.core_state.dupe_str(name);
-        const path_d = try self.core_state.dupe_str(path);
-        try self.workspaces.put(self.gpa, id_d, .{ .id = id_d, .name = name_d, .path = path_d });
+        const gop = try self.job_meta.getOrPut(self.gpa, key_d);
+        if (gop.found_existing) {
+            self.gpa.free(key_d);
+            gop.value_ptr.deinit(self.gpa);
+        } else {
+            gop.key_ptr.* = key_d;
+        }
+        gop.value_ptr.* = meta;
+    }
+
+    pub fn unregister_workspace(self: *Runtime, ws_id: []const u8) void {
+        self.meta_mu.lockUncancelable(self.io);
+        defer self.meta_mu.unlock(self.io);
+        _ = self.workspaces.remove(ws_id);
+    }
+
+    pub fn remove_job_meta(self: *Runtime, job_id: []const u8) void {
+        self.meta_mu.lockUncancelable(self.io);
+        defer self.meta_mu.unlock(self.io);
+        if (self.job_meta.fetchRemove(job_id)) |kv| {
+            self.gpa.free(kv.key);
+            var v = kv.value;
+            v.deinit(self.gpa);
+        }
     }
 
     pub fn load_host_info(self: *Runtime) void {
@@ -1069,6 +1241,26 @@ pub const Runtime = struct {
                         h.sess.send_user(dp.request_id, text, if (dp.steer) "" else null) catch |err| {
                             if (with_startup_ctx) h.startup_context_pending.store(true, .release);
                             self.record_hub_event(.sleeve, "driver", dp.sleeve_id, @errorName(err), .warn);
+                            if (dp.steer) {
+                                if (err == error.TurnEnded or err == error.Busy or err == error.Unsupported) {
+                                    self.commit(.{ .prompt_enqueued = .{
+                                        .sleeve_id = dp.sleeve_id,
+                                        .request_id = dp.request_id,
+                                        .from = dp.from,
+                                        .kind = if (std.mem.eql(u8, dp.from, "owner")) .prompt else .mail,
+                                        .mode = .queue,
+                                        .text = dp.text,
+                                    } }) catch {};
+                                }
+                            } else {
+                                self.commit(.{ .prompt_acked = .{
+                                    .sleeve_id = dp.sleeve_id,
+                                    .g = dp.g,
+                                    .request_id = dp.request_id,
+                                    .confirmed = false,
+                                    .detail = @errorName(err),
+                                } }) catch {};
+                            }
                             return;
                         };
                         const at_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
@@ -1238,10 +1430,13 @@ pub const Runtime = struct {
                 }
             },
             .compact_incarnation => |ci| {
+                var dispatched = false;
                 if (self.get_driver(ci.sleeve_id)) |dh| {
                     defer self.release_driver(dh);
                     if (dh.g == ci.g) {
-                        if (dh.sess.compact()) |_| {} else |err| {
+                        if (dh.sess.compact()) |_| {
+                            dispatched = true;
+                        } else |err| {
                             if (err == error.Unsupported) {
                                 dh.handoff_pending.store(true, .release);
                             } else {
@@ -1249,6 +1444,13 @@ pub const Runtime = struct {
                             }
                         }
                     }
+                }
+                if (!dispatched) {
+                    self.commit(.{ .compacted = .{
+                        .sleeve_id = ci.sleeve_id,
+                        .g = ci.g,
+                        .tokens_after = 0,
+                    } }) catch {};
                 }
             },
             .send_node_update => |snu| {
@@ -1285,6 +1487,10 @@ pub const Runtime = struct {
         if (h.oom_notice_pending) {
             try out.appendSlice(arena, if (h.include_env_context or h.memory_max_bytes != null) " | " else " ");
             try out.appendSlice(arena, "Previous incarnation was OOM-killed; mail Envoy if you need more memory.");
+        }
+        if (h.brief_text) |bt| {
+            try out.appendSlice(arena, "\n\n[handoff brief]\n");
+            try out.appendSlice(arena, bt);
         }
         try out.appendSlice(arena, "\n\n");
         try out.appendSlice(arena, text);
@@ -1406,6 +1612,7 @@ pub const Runtime = struct {
         var sl_name: []const u8 = li.sleeve_id;
         var sl_layout: model.Layout = .shared;
         var is_envoy = false;
+        var parent_id: ?[]const u8 = null;
         var parent_name: ?[]const u8 = null;
         var configured_limit: ?u64 = null;
         var oom_notice_pending = false;
@@ -1419,6 +1626,7 @@ pub const Runtime = struct {
             sl_layout = sl.layout;
             is_envoy = (sl.role == .envoy);
             if (sl.parent_id) |pid| {
+                parent_id = try a.dupe(u8, pid);
                 if (self.core_state.sleeves.get(pid)) |psl| {
                     parent_name = try a.dupe(u8, psl.name);
                 }
@@ -1459,7 +1667,7 @@ pub const Runtime = struct {
             .antigravity => .antigravity,
         };
 
-        const hub_url = try std.fmt.allocPrint(a, "http://{s}", .{self.http_listen});
+        const hub_url = try normalize_connect_url(a, self.http_listen);
         var guard_mode: s_spec.GuardMode = .none;
         var guard_exe: ?[]const u8 = if (cgroup_path != null) try std.process.executablePathAlloc(self.io, a) else null;
         var sb_spec: ?s_spec.SandboxSpec = null;
@@ -1478,7 +1686,7 @@ pub const Runtime = struct {
         try child_env.put("PROTECTORATE_WORKSPACE", sl_path);
         try child_env.put("PROTECTORATE_ENVOY", "envoy");
         try child_env.put("PROTECTORATE_GUIDES", guides_path);
-        if (parent_name) |pn| try child_env.put("PROTECTORATE_PARENT", pn);
+        if (parent_id) |pid| try child_env.put("PROTECTORATE_PARENT", pid);
         try child_env.put("PROTECTORATE_JOB_ID", process_tag);
         try child_env.put("PROTECTORATE_URL", hub_url);
         try child_env.put("PROTECTORATE_TOKEN", sleeve_token);
@@ -1498,6 +1706,13 @@ pub const Runtime = struct {
             const cache_root = std.Io.Dir.cwd().realPathFileAlloc(self.io, self.hub_home.cache_path, a) catch self.hub_home.cache_path;
             const zig_cache = try std.fs.path.join(a, &.{ cache_root, "zig" });
             const cargo_home = try std.fs.path.join(a, &.{ cache_root, "cargo" });
+            const rustup_home_cand = try std.fs.path.join(a, &.{ cache_root, "rustup" });
+            const rustup_tc_cand = try std.fs.path.join(a, &.{ rustup_home_cand, "toolchains" });
+            const rustup_home: ?[]const u8 = if (std.Io.Dir.cwd().openDir(self.io, rustup_tc_cand, .{})) |dval| blk_r: {
+                var d = dval;
+                d.close(self.io);
+                break :blk_r rustup_home_cand;
+            } else |_| null;
             const go_cache = try std.fs.path.join(a, &.{ cache_root, "go-build" });
             const go_mod_cache = try std.fs.path.join(a, &.{ cache_root, "go-mod" });
             const go_path = try std.fs.path.join(a, &.{ cache_root, "gopath" });
@@ -1520,6 +1735,7 @@ pub const Runtime = struct {
             try child_env.put("XDG_CONFIG_HOME", xdg_config);
             try child_env.put("ZIG_GLOBAL_CACHE_DIR", zig_cache);
             try child_env.put("CARGO_HOME", cargo_home);
+            if (rustup_home) |rh| try child_env.put("RUSTUP_HOME", rh);
             try child_env.put("GOPATH", go_path);
             try child_env.put("GOCACHE", go_cache);
             try child_env.put("GOMODCACHE", go_mod_cache);
@@ -1576,6 +1792,21 @@ pub const Runtime = struct {
                             }
                         }
                     }
+                    {
+                        var auth_cands: [3]?[]const u8 = .{ self.hub_home.auth_path, null, null };
+                        const auth_real = std.Io.Dir.cwd().realPathFileAlloc(self.io, self.hub_home.auth_path, a) catch null;
+                        if (auth_real) |ar| {
+                            if (!std.mem.eql(u8, ar, self.hub_home.auth_path)) auth_cands[1] = ar;
+                        }
+                        auth_cands[2] = std.fmt.allocPrint(a, "{s}.tmp", .{self.hub_home.auth_path}) catch null;
+                        for (auth_cands) |maybe_ap| {
+                            const ap = maybe_ap orelse continue;
+                            if (!s_spec.is_clean_abs(ap)) continue;
+                            if (std.Io.Dir.cwd().statFile(self.io, ap, .{})) |_| {
+                                try masks.append(a, .{ .path = ap, .kind = .mask_file });
+                            } else |_| {}
+                        }
+                    }
 
                     var env_set: std.ArrayList(s_spec.EnvVar) = .empty;
                     for (s_spec.default_env_allow_keys) |ek| {
@@ -1615,8 +1846,9 @@ pub const Runtime = struct {
                         .{ .key = "PROTECTORATE_JOB_ID", .value = process_tag },
                         .{ .key = "PROTECTORATE_TOKEN", .value = sleeve_token },
                     });
+                    if (rustup_home) |rh| try env_set.append(a, .{ .key = "RUSTUP_HOME", .value = rh });
                     if (cargo_target) |ct| try env_set.append(a, .{ .key = "CARGO_TARGET_DIR", .value = ct });
-                    if (parent_name) |pn| try env_set.append(a, .{ .key = "PROTECTORATE_PARENT", .value = pn });
+                    if (parent_id) |pid| try env_set.append(a, .{ .key = "PROTECTORATE_PARENT", .value = pid });
                     if (claude_effort) |level| try env_set.append(a, .{ .key = "CLAUDE_CODE_EFFORT_LEVEL", .value = level });
                     if (memory_env) |value| try env_set.append(a, .{ .key = "PROTECTORATE_MEMORY_MAX", .value = value });
 
@@ -1643,12 +1875,24 @@ pub const Runtime = struct {
         const pname_dup: ?[]const u8 = if (parent_name) |pn| try self.gpa.dupe(u8, pn) else null;
         errdefer if (pname_dup) |pn| self.gpa.free(pn);
 
+        const raw_brief: ?[]const u8 = if (li.g > 1 and !is_envoy)
+            brief.read_brief(a, self.io, self.hub_home.briefs_path, li.sleeve_id)
+        else
+            null;
+        const brief_dup: ?[]const u8 = if (raw_brief) |rb| blk_b: {
+            const trimmed_b = std.mem.trim(u8, rb, " \t\r\n");
+            if (trimmed_b.len == 0) break :blk_b null;
+            break :blk_b try self.gpa.dupe(u8, clip_utf8(trimmed_b, 8192));
+        } else null;
+        errdefer if (brief_dup) |bd| self.gpa.free(bd);
+
         const include_env_context = !is_envoy and li.resume_id == null;
         dh.* = .{
             .g = li.g,
             .sleeve_id = sid_dup,
             .sleeve_name = sname_dup,
             .parent_name = pname_dup,
+            .brief_text = brief_dup,
             .readonly = (sl_layout == .readonly),
             .rt = self,
             .harness = li.harness,
@@ -1657,7 +1901,7 @@ pub const Runtime = struct {
             .memory_max_bytes = applied_limit,
             .oom_notice_pending = oom_notice_pending,
             .include_env_context = include_env_context,
-            .startup_context_pending = .init(include_env_context or (!is_envoy and oom_notice_pending)),
+            .startup_context_pending = .init(include_env_context or (!is_envoy and oom_notice_pending) or brief_dup != null),
         };
         guard = .{};
         errdefer dh.guard.deinit();
@@ -1746,6 +1990,7 @@ pub const Runtime = struct {
             if (observed.cause == .oom and !requested) self.record_sleeve_oom(dh);
         }
         dh.guard.deinit();
+        if (dh.brief_text) |bt| self.gpa.free(bt);
         if (dh.parent_name) |pn| self.gpa.free(pn);
         self.gpa.free(dh.sleeve_name);
         self.gpa.free(dh.sleeve_id);
@@ -2209,11 +2454,7 @@ pub const Runtime = struct {
                 {
                     a_ptr.rt.meta_mu.lockUncancelable(a_ptr.rt.io);
                     if (a_ptr.rt.job_meta.getPtr(a_ptr.job_id)) |jm| {
-                        const ca = a_ptr.rt.core_state.alloc();
-                        if (rep.boot_id) |bid| jm.boot_id = ca.dupe(u8, bid) catch jm.boot_id;
-                        if (rep.epoch) |ep| jm.epoch = ep;
-                        if (rep.lease_id) |lid| jm.lease_id = ca.dupe(u8, lid) catch jm.lease_id;
-                        jm.held_reason = if (rep.held_reason) |hr| (ca.dupe(u8, hr) catch jm.held_reason) else null;
+                        jm.set_runtime_fields(a_ptr.rt.gpa, rep.boot_id, rep.epoch, rep.lease_id, rep.held_reason);
                     }
                     a_ptr.rt.meta_mu.unlock(a_ptr.rt.io);
                 }
@@ -2234,9 +2475,63 @@ pub const Runtime = struct {
     }
 
     fn verify_job_async(self: *Runtime, job_id: []const u8, node_id: []const u8) void {
-        _ = self;
-        _ = job_id;
-        _ = node_id;
+        if (!self.enter_worker()) return;
+        var spawned = false;
+        defer if (!spawned) self.exit_worker();
+        const Arg = struct { rt: *Runtime, job_id: []const u8, node_id: []const u8 };
+        const arg = self.gpa.create(Arg) catch return;
+        arg.* = .{
+            .rt = self,
+            .job_id = self.gpa.dupe(u8, job_id) catch {
+                self.gpa.destroy(arg);
+                return;
+            },
+            .node_id = self.gpa.dupe(u8, node_id) catch {
+                self.gpa.free(arg.job_id);
+                self.gpa.destroy(arg);
+                return;
+            },
+        };
+        const t = std.Thread.spawn(.{}, struct {
+            fn run(a_ptr: *Arg) void {
+                defer {
+                    const rt = a_ptr.rt;
+                    rt.gpa.free(a_ptr.job_id);
+                    rt.gpa.free(a_ptr.node_id);
+                    rt.gpa.destroy(a_ptr);
+                    rt.exit_worker();
+                }
+                var arena_st = std.heap.ArenaAllocator.init(a_ptr.rt.gpa);
+                defer arena_st.deinit();
+                const arena = arena_st.allocator();
+                const info = a_ptr.rt.fleet_srv.job_status(arena, a_ptr.node_id, a_ptr.job_id) catch return;
+                switch (info.state) {
+                    .succeeded, .failed, .cancelled, .interrupted => {
+                        // Let poll_inflight_jobs collect logs and artifacts before committing terminal event.
+                    },
+                    .lost => {
+                        a_ptr.rt.commit(.{ .job_verified = .{
+                            .job_id = a_ptr.job_id,
+                            .still_running = false,
+                            .exit_code = null,
+                        } }) catch {};
+                    },
+                    else => {
+                        a_ptr.rt.commit(.{ .job_verified = .{
+                            .job_id = a_ptr.job_id,
+                            .still_running = true,
+                        } }) catch {};
+                    },
+                }
+            }
+        }.run, .{arg}) catch {
+            self.gpa.free(arg.job_id);
+            self.gpa.free(arg.node_id);
+            self.gpa.destroy(arg);
+            return;
+        };
+        spawned = true;
+        t.detach();
     }
 
     fn log_cancel_failure(self: *Runtime, job_id: []const u8, node_id: []const u8, err: anyerror) void {
@@ -2301,7 +2596,7 @@ pub const Runtime = struct {
         defer arena_st.deinit();
         const a = arena_st.allocator();
 
-        const Pair = struct { id: []const u8, node_id: []const u8 };
+        const Pair = struct { id: []const u8, node_id: []const u8, state_at_ms: i64 };
         var pairs: std.ArrayList(Pair) = .empty;
         {
             self.state_mu.lockUncancelable(self.io);
@@ -2313,11 +2608,13 @@ pub const Runtime = struct {
                     pairs.append(a, .{
                         .id = a.dupe(u8, j.id) catch continue,
                         .node_id = a.dupe(u8, j.assigned_node.?) catch continue,
+                        .state_at_ms = j.state_at_ms,
                     }) catch continue;
                 }
             }
         }
 
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         for (pairs.items) |pr| {
             const info = self.fleet_srv.job_status(a, pr.node_id, pr.id) catch |err| {
                 self.note_status_failure(a, pr.node_id, pr.id, err);
@@ -2327,11 +2624,7 @@ pub const Runtime = struct {
                 self.meta_mu.lockUncancelable(self.io);
                 if (self.job_meta.getPtr(pr.id)) |jm| {
                     jm.status_failures = 0;
-                    const ca = self.core_state.alloc();
-                    if (info.boot_id) |bid| jm.boot_id = ca.dupe(u8, bid) catch jm.boot_id;
-                    if (info.epoch) |ep| jm.epoch = ep;
-                    if (info.lease_id) |lid| jm.lease_id = ca.dupe(u8, lid) catch jm.lease_id;
-                    jm.held_reason = if (info.held_reason) |hr| (ca.dupe(u8, hr) catch jm.held_reason) else null;
+                    jm.set_runtime_fields(self.gpa, info.boot_id, info.epoch, info.lease_id, info.held_reason);
                 }
                 self.meta_mu.unlock(self.io);
             }
@@ -2362,9 +2655,9 @@ pub const Runtime = struct {
                     };
                     if (self.fleet_srv.fetch_artifact(a, pr.node_id, pr.id, ar.path, self.hub_home.artifacts_path, declared)) |verified| {
                         arts_list.append(a, .{
-                            .path = self.core_state.dupe_str(verified.path) catch ar.path,
+                            .path = verified.path,
                             .size_bytes = verified.size_bytes,
-                            .sha256 = if (verified.sha256) |s| (self.core_state.dupe_str(s) catch s) else null,
+                            .sha256 = verified.sha256,
                         }) catch {};
                     } else |err| {
                         collection_ok = false;
@@ -2381,11 +2674,7 @@ pub const Runtime = struct {
                 {
                     self.meta_mu.lockUncancelable(self.io);
                     if (self.job_meta.getPtr(pr.id)) |jm| {
-                        const a_alloc = self.core_state.alloc();
-                        if (a_alloc.alloc(schema.JobArtifact, arts_list.items.len)) |slice| {
-                            @memcpy(slice, arts_list.items);
-                            jm.artifacts = slice;
-                        } else |_| {}
+                        jm.set_artifacts(self.gpa, arts_list.items);
                         jm.ended_at_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
                     }
                     self.meta_mu.unlock(self.io);
@@ -2405,6 +2694,11 @@ pub const Runtime = struct {
                 } else {
                     self.commit(.{ .job_failed = .{ .job_id = pr.id, .attempt = 1, .err = info.@"error" orelse "failed" } }) catch {};
                 }
+            } else if (now_ms - pr.state_at_ms >= @divFloor(model.job_lease_ms, 2)) {
+                self.commit(.{ .job_verified = .{
+                    .job_id = pr.id,
+                    .still_running = true,
+                } }) catch {};
             }
         }
     }
@@ -2508,47 +2802,57 @@ pub const Runtime = struct {
     }
 
     fn store_telemetry(self: *Runtime, node_id: []const u8, hello: msg.Hello) void {
-        const a = self.core_state.alloc();
         self.meta_mu.lockUncancelable(self.io);
         defer self.meta_mu.unlock(self.io);
 
-        const gop = self.node_tele.getOrPut(self.gpa, node_id) catch return;
-        if (!gop.found_existing) {
-            gop.key_ptr.* = a.dupe(u8, node_id) catch return;
+        const key_dup = self.gpa.dupe(u8, node_id) catch return;
+        const gop = self.node_tele.getOrPut(self.gpa, key_dup) catch {
+            self.gpa.free(key_dup);
+            return;
+        };
+        if (gop.found_existing) {
+            self.gpa.free(key_dup);
+        } else {
+            gop.key_ptr.* = key_dup;
             gop.value_ptr.* = NodeTelemetry{};
         }
         var tel = gop.value_ptr.*;
+        defer gop.value_ptr.* = tel;
+
         if (hello.inventory) |inv| {
-            const tc: []msg.Toolchain = a.alloc(msg.Toolchain, inv.toolchains.len) catch &.{};
+            var inv_arena = tel.inv_arena.promote(self.gpa);
+            _ = inv_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+            const ia = inv_arena.allocator();
+            const tc: []msg.Toolchain = ia.alloc(msg.Toolchain, inv.toolchains.len) catch &.{};
             for (inv.toolchains, 0..) |t, i| {
                 tc[i] = .{
-                    .name = a.dupe(u8, t.name) catch "",
-                    .version = a.dupe(u8, t.version) catch "",
+                    .name = ia.dupe(u8, t.name) catch "",
+                    .version = ia.dupe(u8, t.version) catch "",
                 };
             }
-            const gpus: []msg.Gpu = a.alloc(msg.Gpu, inv.gpus.len) catch &.{};
+            const gpus: []msg.Gpu = ia.alloc(msg.Gpu, inv.gpus.len) catch &.{};
             for (inv.gpus, 0..) |g, i| {
                 gpus[i] = .{
-                    .name = a.dupe(u8, g.name) catch "",
-                    .driver = a.dupe(u8, g.driver) catch "",
+                    .name = ia.dupe(u8, g.name) catch "",
+                    .driver = ia.dupe(u8, g.driver) catch "",
                     .vram_bytes = g.vram_bytes,
                     .util_pct = g.util_pct,
                 };
             }
-            const disks: []msg.Disk = a.alloc(msg.Disk, inv.disks.len) catch &.{};
+            const disks: []msg.Disk = ia.alloc(msg.Disk, inv.disks.len) catch &.{};
             for (inv.disks, 0..) |d, i| {
                 disks[i] = .{
-                    .mount = a.dupe(u8, d.mount) catch "",
+                    .mount = ia.dupe(u8, d.mount) catch "",
                     .size_bytes = d.size_bytes,
                     .free_bytes = d.free_bytes,
                 };
             }
             tel.inventory = .{
-                .hostname = a.dupe(u8, inv.hostname) catch "",
-                .os = a.dupe(u8, inv.os) catch "",
-                .os_version = a.dupe(u8, inv.os_version) catch "",
-                .arch = a.dupe(u8, inv.arch) catch "",
-                .cpu_model = a.dupe(u8, inv.cpu_model) catch "",
+                .hostname = ia.dupe(u8, inv.hostname) catch "",
+                .os = ia.dupe(u8, inv.os) catch "",
+                .os_version = ia.dupe(u8, inv.os_version) catch "",
+                .arch = ia.dupe(u8, inv.arch) catch "",
+                .cpu_model = ia.dupe(u8, inv.cpu_model) catch "",
                 .cpu_count = inv.cpu_count,
                 .ram_bytes = inv.ram_bytes,
                 .gpus = gpus,
@@ -2556,6 +2860,7 @@ pub const Runtime = struct {
                 .toolchains = tc,
                 .collected_at_ms = inv.collected_at_ms,
             };
+            tel.inv_arena = inv_arena.state;
         }
         if (hello.sample) |smp| {
             tel.free_dynamic(self.gpa);
@@ -2593,16 +2898,32 @@ pub const Runtime = struct {
                 } else |_| {}
             }
         }
-        if (hello.boot_id.len > 0) tel.boot_id = a.dupe(u8, hello.boot_id) catch tel.boot_id;
-        tel.quarantined = if (hello.quarantined) |q| (a.dupe(u8, q) catch tel.quarantined) else null;
+        var dyn = tel.dyn_arena.promote(self.gpa);
+        const prev_boot_len = tel.boot_id.len;
+        var prev_boot_buf: [128]u8 = undefined;
+        if (hello.boot_id.len == 0 and prev_boot_len > 0 and prev_boot_len <= prev_boot_buf.len) {
+            @memcpy(prev_boot_buf[0..prev_boot_len], tel.boot_id);
+        }
+        _ = dyn.reset(.{ .retain_with_limit = 64 * 1024 });
+        const da = dyn.allocator();
+        if (hello.boot_id.len > 0) {
+            tel.boot_id = da.dupe(u8, hello.boot_id) catch "";
+        } else if (prev_boot_len > 0 and prev_boot_len <= prev_boot_buf.len) {
+            tel.boot_id = da.dupe(u8, prev_boot_buf[0..prev_boot_len]) catch "";
+        } else {
+            tel.boot_id = "";
+        }
+        tel.quarantined = if (hello.quarantined) |q| (da.dupe(u8, q) catch null) else null;
+        tel.last_error = null;
+        tel.pending_update = null;
         tel.presence = .{
             .state = hello.presence.state,
             .idle_secs = hello.presence.idle_secs,
             .locked = hello.presence.locked,
-            .source = a.dupe(u8, hello.presence.source) catch "",
+            .source = da.dupe(u8, hello.presence.source) catch "",
             .sampled_at_ms = hello.presence.sampled_at_ms,
         };
-        gop.value_ptr.* = tel;
+        tel.dyn_arena = dyn.state;
     }
 
     pub fn resolve_node_id(self: *Runtime, arena: std.mem.Allocator, id_or_name: []const u8) ?[]const u8 {
@@ -2743,11 +3064,7 @@ pub const Runtime = struct {
             } else |_| break :blk self.hub_home.config.hub_name;
         } else self.hub_home.config.hub_name;
         const lan_ip = resolve_hub_lan_ip(arena, self.io, self.hub_home.config.advertise_addrs, self.proxy_listen);
-        const raw_ports = listening_ports.collect(arena, self.io, 48);
-        const hub_ports = try arena.alloc(schema.ListeningPort, raw_ports.len);
-        for (raw_ports, 0..) |p, i| {
-            hub_ports[i] = .{ .port = p.port, .bind = p.bind, .process = p.process };
-        }
+        const hub_ports = try self.collect_hub_listening_ports(arena);
         return .{
             .name = try arena.dupe(u8, name),
             .version = version.version,
@@ -2759,6 +3076,53 @@ pub const Runtime = struct {
             .job_artifact_max_bytes = limits.artifact_max_bytes,
             .pools = try self.view_pools(arena),
         };
+    }
+
+    fn collect_hub_listening_ports(self: *Runtime, arena: std.mem.Allocator) ![]schema.ListeningPort {
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            if (self.cached_ports_at_ms > 0 and now_ms - self.cached_ports_at_ms < 3_000) {
+                const out = try arena.alloc(schema.ListeningPort, self.cached_ports.len);
+                for (self.cached_ports, 0..) |p, i| {
+                    out[i] = .{
+                        .port = p.port,
+                        .bind = try arena.dupe(u8, p.bind),
+                        .process = try arena.dupe(u8, p.process),
+                    };
+                }
+                return out;
+            }
+        }
+        const raw_ports = listening_ports.collect(arena, self.io, 48);
+        const out = try arena.alloc(schema.ListeningPort, raw_ports.len);
+        for (raw_ports, 0..) |p, i| {
+            out[i] = .{ .port = p.port, .bind = p.bind, .process = p.process };
+        }
+        {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            var pa = self.cached_ports_arena.promote(self.gpa);
+            _ = pa.reset(.{ .retain_with_limit = 16 * 1024 });
+            const ca = pa.allocator();
+            if (ca.alloc(schema.ListeningPort, raw_ports.len)) |cached| {
+                for (raw_ports, 0..) |p, i| {
+                    cached[i] = .{
+                        .port = p.port,
+                        .bind = ca.dupe(u8, p.bind) catch "",
+                        .process = ca.dupe(u8, p.process) catch "",
+                    };
+                }
+                self.cached_ports = cached;
+                self.cached_ports_at_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            } else |_| {
+                self.cached_ports = &.{};
+                self.cached_ports_at_ms = 0;
+            }
+            self.cached_ports_arena = pa.state;
+        }
+        return out;
     }
 
     /// The HTTP server hands its pool gauges to hub info through this; detach (null) before freeing them.
@@ -2889,7 +3253,17 @@ pub const Runtime = struct {
                     .path = try arena.dupe(u8, e.value_ptr.path),
                 });
             }
-            try ev_list.appendSlice(arena, self.hub_events.items);
+            for (self.hub_events.items) |ev| {
+                try ev_list.append(arena, .{
+                    .seq = ev.seq,
+                    .at_ms = ev.at_ms,
+                    .kind = ev.kind,
+                    .source = try arena.dupe(u8, ev.source),
+                    .target = if (ev.target) |t| try arena.dupe(u8, t) else null,
+                    .text = try arena.dupe(u8, ev.text),
+                    .level = ev.level,
+                });
+            }
             q_list = try quotas_to_schema(arena, self.cached_quotas, self.local_tok_per_sec_x10.load(.acquire));
         }
 
@@ -2937,7 +3311,7 @@ pub const Runtime = struct {
         const hub_host = hub_info.lan_ip orelse "127.0.0.1";
         for (hub_info.listening_ports) |lp| {
             if (is_port_covered(prevs, null, lp.port)) continue;
-            const host = if (listening_ports.is_non_loopback_host(lp.bind)) lp.bind else hub_host;
+            const host = if (is_wildcard_bind(lp.bind)) hub_host else lp.bind;
             const scheme: []const u8 = if (lp.port == 443 or lp.port == 8443) "https" else "http";
             const url = try std.fmt.allocPrint(arena, "{s}://{s}:{d}/", .{ scheme, host, lp.port });
             try discovered.append(arena, .{
@@ -2957,7 +3331,7 @@ pub const Runtime = struct {
             const node_host = smp.lan_ip orelse if (n.inventory) |inv| inv.hostname else n.name;
             for (smp.listening_ports) |lp| {
                 if (is_port_covered(prevs, n.id, lp.port)) continue;
-                const host = if (listening_ports.is_non_loopback_host(lp.bind)) lp.bind else node_host;
+                const host = if (is_wildcard_bind(lp.bind)) node_host else lp.bind;
                 const scheme: []const u8 = if (lp.port == 443 or lp.port == 8443) "https" else "http";
                 const url = try std.fmt.allocPrint(arena, "{s}://{s}:{d}/", .{ scheme, host, lp.port });
                 try discovered.append(arena, .{
@@ -3003,10 +3377,6 @@ pub const Runtime = struct {
     }
 
     fn node_to_schema_unlocked(self: *Runtime, arena: std.mem.Allocator, n: state.NodeRecord) !schema.Node {
-        self.meta_mu.lockUncancelable(self.io);
-        const tel = self.node_tele.get(n.id);
-        self.meta_mu.unlock(self.io);
-
         var inv_s: ?schema.Inventory = null;
         var smp_s: ?schema.Sample = null;
         var pres_s: schema.Presence = .{
@@ -3016,68 +3386,79 @@ pub const Runtime = struct {
                 .unknown => .unknown,
             },
         };
+        var boot_id: []const u8 = "";
+        var quarantined: ?[]const u8 = null;
 
-        if (tel) |t| {
-            if (t.inventory) |inv| {
-                const tcs = try arena.alloc(schema.Toolchain, inv.toolchains.len);
-                for (inv.toolchains, 0..) |tc, i| tcs[i] = .{ .name = tc.name, .version = tc.version };
-                const gpus = try arena.alloc(schema.Gpu, inv.gpus.len);
-                for (inv.gpus, 0..) |g, i| gpus[i] = .{
-                    .name = g.name,
-                    .driver = g.driver,
-                    .vram_bytes = g.vram_bytes,
-                    .util_pct = g.util_pct,
-                };
-                const disks = try arena.alloc(schema.Disk, inv.disks.len);
-                for (inv.disks, 0..) |d, i| disks[i] = .{
-                    .mount = d.mount,
-                    .size_bytes = d.size_bytes,
-                    .free_bytes = d.free_bytes,
-                };
-                inv_s = .{
-                    .hostname = inv.hostname,
-                    .os = inv.os,
-                    .os_version = inv.os_version,
-                    .arch = inv.arch,
-                    .cpu_model = inv.cpu_model,
-                    .cpu_count = inv.cpu_count,
-                    .ram_bytes = inv.ram_bytes,
-                    .gpus = gpus,
-                    .disks = disks,
-                    .toolchains = tcs,
-                    .collected_at_ms = .{ .ms = inv.collected_at_ms },
-                };
-            }
-            if (t.sample) |smp| {
-                const lports = try arena.alloc(schema.ListeningPort, t.listening_ports.len);
-                for (t.listening_ports, 0..) |lp, i| {
-                    lports[i] = .{
-                        .port = lp.port,
-                        .bind = try arena.dupe(u8, lp.bind),
-                        .process = try arena.dupe(u8, lp.process),
+        {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            if (self.node_tele.get(n.id)) |t| {
+                boot_id = try arena.dupe(u8, t.boot_id);
+                quarantined = if (t.quarantined) |q| try arena.dupe(u8, q) else null;
+                if (t.inventory) |inv| {
+                    const tcs = try arena.alloc(schema.Toolchain, inv.toolchains.len);
+                    for (inv.toolchains, 0..) |tc, i| tcs[i] = .{
+                        .name = try arena.dupe(u8, tc.name),
+                        .version = try arena.dupe(u8, tc.version),
+                    };
+                    const gpus = try arena.alloc(schema.Gpu, inv.gpus.len);
+                    for (inv.gpus, 0..) |g, i| gpus[i] = .{
+                        .name = try arena.dupe(u8, g.name),
+                        .driver = try arena.dupe(u8, g.driver),
+                        .vram_bytes = g.vram_bytes,
+                        .util_pct = g.util_pct,
+                    };
+                    const disks = try arena.alloc(schema.Disk, inv.disks.len);
+                    for (inv.disks, 0..) |d, i| disks[i] = .{
+                        .mount = try arena.dupe(u8, d.mount),
+                        .size_bytes = d.size_bytes,
+                        .free_bytes = d.free_bytes,
+                    };
+                    inv_s = .{
+                        .hostname = try arena.dupe(u8, inv.hostname),
+                        .os = try arena.dupe(u8, inv.os),
+                        .os_version = try arena.dupe(u8, inv.os_version),
+                        .arch = try arena.dupe(u8, inv.arch),
+                        .cpu_model = try arena.dupe(u8, inv.cpu_model),
+                        .cpu_count = inv.cpu_count,
+                        .ram_bytes = inv.ram_bytes,
+                        .gpus = gpus,
+                        .disks = disks,
+                        .toolchains = tcs,
+                        .collected_at_ms = .{ .ms = inv.collected_at_ms },
                     };
                 }
-                smp_s = .{
-                    .sampled_at_ms = .{ .ms = smp.sampled_at_ms },
-                    .cpu_pct = smp.cpu_pct,
-                    .load1 = smp.load1,
-                    .mem_avail_bytes = smp.mem_avail_bytes,
-                    .swap_used_bytes = smp.swap_used_bytes,
-                    .lan_ip = if (t.lan_ip) |ip| try arena.dupe(u8, ip) else null,
-                    .listening_ports = lports,
+                if (t.sample) |smp| {
+                    const lports = try arena.alloc(schema.ListeningPort, t.listening_ports.len);
+                    for (t.listening_ports, 0..) |lp, i| {
+                        lports[i] = .{
+                            .port = lp.port,
+                            .bind = try arena.dupe(u8, lp.bind),
+                            .process = try arena.dupe(u8, lp.process),
+                        };
+                    }
+                    smp_s = .{
+                        .sampled_at_ms = .{ .ms = smp.sampled_at_ms },
+                        .cpu_pct = smp.cpu_pct,
+                        .load1 = smp.load1,
+                        .mem_avail_bytes = smp.mem_avail_bytes,
+                        .swap_used_bytes = smp.swap_used_bytes,
+                        .lan_ip = if (t.lan_ip) |ip| try arena.dupe(u8, ip) else null,
+                        .listening_ports = lports,
+                    };
+                }
+                pres_s = .{
+                    .state = switch (t.presence.state) {
+                        .present => .present,
+                        .away => .away,
+                        .unknown => .unknown,
+                    },
+                    .idle_secs = t.presence.idle_secs,
+                    .locked = t.presence.locked,
+                    .source = try arena.dupe(u8, t.presence.source),
+                    .sampled_at_ms = if (t.presence.sampled_at_ms) |m| .{ .ms = m } else null,
                 };
             }
-            pres_s = .{
-                .state = switch (t.presence.state) {
-                    .present => .present,
-                    .away => .away,
-                    .unknown => .unknown,
-                },
-                .idle_secs = t.presence.idle_secs,
-                .locked = t.presence.locked,
-                .source = t.presence.source,
-                .sampled_at_ms = if (t.presence.sampled_at_ms) |m| .{ .ms = m } else null,
-            };
         }
 
         return .{
@@ -3086,8 +3467,8 @@ pub const Runtime = struct {
             .online = n.online,
             .last_seen_ms = .{ .ms = n.last_seen_ms },
             .node_version = try arena.dupe(u8, n.version),
-            .boot_id = if (tel) |t| try arena.dupe(u8, t.boot_id) else "",
-            .quarantined = if (tel) |t| (if (t.quarantined) |q| try arena.dupe(u8, q) else null) else null,
+            .boot_id = boot_id,
+            .quarantined = quarantined,
             .inventory = inv_s,
             .sample = smp_s,
             .presence = pres_s,
@@ -3100,22 +3481,58 @@ pub const Runtime = struct {
     }
 
     fn job_to_schema_unlocked(self: *Runtime, arena: std.mem.Allocator, j: state.JobRecord) !schema.Job {
-        self.meta_mu.lockUncancelable(self.io);
-        const jm = self.job_meta.get(j.id);
-        self.meta_mu.unlock(self.io);
-
-        const target: schema.JobTarget = if (jm) |m|
-            m.target
-        else if (j.target_node) |nid|
+        var target: schema.JobTarget = if (j.target_node) |nid|
             .{ .node = .{ .node_id = try arena.dupe(u8, nid) } }
         else
             .{ .arch = .{ .arch = try arena.dupe(u8, j.target_arch orelse "x86_64") } };
+        var argv_out: []const []const u8 = &.{};
+        var approval_id: ?[]const u8 = null;
+        var started_at_ms: ?schema.TimeMs = null;
+        var ended_at_ms: ?schema.TimeMs = null;
+        var held_reason: ?[]const u8 = null;
+        var log_bytes: u64 = 0;
+        var cwd: ?[]const u8 = null;
+        var arts_out: []schema.JobArtifact = &.{};
+        var boot_id: ?[]const u8 = null;
+        var epoch: ?u64 = null;
+        var lease_id: ?[]const u8 = null;
+
+        {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            if (self.job_meta.get(j.id)) |m| {
+                target = switch (m.target) {
+                    .node => |nd| .{ .node = .{ .node_id = try arena.dupe(u8, nd.node_id) } },
+                    .arch => |ar| .{ .arch = .{ .arch = try arena.dupe(u8, ar.arch) } },
+                    .unknown => .{ .unknown = .{} },
+                };
+                argv_out = dupe_str_slice(arena, m.argv);
+                approval_id = if (m.approval_id) |aid| try arena.dupe(u8, aid) else null;
+                started_at_ms = if (m.started_at_ms) |s| .{ .ms = s } else null;
+                ended_at_ms = if (m.ended_at_ms) |e| .{ .ms = e } else null;
+                held_reason = if (m.held_reason) |h| try arena.dupe(u8, h) else null;
+                log_bytes = m.log_bytes;
+                cwd = if (m.cwd) |c| try arena.dupe(u8, c) else null;
+                const copy_arts = try arena.alloc(schema.JobArtifact, m.artifacts.len);
+                for (m.artifacts, 0..) |ar, i| {
+                    copy_arts[i] = .{
+                        .path = try arena.dupe(u8, ar.path),
+                        .size_bytes = ar.size_bytes,
+                        .sha256 = if (ar.sha256) |sh| try arena.dupe(u8, sh) else null,
+                    };
+                }
+                arts_out = copy_arts;
+                boot_id = if (m.boot_id) |b| try arena.dupe(u8, b) else null;
+                epoch = m.epoch;
+                lease_id = if (m.lease_id) |l| try arena.dupe(u8, l) else null;
+            }
+        }
 
         return .{
             .id = try arena.dupe(u8, j.id),
             .node_id = if (j.assigned_node) |an| try arena.dupe(u8, an) else null,
             .target = target,
-            .argv = if (jm) |m| dupe_str_slice(arena, m.argv) else &.{},
+            .argv = argv_out,
             .state = switch (j.state) {
                 .queued => .queued,
                 .submitting => .submitting,
@@ -3137,19 +3554,19 @@ pub const Runtime = struct {
                 .idle => .idle,
                 .kill => .kill,
             },
-            .approval_id = if (jm) |m| m.approval_id else null,
+            .approval_id = approval_id,
             .queued_at_ms = .{ .ms = j.queued_at_ms },
-            .started_at_ms = if (jm) |m| (if (m.started_at_ms) |s| .{ .ms = s } else null) else null,
-            .ended_at_ms = if (jm) |m| (if (m.ended_at_ms) |e| .{ .ms = e } else null) else null,
+            .started_at_ms = started_at_ms,
+            .ended_at_ms = ended_at_ms,
             .exit_code = j.exit_code,
             .@"error" = if (j.err) |e| try arena.dupe(u8, e) else null,
-            .held_reason = if (jm) |m| m.held_reason else null,
-            .log_bytes = if (jm) |m| m.log_bytes else 0,
-            .cwd = if (jm) |m| m.cwd else null,
-            .artifacts = if (jm) |m| m.artifacts else &.{},
-            .boot_id = if (jm) |m| m.boot_id else null,
-            .epoch = if (jm) |m| m.epoch else null,
-            .lease_id = if (jm) |m| m.lease_id else null,
+            .held_reason = held_reason,
+            .log_bytes = log_bytes,
+            .cwd = cwd,
+            .artifacts = arts_out,
+            .boot_id = boot_id,
+            .epoch = epoch,
+            .lease_id = lease_id,
         };
     }
 
@@ -3254,6 +3671,7 @@ pub const Runtime = struct {
         remove_sleeve,
         run_job,
         git_push,
+        start_preview,
     };
 
     pub fn gate_d9(
@@ -3284,7 +3702,8 @@ pub const Runtime = struct {
         if (action == .spawn_sleeve) {
             self.meta_mu.lockUncancelable(self.io);
             defer self.meta_mu.unlock(self.io);
-            if (self.d9_turn_id != cur_turn) {
+            if (self.d9_turn_g != cur_g or self.d9_turn_id != cur_turn) {
+                self.d9_turn_g = cur_g;
                 self.d9_turn_id = cur_turn;
                 self.d9_turn_spawns = 0;
             }
@@ -3300,6 +3719,7 @@ pub const Runtime = struct {
             .remove_sleeve => "Envoy remove sleeve (D9)",
             .run_job => "Envoy run job (D9)",
             .git_push => "Envoy git push (D9)",
+            .start_preview => "Envoy start command preview (D9)",
         };
         const wait_secs = std.math.clamp(self.hub_home.config.d9_approval_timeout_secs, 1, 600);
         try self.commit(.{ .approval_requested = .{
@@ -3927,9 +4347,18 @@ fn sleeve_to_schema(arena: std.mem.Allocator, sl: state.SleeveState, live: Runti
 }
 
 fn approval_to_schema(arena: std.mem.Allocator, ar: state.ApprovalRecord) !schema.Approval {
-    const opts = try arena.alloc(schema.Decision, 2);
-    opts[0] = .allow_once;
-    opts[1] = .deny;
+    const opts = if (ar.kind == .tool) blk: {
+        const s = try arena.alloc(schema.Decision, 3);
+        s[0] = .allow_once;
+        s[1] = .allow_session;
+        s[2] = .deny;
+        break :blk s;
+    } else blk: {
+        const s = try arena.alloc(schema.Decision, 2);
+        s[0] = .allow_once;
+        s[1] = .deny;
+        break :blk s;
+    };
     return .{
         .id = try arena.dupe(u8, ar.id),
         .sleeve_id = try arena.dupe(u8, ar.sleeve_id),
@@ -3988,6 +4417,32 @@ fn resolve_hub_lan_ip(
         if (listening_ports.is_non_loopback_host(h)) return arena.dupe(u8, h) catch null;
     }
     return listening_ports.primary_lan_ip(arena, io);
+}
+
+fn normalize_connect_url(arena: std.mem.Allocator, listen_addr: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, listen_addr, "0.0.0.0:")) {
+        return std.fmt.allocPrint(arena, "http://127.0.0.1:{s}", .{listen_addr["0.0.0.0:".len..]});
+    }
+    if (std.mem.eql(u8, listen_addr, "0.0.0.0")) {
+        return "http://127.0.0.1";
+    }
+    if (std.mem.startsWith(u8, listen_addr, "[::]:")) {
+        return std.fmt.allocPrint(arena, "http://[::1]:{s}", .{listen_addr["[::]:".len..]});
+    }
+    if (std.mem.eql(u8, listen_addr, "[::]") or std.mem.eql(u8, listen_addr, "::")) {
+        return "http://[::1]";
+    }
+    if (std.mem.startsWith(u8, listen_addr, ":::")) {
+        return std.fmt.allocPrint(arena, "http://[::1]:{s}", .{listen_addr[":::".len..]});
+    }
+    return std.fmt.allocPrint(arena, "http://{s}", .{listen_addr});
+}
+
+fn is_wildcard_bind(bind: []const u8) bool {
+    return bind.len == 0 or
+        std.mem.eql(u8, bind, "0.0.0.0") or
+        std.mem.eql(u8, bind, "::") or
+        std.mem.eql(u8, bind, "*");
 }
 
 fn is_port_covered(previews: []const schema.Preview, node_id: ?[]const u8, port: u32) bool {

@@ -10,6 +10,30 @@ pub const Error = error{
     InvalidArtifactPath,
 };
 
+pub fn is_safe_id(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
+    for (s) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn is_valid_rel_path(rel: []const u8) bool {
+    if (rel.len == 0 or std.fs.path.isAbsolute(rel) or rel[0] == '/' or rel[0] == '\\') return false;
+    for (rel) |c| {
+        if (c == 0 or c == '\\') return false;
+    }
+    var it = std.mem.splitScalar(u8, rel, '/');
+    var count: usize = 0;
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        count += 1;
+    }
+    return count > 0;
+}
+
 /// Receives one artifact piece by piece into a temporary file beside its destination,
 /// hashing as it goes, and renames it into place only after size and digest match.
 /// It does no network work, so an event loop can drive it as pieces arrive.
@@ -34,9 +58,7 @@ pub const Sink = struct {
         cap: u64,
     ) !Sink {
         if (declared > cap) return error.ArtifactTooLarge;
-        if (rel_path.len == 0 or std.fs.path.isAbsolute(rel_path) or
-            std.mem.findPos(u8, rel_path, 0, "..") != null)
-        {
+        if (!is_safe_id(job_id) or !is_valid_rel_path(rel_path)) {
             return error.InvalidArtifactPath;
         }
         const job_dir = try std.fs.path.join(arena, &.{ artifacts_root, job_id });
@@ -80,7 +102,7 @@ pub const Sink = struct {
             hex[i * 2] = chars[b >> 4];
             hex[i * 2 + 1] = chars[b & 0x0f];
         }
-        if (expected_sha.len == 64 and !std.mem.eql(u8, &hex, expected_sha)) {
+        if (expected_sha.len != 64 or !std.mem.eql(u8, &hex, expected_sha)) {
             return error.ChecksumMismatch;
         }
         try std.Io.Dir.rename(std.Io.Dir.cwd(), self.tmp_path, std.Io.Dir.cwd(), self.dest_path, self.io);

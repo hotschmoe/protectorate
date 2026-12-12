@@ -10,7 +10,7 @@ This directory is your own workspace. Never edit a worked-on repository directly
 ## The `protectorate` CLI
 
 Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated with your
-`PROTECTORATE_TOKEN`). `--json` prints the API's answer; `protectorate --help` lists every command.
+`PROTECTORATE_TOKEN`). `--json` (placed anywhere before `--`) prints the API's answer; `protectorate --help` lists every command.
 
 | Command | What it does |
 |---|---|
@@ -28,12 +28,12 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 | `sleeve resleeve <s> --harness H [--provider P] [--model M] [--effort E]` | move a sleeve to another harness/model/effort and write a handoff brief |
 | `sleeve push <s> [--remote R] [--branch B] [--force]` | push a sleeve's branch (D9-gated in vendor-agent turns) |
 | `node list` / `node show <n>` | fleet machines: online, presence (jobs wait while someone is at one), load, inventory |
-| `job run --node N\|--arch A [--wait] [--cwd DIR] [--artifact PATH]... [--timeout S] [--even-if-present] [--on-present idle\|kill] [--maintenance] -- <argv...>` | run a command on a node; `--wait` polls until terminal (retrying transient hub errors up to ~60 s, exit 6 on timeout) and returns exit code (3 interrupted, 5 lost, 1 cancelled/failed without code); fetch output with `job logs <j>` |
+| `job run --node N\|--arch A [--wait] [--logs] [--cwd DIR] [--artifact PATH]... [--timeout S] [--even-if-present] [--on-present idle\|kill] [--maintenance] -- <argv...>` | run a command on a node; `--wait` polls until terminal (retrying transient hub errors up to ~60 s, exit 6 on timeout) and returns exit code (3 interrupted, 5 lost, 1 cancelled/failed without code); `--logs` waits and prints the job output log; or fetch output later with `job logs <j>` |
 | `job list [--node N] [--limit K]`, `job get\|show <j>`, `job logs\|log <j> [--offset N] [--limit N]`, `job cancel <j>` | inspect job state, output logs, or cancel |
 | `job artifact <j> <path> [--out FILE]` | fetch a job artifact (SHA-256 verified by the hub) |
 | `preview list` / `preview stop <name>` | list active managed previews and discovered fleet listening ports, or stop a managed preview |
-| `preview start <name> (--dir DIR \| -- <cmd...>) [--port N] [--https] [--coop] [--sleeve S]` | start a hub-managed LAN preview (auto-allocates an open port, optional HTTPS for WebGPU and COOP/COEP for WASM threads, survives sleeve restarts) |
-| `preview register <name> (--url URL \| --port N [--host H] [--https]) [--node N] [--sleeve S]` | register an externally served project URL so it appears in the GUI and `preview list` |
+| `preview start <name> (--dir DIR \| -- <cmd...>) [--port N] [--https] [--coop] [--sleeve S]` | start a hub-managed LAN preview (auto-allocates an open port, optional HTTPS for WebGPU and COOP/COEP for WASM threads, survives sleeve restarts; `--dir` static previews are available to sleeves, while `-- <cmd...>` dynamic previews require Envoy/owner scope) |
+| `preview register <name> (--url URL \| --port N [--host H] [--https]) [--node N] [--sleeve S]` | register an externally served project URL so it appears in the GUI and `preview list` (available to sleeves, Envoy, and owner) |
 | `quota [list]`, `event list [--from SEQ] [--limit N]`, `hub info`, `doctor [--refresh]` | quota readings, event log, hub status and health |
 | `history search <words> [--sleeve S] [--harness H] [--session ID] [--role R] [--since T] [--until T] [--limit N] [--mode all\|any\|phrase]` | keyword search over past sessions; each hit names its doc |
 | `history read --doc N` / `history read <session> [--from T] [--to T] [--after DOC]` | read a hit's full text or a session's turns |
@@ -98,9 +98,7 @@ Reference guides are embedded in `protectorate` and materialized at `$PROTECTORA
   to Envoy during that same turn, the redundant settle report is suppressed automatically. Likewise,
   child sleeves that mail their parent do not trigger a duplicate `[child report]`. Do not send
   acknowledgment-only messages back and forth with sleeves.
-- **Managed LAN previews:** Tell web/game sleeves to serve via `protectorate preview start` (never
-  ad-hoc background servers inside bwrap or Docker escapes). Use `protectorate preview list` to
-  answer "what is being served?" across the hub and fleet nodes.
+- **Managed LAN previews:** Tell web/game sleeves to serve static builds via `protectorate preview start <name> --dir <dir>` or register an external server with `protectorate preview register` (never ad-hoc background servers inside bwrap or Docker escapes). Dynamic command previews (`protectorate preview start <name> -- <cmd...>`) run on the hub outside bwrap and require Envoy or owner scope. Use `protectorate preview list` to answer "what is being served?" across the hub and fleet nodes.
 - A node job that changes a machine (updates, installs, reboots) is `job run --maintenance`; it
   always waits for owner approval in D9 turns.
 - When you finish a request (or process a settle report), reply with a short summary: what was

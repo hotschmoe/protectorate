@@ -72,6 +72,7 @@ const busy_response = std.fmt.comptimePrint(
 const json_type = "application/json";
 const text_type = "text/plain";
 const unauthorized_body = "{\"error\":{\"code\":\"unauthenticated\",\"message\":\"unauthorized\"}}";
+const forbidden_body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"forbidden\"}}";
 const asset_missing_body = "{\"error\":{\"code\":\"not_found\",\"message\":\"client asset not found\"}}";
 const api_missing_body = "{\"error\":{\"code\":\"not_found\",\"message\":\"not found\"}}";
 const dispatch_failed_body = "{\"error\":{\"code\":\"internal\",\"message\":\"dispatch failed\"}}";
@@ -1131,7 +1132,7 @@ pub const HttpServer = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const done: Done = if (self.stopping.load(.acquire)) .failed else switch (job.kind) {
-            .rpc, .rpc_long => self.run_rpc(slot),
+            .rpc, .rpc_long => self.run_rpc(slot, arena),
             .events => self.run_events(slot, arena),
             .snapshot => self.build_events(arena) catch .failed,
             .client => self.run_client(slot, arena),
@@ -1151,13 +1152,13 @@ pub const HttpServer = struct {
         return .{ .reply = .{ .status = status, .content_type = content_type, .body = body, .owned = false } };
     }
 
-    fn principal_of(self: *HttpServer, slot: *const Slot) ?home.Principal {
+    fn principal_of(self: *HttpServer, slot: *const Slot, arena: std.mem.Allocator) ?home.Principal {
         const token = token_of(slot) orelse return null;
-        return self.rt.hub_home.authorize(token);
+        return self.rt.hub_home.authorize(arena, token);
     }
 
-    fn run_rpc(self: *HttpServer, slot: *Slot) Done {
-        const principal = self.principal_of(slot);
+    fn run_rpc(self: *HttpServer, slot: *Slot, arena: std.mem.Allocator) Done {
+        const principal = self.principal_of(slot, arena);
         const name = slot.path["/api/".len..];
         const result = api_dispatch.dispatch(self.rt, principal, name, slot.body[0..slot.body_len]) catch
             return canned(500, json_type, dispatch_failed_body);
@@ -1165,7 +1166,11 @@ pub const HttpServer = struct {
     }
 
     fn run_events(self: *HttpServer, slot: *Slot, arena: std.mem.Allocator) Done {
-        if (self.principal_of(slot) == null) return canned(401, json_type, unauthorized_body);
+        const p = self.principal_of(slot, arena) orelse return canned(401, json_type, unauthorized_body);
+        switch (p) {
+            .owner, .device => {},
+            .sleeve, .envoy => return canned(403, json_type, forbidden_body),
+        }
         if (slot.req.websocket_key() == null) return canned(400, text_type, "upgrade required");
         if (slot.req.origin) |origin| {
             if (slot.req.duplicate_origin_or_host or !origin_matches_host(origin, slot.req.host)) return canned(403, text_type, "forbidden");
@@ -1185,7 +1190,6 @@ pub const HttpServer = struct {
     }
 
     fn run_client(self: *HttpServer, slot: *Slot, arena: std.mem.Allocator) Done {
-        if (self.principal_of(slot) == null) return canned(401, json_type, unauthorized_body);
         if (std.mem.eql(u8, slot.path, "/api/preview-ca.crt")) {
             const ca_path = (self.rt.previews.ca_cert_path(arena) catch null) orelse return canned(404, json_type, asset_missing_body);
             const file = std.Io.Dir.cwd().openFile(self.io, ca_path, .{}) catch return canned(404, json_type, asset_missing_body);
@@ -1195,6 +1199,7 @@ pub const HttpServer = struct {
             };
             return .{ .file = .{ .file = file, .size = st.size, .content_type = "application/x-x509-ca-cert" } };
         }
+        if (self.principal_of(slot, arena) == null) return canned(401, json_type, unauthorized_body);
         const name = slot.path["/api/client/".len..];
         const asset_path = (self.rt.resolve_client_asset_path(arena, name) catch null) orelse return canned(404, json_type, asset_missing_body);
         const file = std.Io.Dir.cwd().openFile(self.io, asset_path, .{}) catch return canned(404, json_type, asset_missing_body);
@@ -1577,10 +1582,24 @@ fn ip_matches_any(peer: std.Io.net.IpAddress, allowed: []const std.Io.net.IpAddr
 }
 
 fn parse_host_port(raw: []const u8, def_port: u16) struct { host: []const u8, port: u16 } {
-    if (std.mem.findScalarLast(u8, raw, ':')) |colon| {
-        if (std.fmt.parseInt(u16, raw[colon + 1 ..], 10)) |p| {
-            return .{ .host = raw[0..colon], .port = p };
-        } else |_| {}
+    if (raw.len > 0 and raw[0] == '[') {
+        if (std.mem.findScalar(u8, raw, ']')) |close| {
+            const host = raw[1..close];
+            if (close + 1 < raw.len and raw[close + 1] == ':') {
+                if (std.fmt.parseInt(u16, raw[close + 2 ..], 10)) |p| {
+                    return .{ .host = host, .port = p };
+                } else |_| {}
+            }
+            return .{ .host = host, .port = def_port };
+        }
+    }
+    if (std.mem.findScalar(u8, raw, ':')) |first_colon| {
+        const last_colon = std.mem.findScalarLast(u8, raw, ':').?;
+        if (first_colon == last_colon) {
+            if (std.fmt.parseInt(u16, raw[last_colon + 1 ..], 10)) |p| {
+                return .{ .host = raw[0..last_colon], .port = p };
+            } else |_| {}
+        }
     }
     return .{ .host = raw, .port = def_port };
 }
