@@ -251,6 +251,7 @@ fn apply_event(
                     .code = "prompt_rejected",
                     .text = try st.dupe_opt(e.detail) orelse "prompt rejected",
                 } });
+                try maybe_deliver_next(gpa, st, sl, now, intents);
             }
         },
         .turn_started => |e| {
@@ -266,8 +267,8 @@ fn apply_event(
             inc.mailed_parent_in_turn = false;
             inc.mailed_envoy_in_turn = false;
             inc.turn_is_agent_mail = e.from_agent_mail or switch (inc.delivered_kind orelse .prompt) {
-                .mail, .agent_mail => true,
-                .prompt, .system, .report => false,
+                .agent_mail => true,
+                .mail, .prompt, .system, .report => false,
             };
             if (sl.role == .envoy) {
                 sl.d9 = inc.turn_is_agent_mail;
@@ -306,6 +307,10 @@ fn apply_event(
             if (inc.g != e.g) return false;
             inc.context_tokens = e.tokens_after;
             inc.last_event_ms = now;
+            if (inc.activity == .compacting) {
+                inc.activity = .idle;
+                try maybe_deliver_next(gpa, st, sl, now, intents);
+            }
         },
         .interrupted => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
@@ -362,14 +367,13 @@ fn apply_event(
                     } });
                 }
             }
-            if (e.quota_handoff == null) {
+            const will_compact = blk: {
+                if (exiting_after_interrupt or e.quota_handoff != null) break :blk false;
                 const compact_envoy = sl.role == .envoy and e.context_tokens >= model.envoy_context_ceiling;
                 const native_compact = inc.harness == .claude or inc.harness == .pi_local or inc.harness == .pi_vendor;
                 const compact_sleeve = sl.role != .envoy and native_compact and e.context_tokens >= model.sleeve_context_ceiling;
-                if (compact_envoy or compact_sleeve) {
-                    try intents.append(gpa, .{ .compact_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
-                }
-            }
+                break :blk compact_envoy or compact_sleeve;
+            };
             if (sl.budget_limit) |lim| {
                 if (sl.budget_used >= lim and sl.until_done_left > 0) {
                     sl.until_done_left = 0;
@@ -381,9 +385,7 @@ fn apply_event(
                 }
             }
             if (exiting_after_interrupt or e.quota_handoff != null) return true;
-            if (sl.queued.items.len > 0) {
-                try maybe_deliver_next(gpa, st, sl, now, intents);
-            } else if (sl.until_done_left > 0 and e.turn_end == .end_turn) {
+            if (sl.queued.items.len == 0 and sl.until_done_left > 0 and e.turn_end == .end_turn) {
                 sl.until_done_left -= 1;
                 if (sl.role == .child) sl.owed_continuations += 1;
                 const req_id = try std.fmt.allocPrint(a, "ud-{d}-{d}", .{ inc.g, inc.turn + 1 });
@@ -395,9 +397,17 @@ fn apply_event(
                     .text = "Continue until done, or report status blocked/done.",
                     .queued_at_ms = now,
                 });
-                try maybe_deliver_next(gpa, st, sl, now, intents);
-            } else if (!mailed_envoy or e.turn_end != .end_turn) {
+            } else if (sl.queued.items.len == 0 and (!mailed_envoy or e.turn_end != .end_turn)) {
                 try maybe_notify_envoy(gpa, st, sl, inc.turn, e.turn_end, e.declared_status, null, intents);
+            }
+            if (will_compact) {
+                inc.activity = .compacting;
+                inc.last_event_ms = now;
+                try intents.append(gpa, .{ .compact_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
+                return true;
+            }
+            if (sl.queued.items.len > 0) {
+                try maybe_deliver_next(gpa, st, sl, now, intents);
             }
         },
         .stop_requested => |e| {
@@ -425,6 +435,7 @@ fn apply_event(
             sl.d9 = false;
             sl.report_to_envoy = false;
             sl.report_d9 = false;
+            fence_sleeve_approvals(st, sl.id, sl.next_g + 1);
         },
         .resleeve_requested => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
@@ -440,6 +451,7 @@ fn apply_event(
                 sl.park_reason = .resleeve_rate_exceeded;
                 sl.inc = null;
                 sl.d9 = false;
+                fence_sleeve_approvals(st, sl.id, sl.next_g + 1);
                 try maybe_notify_envoy(gpa, st, sl, turn, .@"error", null, .resleeve_rate_exceeded, intents);
                 sl.report_to_envoy = false;
                 sl.report_d9 = false;
@@ -562,7 +574,7 @@ fn apply_event(
                         return true;
                     }
                 }
-            } else if (!interrupt_exit) {
+            } else if (!interrupt_exit and !quota_exit) {
                 sl.strike_win.push(now);
                 if (sl.strike_win.count_in_window(now, model.strike_window_ms) >= model.strike_limit) {
                     sl.lifecycle = .parked;
@@ -648,6 +660,7 @@ fn apply_event(
             sl.park_reason = e.reason;
             sl.inc = null;
             sl.d9 = false;
+            fence_sleeve_approvals(st, sl.id, sl.next_g + 1);
             try maybe_notify_envoy(gpa, st, sl, turn, .@"error", null, e.reason, intents);
             sl.report_to_envoy = false;
             sl.report_d9 = false;
@@ -670,6 +683,7 @@ fn apply_event(
             sl.park_reason = .removed;
             sl.inc = null;
             sl.d9 = false;
+            fence_sleeve_approvals(st, sl.id, sl.next_g + 1);
             sl.report_to_envoy = false;
             sl.report_d9 = false;
             sl.queued.clearRetainingCapacity();
@@ -877,9 +891,11 @@ fn apply_event(
             job.state = .failed;
             job.err = try st.dupe_str(e.err);
             job.state_at_ms = now;
-            if (job.assigned_node) |nid| {
-                if (st.nodes.getPtr(nid)) |nd| {
-                    nd.excluded_until_ms = now + model.exclude_for_ms;
+            if (job.target_node == null) {
+                if (job.assigned_node) |nid| {
+                    if (st.nodes.getPtr(nid)) |nd| {
+                        nd.excluded_until_ms = now + model.exclude_for_ms;
+                    }
                 }
             }
             st.prune_terminal_jobs();
@@ -1003,9 +1019,35 @@ fn handle_tick(
                 try intents.append(gpa, .{ .kill_incarnation = .{ .sleeve_id = sl.id, .g = inc.g, .recover = sl.lifecycle == .running and inc.activity == .interrupting } });
             }
         }
-        if (sl.lifecycle == .running and inc.activity == .booting and now - inc.started_at_ms >= model.silent_ms) {
+        if (sl.lifecycle == .running and inc.activity == .booting and now - inc.started_at_ms >= model.start_timeout_ms) {
             changed = true;
             try intents.append(gpa, .{ .kill_incarnation = .{ .sleeve_id = sl.id, .g = inc.g, .recover = true } });
+            continue;
+        }
+        if (sl.lifecycle == .running and inc.activity == .delivering and now - inc.last_event_ms >= model.interrupt_timeout_ms) {
+            changed = true;
+            inc.activity = .idle;
+            inc.delivered_request_id = null;
+            inc.delivered_kind = null;
+            inc.last_event_ms = now;
+            try intents.append(gpa, .{ .emit_notice = .{
+                .sleeve_id = sl.id,
+                .code = "deliver_timeout",
+                .text = "prompt delivery timed out",
+            } });
+            try maybe_deliver_next(gpa, st, sl, now, intents);
+            continue;
+        }
+        if (sl.lifecycle == .running and inc.activity == .compacting and now - inc.last_event_ms >= model.start_timeout_ms) {
+            changed = true;
+            inc.activity = .idle;
+            inc.last_event_ms = now;
+            try intents.append(gpa, .{ .emit_notice = .{
+                .sleeve_id = sl.id,
+                .code = "compact_timeout",
+                .text = "context compaction timed out",
+            } });
+            try maybe_deliver_next(gpa, st, sl, now, intents);
             continue;
         }
         if (inc.activity == .working) {
@@ -1220,6 +1262,7 @@ fn dispatch_ready_jobs(
             if (!nd.approved or nd.removed or !nd.online) continue;
             if (nd.excluded_until_ms > now) continue;
             if (nd.jobs_policy == .none) continue;
+            if (nd.jobs_policy == .owner and !std.mem.eql(u8, job.requested_by, "owner")) continue;
             if (!job.even_if_present and nd.presence == .present) continue;
             if (job.target_node) |tn| {
                 if (!std.mem.eql(u8, nd.id, tn) and !std.mem.eql(u8, nd.name, tn)) continue;

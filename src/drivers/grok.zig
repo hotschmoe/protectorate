@@ -241,13 +241,19 @@ pub const Grok = struct {
         const p = json_util.value_get(msg, "params") orelse .null;
         const app_id = try std.fmt.allocPrint(out.alloc, "grok-{s}", .{raw_id});
         var allow_opt: ?[]const u8 = null;
+        var fallback_opt: ?[]const u8 = null;
         if (json_util.value_array(p, "options")) |opts| {
             for (opts) |o| {
-                if (std.mem.eql(u8, json_util.value_str(o, "kind") orelse "", "allow_once")) {
+                const okind = json_util.value_str(o, "kind") orelse "";
+                if (std.mem.eql(u8, okind, "allow_once")) {
                     allow_opt = json_util.value_str(o, "optionId");
+                    break;
+                } else if (fallback_opt == null and (std.mem.eql(u8, okind, "allow_always") or std.mem.eql(u8, okind, "allow_session"))) {
+                    fallback_opt = json_util.value_str(o, "optionId");
                 }
             }
         }
+        if (allow_opt == null) allow_opt = fallback_opt;
         const tc = json_util.value_get(p, "toolCall") orelse .null;
         const name = json_util.value_str(tc, "title") orelse "tool";
         const decisions = try out.alloc.dupe(proto.Decision, &.{ .allow_once, .deny, .cancel });
@@ -339,10 +345,10 @@ pub const Grok = struct {
     pub fn respond_approval(self: *Grok, id: []const u8, decision: proto.Decision, out: *proto.Out) !void {
         const app = self.approvals.get(id) orelse return error.UnknownApproval;
         _ = self.approvals.remove(id);
-        const line = if ((decision == .allow_once or decision == .allow_session) and app.allow_opt != null)
-            try std.fmt.allocPrint(out.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":\"{s}\"}}}}}}", .{ app.rpc_id, app.allow_opt.? })
-        else
-            try std.fmt.allocPrint(out.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"cancelled\"}}}}}}", .{app.rpc_id});
+        const line = if ((decision == .allow_once or decision == .allow_session) and app.allow_opt != null) blk: {
+            const opt_json = try std.json.Stringify.valueAlloc(out.alloc, app.allow_opt.?, .{});
+            break :blk try std.fmt.allocPrint(out.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":{s}}}}}}}", .{ app.rpc_id, opt_json });
+        } else try std.fmt.allocPrint(out.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"cancelled\"}}}}}}", .{app.rpc_id});
         try out.write_raw_line(line, null);
         try out.emit(.{ .approval_decision = .{
             .id = try out.alloc.dupe(u8, id),

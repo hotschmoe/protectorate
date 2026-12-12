@@ -228,7 +228,8 @@ pub fn build_bwrap_argv(
         switch (m.kind) {
             .ro => try args.appendSlice(gpa, &.{ "--ro-bind", m.path, m.path }),
             .rw => try args.appendSlice(gpa, &.{ "--bind", m.path, m.path }),
-            .mask_dir, .runtime => try args.appendSlice(gpa, &.{ "--tmpfs", m.path }),
+            .mask_dir => try args.appendSlice(gpa, &.{ "--tmpfs", m.path }),
+            .runtime => try args.appendSlice(gpa, &.{ "--bind", m.path, m.path }),
             .mask_file => try args.appendSlice(gpa, &.{ "--ro-bind", "/dev/null", m.path }),
         }
     }

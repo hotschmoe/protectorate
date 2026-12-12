@@ -599,7 +599,8 @@ pub fn run_guard_trampoline(init: std.process.Init, args: []const []const u8) !u
             mem_max_opt = std.fmt.parseInt(u64, arg["--mem=".len..], 10) catch null;
         } else if (std.mem.eql(u8, arg, "--rw") and i + 1 < args.len) {
             i += 1;
-            if (!readonly) try rw_paths.append(arena, args[i]);
+            const skip_ws = readonly and cwd_opt != null and std.mem.eql(u8, args[i], cwd_opt.?);
+            if (!skip_ws) try rw_paths.append(arena, args[i]);
         } else if (std.mem.eql(u8, arg, "--tmp") and i + 1 < args.len) {
             i += 1;
             try rw_paths.append(arena, args[i]);
@@ -746,7 +747,7 @@ fn add_landlock_path(
 pub fn probe_bwrap(gpa: std.mem.Allocator, io: std.Io) bool {
     if (builtin.os.tag != .linux) return false;
     const res = std.process.run(gpa, io, .{
-        .argv = &.{ "bwrap", "--version" },
+        .argv = &.{ "bwrap", "--ro-bind", "/", "/", "--", "/bin/true" },
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
     }) catch return false;

@@ -404,6 +404,7 @@ pub fn candidate_availability(
     const q = find_quota(quotas, cand.harness.subscription()) orelse return .unknown;
     if (q.reading == .@"error") return .exhausted;
     if (q.reading != .ok and q.reading != .stale) return .unknown;
+    if (cand.harness == .antigravity and q.windows.len == 0) return .unmetered;
     if (credits_blocked(q)) return .exhausted;
     if (other_scopes_only(q, cand.model)) return .unknown;
     const min = size.min_usable_pct();

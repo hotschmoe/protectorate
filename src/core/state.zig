@@ -308,6 +308,7 @@ pub const State = struct {
     pub fn state_hash(self: *const State, gpa: std.mem.Allocator) !u64 {
         var h = std.hash.Wyhash.init(0x50545f5354415445);
         h.update(std.mem.asBytes(&self.event_seq));
+        hash_u64(&h, self.envoy_mail_win.len);
 
         // Sort sleeve keys for order-independent canonical hashing.
         var skeys: std.ArrayList([]const u8) = .empty;
@@ -319,19 +320,31 @@ pub const State = struct {
             const sl = self.sleeves.get(k).?;
             hash_str(&h, sl.id);
             hash_u8(&h, @intFromEnum(sl.lifecycle));
+            hash_u8(&h, if (sl.park_reason) |pr| 1 + @intFromEnum(pr) else 0);
             hash_u64(&h, sl.next_g);
             hash_u8(&h, if (sl.d9) 1 else 0);
             hash_u8(&h, if (sl.report_to_envoy) 1 else 0);
             hash_u8(&h, if (sl.report_d9) 1 else 0);
+            hash_u8(&h, sl.target_len);
+            for (0..sl.target_len) |ti| hash_u8(&h, @intFromEnum(sl.targets[ti]));
+            hash_str(&h, sl.preferred_model orelse "");
+            hash_str(&h, sl.preferred_provider orelse "");
+            hash_str(&h, sl.preferred_effort orelse "");
+            hash_u64(&h, sl.children_active);
+            hash_u64(&h, sl.owed_continuations);
             hash_u64(&h, sl.queued.items.len);
             hash_u64(&h, sl.budget_used);
+            hash_u64(&h, sl.budget_limit orelse 0);
+            hash_u8(&h, if (sl.budget_limit != null) 1 else 0);
             hash_u64(&h, sl.until_done_left);
             if (sl.inc) |inc| {
                 hash_u8(&h, 1);
                 hash_u64(&h, inc.g);
                 hash_u8(&h, @intFromEnum(inc.harness));
                 hash_u8(&h, @intFromEnum(inc.activity));
+                hash_str(&h, inc.native_id orelse "");
                 hash_u64(&h, inc.turn);
+                hash_u64(&h, inc.tool_repeat_count);
                 hash_u64(&h, inc.context_tokens);
                 if (inc.classified_exit) |handoff| {
                     hash_u8(&h, 1 + @backingInt(handoff.cause));
@@ -363,6 +376,9 @@ pub const State = struct {
             hash_str(&h, a.id);
             hash_u8(&h, @intFromEnum(a.state));
             hash_u64(&h, a.g);
+            hash_u8(&h, if (a.verdict) |v| 1 + @intFromEnum(v) else 0);
+            hash_u8(&h, if (a.decided_by) |p| 1 + @intFromEnum(p) else 0);
+            hash_u64(&h, @bitCast(a.timeout_at_ms));
         }
 
         var nkeys: std.ArrayList([]const u8) = .empty;
@@ -376,7 +392,9 @@ pub const State = struct {
             hash_u8(&h, if (n.approved) 1 else 0);
             hash_u8(&h, if (n.online) 1 else 0);
             hash_u8(&h, if (n.removed) 1 else 0);
+            hash_u8(&h, @intFromEnum(n.jobs_policy));
             hash_u8(&h, @intFromEnum(n.presence));
+            hash_u64(&h, @bitCast(n.excluded_until_ms));
         }
 
         var jkeys: std.ArrayList([]const u8) = .empty;
@@ -390,6 +408,29 @@ pub const State = struct {
             hash_u8(&h, @intFromEnum(j.state));
             hash_u64(&h, j.attempt);
             hash_u64(&h, j.verify_probes);
+            hash_str(&h, j.assigned_node orelse "");
+            hash_u8(&h, if (j.exit_code != null) 1 else 0);
+            hash_u64(&h, @bitCast(@as(i64, j.exit_code orelse 0)));
+            hash_str(&h, j.err orelse "");
+        }
+
+        var rkeys: std.ArrayList([]const u8) = .empty;
+        defer rkeys.deinit(gpa);
+        var rit = self.rollouts.keyIterator();
+        while (rit.next()) |kp| try rkeys.append(gpa, kp.*);
+        sort_strs(rkeys.items);
+        for (rkeys.items) |k| {
+            const ro = self.rollouts.get(k).?;
+            hash_str(&h, ro.id);
+            hash_str(&h, ro.version);
+            hash_u8(&h, if (ro.cancelled) 1 else 0);
+            hash_u64(&h, ro.nodes.items.len);
+            for (ro.nodes.items) |rn| {
+                hash_str(&h, rn.node_id);
+                hash_u8(&h, if (rn.done) 1 else 0);
+                hash_u8(&h, if (rn.ok) 1 else 0);
+                hash_str(&h, rn.detail);
+            }
         }
 
         return h.final();

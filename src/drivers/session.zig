@@ -224,6 +224,7 @@ pub const Session = struct {
     }
 
     fn write_stdin_locked(self: *Session) !void {
+        defer self.out.writes.clearRetainingCapacity();
         const stdin_f = self.child.stdin orelse return error.Closed;
         var wbuf: [4096]u8 = undefined;
         var w = stdin_f.writer(self.io, &wbuf);
@@ -232,13 +233,12 @@ pub const Session = struct {
             try w.interface.writeByte('\n');
         }
         try w.interface.flush();
-        self.out.writes.clearRetainingCapacity();
     }
 
     fn take_pending_locked(self: *Session, event_alloc: std.mem.Allocator) ![]proto.DriverEvent {
+        defer self.out.events.clearRetainingCapacity();
         try self.write_stdin_locked();
         const items = try event_alloc.dupe(proto.DriverEvent, self.out.events.items);
-        self.out.events.clearRetainingCapacity();
         return items;
     }
 
@@ -377,6 +377,9 @@ pub const Session = struct {
                     self.kill_child_locked();
                     return null;
                 }) {
+                    if (comptime builtin.os.tag != .windows) {
+                        std.posix.kill(-pid, .KILL) catch {};
+                    }
                     if (self.stopping.load(.acquire)) return null;
                     const previous = self.io.swapCancelProtection(.blocked);
                     defer _ = self.io.swapCancelProtection(previous);
@@ -400,7 +403,20 @@ pub const Session = struct {
         var failed = false;
         while (!self.stopping.load(.acquire)) {
             line_aw.clearRetainingCapacity();
-            _ = r.interface.streamDelimiterLimit(&line_aw.writer, '\n', .limited(16 << 20)) catch {
+            _ = r.interface.streamDelimiterLimit(&line_aw.writer, '\n', .limited(16 << 20)) catch |err| {
+                if (err == error.StreamTooLong) {
+                    const evs = blk: {
+                        self.mu.lockUncancelable(self.io);
+                        defer self.mu.unlock(self.io);
+                        self.out.now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+                        self.out.event_alloc = line_arena.allocator();
+                        defer self.out.event_alloc = self.driver_arena.allocator();
+                        self.out.emit_error(.protocol, "driver stdout line exceeded 16 MiB limit") catch break :blk &[_]proto.DriverEvent{};
+                        break :blk self.take_pending_locked(line_arena.allocator()) catch &[_]proto.DriverEvent{};
+                    };
+                    for (evs) |ev| self.on_event(self.ctx, ev);
+                    _ = line_arena.reset(.{ .retain_with_limit = 256 * 1024 });
+                }
                 failed = true;
                 break;
             };

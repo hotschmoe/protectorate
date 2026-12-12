@@ -77,7 +77,7 @@ pub const Antigravity = struct {
         };
 
         if (json_util.value_str(msg, "conversation_id")) |cid| {
-            if (cid.len > 0) self.session_id = try out.alloc.dupe(u8, cid);
+            try self.update_session_id(out.alloc, cid);
         }
 
         if (std.mem.eql(u8, ev, "init")) {
@@ -131,7 +131,7 @@ pub const Antigravity = struct {
         const su = json_util.value_get(msg, "step_update") orelse return;
         if (su != .object) return;
         if (json_util.value_str(su, "conversation_id")) |cid| {
-            if (cid.len > 0) self.session_id = try out.alloc.dupe(u8, cid);
+            try self.update_session_id(out.alloc, cid);
         }
 
         const step_idx = json_util.value_u64(su, "step_index") orelse 0;
@@ -201,7 +201,7 @@ pub const Antigravity = struct {
                     (json_util.value_str(tinfo, "output") orelse "");
                 const bo = try proto.bounded_output(out.event_alloc, raw_out);
                 const dur_ms: ?u64 = if (json_util.value_f64(su, "duration_seconds")) |ds|
-                    if (ds >= 0.0) @as(u64, @intFromFloat(ds * 1000.0)) else null
+                    secs_to_ms(ds)
                 else
                     null;
 
@@ -219,7 +219,7 @@ pub const Antigravity = struct {
     fn on_result(self: *Antigravity, msg: std.json.Value, out: *proto.Out) !void {
         const res = json_util.value_get(msg, "result") orelse .null;
         if (json_util.value_str(res, "conversation_id")) |cid| {
-            if (cid.len > 0) self.session_id = try out.alloc.dupe(u8, cid);
+            try self.update_session_id(out.alloc, cid);
         }
 
         try self.ensure_turn_started(out);
@@ -252,7 +252,7 @@ pub const Antigravity = struct {
         const d_cr = delta_cum(&self.prev_cache_read, cum_cr);
 
         const cum_dur_ms: ?u64 = if (json_util.value_f64(res, "duration_seconds")) |ds|
-            if (ds >= 0.0) @as(u64, @intFromFloat(ds * 1000.0)) else null
+            secs_to_ms(ds)
         else
             null;
         const d_dur: ?u64 = if (cum_dur_ms) |cm| delta_cum(&self.prev_duration_ms, cm) else null;
@@ -320,12 +320,25 @@ pub const Antigravity = struct {
         _ = out;
     }
 
+    fn update_session_id(self: *Antigravity, alloc: std.mem.Allocator, cid: []const u8) !void {
+        if (cid.len > 0 and !std.mem.eql(u8, self.session_id, cid)) {
+            self.session_id = try alloc.dupe(u8, cid);
+        }
+    }
+
     pub fn compact(self: *Antigravity, out: *proto.Out) !void {
         _ = self;
         _ = out;
         return error.Unsupported;
     }
 };
+
+fn secs_to_ms(ds: f64) ?u64 {
+    if (!std.math.isFinite(ds) or ds < 0.0) return null;
+    const ms = ds * 1000.0;
+    if (!std.math.isFinite(ms) or ms > 1.0e15) return null;
+    return @intFromFloat(ms);
+}
 
 fn delta_cum(prev: *u64, cur: u64) u64 {
     const d = if (cur >= prev.*) cur - prev.* else cur;

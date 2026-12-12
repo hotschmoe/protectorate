@@ -125,6 +125,7 @@ pub const Codex = struct {
                     try out.emit_error(.protocol, err_msg);
                     return;
                 }
+                try out.write_value(.{ .method = "initialized", .params = .{} }, null);
                 const approval_pol = if (self.supervised) "untrusted" else "never";
                 const sandbox_mode = if (self.supervised) "workspace-write" else "danger-full-access";
                 if (self.resume_id) |rid| {
@@ -181,6 +182,13 @@ pub const Codex = struct {
                 }
                 const turn_obj = json_util.value_get(result, "turn") orelse .null;
                 const native = json_util.value_str(turn_obj, "id") orelse {
+                    self.turn_active = false;
+                    self.turn_request_id = null;
+                    try out.emit(.{ .prompt_ack = .{
+                        .request_id = req_id,
+                        .ack = .rejected,
+                        .detail = "codex turn/start missing turn id",
+                    } });
                     try out.emit_error(.protocol, "codex turn/start missing turn id");
                     return;
                 };
@@ -266,14 +274,22 @@ pub const Codex = struct {
         } else if (std.mem.eql(u8, method, "thread/tokenUsage/updated")) {
             const tu = json_util.value_get(p, "tokenUsage") orelse return;
             if (json_util.value_u64(tu, "modelContextWindow")) |cw| self.context_window = cw;
-            const last = json_util.value_get(tu, "last") orelse json_util.value_get(tu, "total") orelse return;
-            const total = json_util.value_get(tu, "total") orelse last;
+            const last_opt = json_util.value_get(tu, "last");
+            const total_opt = json_util.value_get(tu, "total");
+            const usage_src = if (last_opt) |l| blk_u: {
+                if (json_util.value_get(l, "inputTokens") != null or json_util.value_get(l, "outputTokens") != null) break :blk_u l;
+                break :blk_u total_opt orelse l;
+            } else (total_opt orelse return);
+            const ctx_tok = if (last_opt) |l|
+                (json_util.value_u64(l, "totalTokens") orelse json_util.value_u64(usage_src, "totalTokens"))
+            else
+                json_util.value_u64(usage_src, "totalTokens");
             self.turn_usage = .{
-                .input = json_util.value_u64(total, "inputTokens") orelse 0,
-                .output = json_util.value_u64(total, "outputTokens") orelse 0,
-                .cache_read = json_util.value_u64(total, "cachedInputTokens") orelse 0,
-                .cache_write = json_util.value_u64(total, "cacheWriteInputTokens") orelse 0,
-                .context_tokens = json_util.value_u64(last, "totalTokens"),
+                .input = json_util.value_u64(usage_src, "inputTokens") orelse 0,
+                .output = json_util.value_u64(usage_src, "outputTokens") orelse 0,
+                .cache_read = json_util.value_u64(usage_src, "cachedInputTokens") orelse 0,
+                .cache_write = json_util.value_u64(usage_src, "cacheWriteInputTokens") orelse 0,
+                .context_tokens = ctx_tok,
                 .context_window = self.context_window,
             };
         } else if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
@@ -328,6 +344,13 @@ pub const Codex = struct {
         } else if (std.mem.eql(u8, method, "turn/completed")) {
             const turn = json_util.value_get(p, "turn") orelse .null;
             const status = json_util.value_str(turn, "status") orelse "completed";
+            if (json_util.value_get(turn, "error")) |err_val| {
+                if (err_val != .null) {
+                    const err_txt = json_util.value_str(err_val, "message") orelse
+                        json_util.value_str(turn, "errorMessage") orelse "codex turn failed";
+                    try out.emit_error(proto.classify_error(err_txt), err_txt);
+                }
+            }
             const stop: proto.Stop = if (std.mem.eql(u8, status, "interrupted"))
                 .cancelled
             else if (std.mem.eql(u8, status, "failed"))
@@ -335,16 +358,16 @@ pub const Codex = struct {
             else
                 .end_turn;
             const duration_ms = json_util.value_u64(turn, "durationMs");
+            self.turn_active = false;
+            self.turn_started = false;
+            self.turn_request_id = null;
+            self.turn_native = null;
             try out.emit(.{ .turn_settled = .{
                 .stop = stop,
                 .native_stop = try out.event_alloc.dupe(u8, status),
                 .usage = self.turn_usage,
                 .duration_ms = duration_ms,
             } });
-            self.turn_active = false;
-            self.turn_started = false;
-            self.turn_request_id = null;
-            self.turn_native = null;
         } else if (std.mem.eql(u8, method, "error")) {
             const err_obj = json_util.value_get(p, "error") orelse p;
             const txt = json_util.value_str(err_obj, "message") orelse "codex error";
@@ -363,12 +386,13 @@ pub const Codex = struct {
         const input = [_]struct { type: []const u8, text: []const u8 }{.{ .type = "text", .text = text }};
         const req_dup = try out.alloc.dupe(u8, request_id);
         if (steer) |expected| {
+            if (!self.turn_active) return error.TurnEnded;
             const cur = self.turn_native orelse return error.TurnEnded;
-            if (!std.mem.eql(u8, cur, expected)) return error.TurnEnded;
+            if (expected.len > 0 and !std.mem.eql(u8, cur, expected)) return error.TurnEnded;
             try self.call("turn/steer", .{
                 .threadId = tid,
                 .input = &input,
-                .expectedTurnId = expected,
+                .expectedTurnId = cur,
             }, .{ .steer = req_dup }, out);
             return;
         }
