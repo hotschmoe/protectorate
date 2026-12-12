@@ -400,7 +400,10 @@ fn cmd_sleeve(
         return call_and_render(arena, init.io, cl, "ListSleeves", "{}", json_out, render.print_sleeve_list);
     }
     if (std.mem.eql(u8, act, "models") and rest.len <= 2) {
-        const harness = if (rest.len == 2) parse_harness(rest[1]) orelse return 2 else null;
+        const harness = if (rest.len == 2) parse_harness(rest[1]) orelse {
+            print_err(init.io, "unknown harness: '{s}'\n", .{rest[1]});
+            return 2;
+        } else null;
         const req = try schema.encode_alloc(arena, schema.ModelCatalogRequest{ .harness = harness });
         return call_and_render(arena, init.io, cl, "ListModels", req, json_out, render.print_model_catalog);
     }
@@ -541,56 +544,63 @@ fn cmd_sleeve_spawn(
     var idx: usize = 1;
     while (idx < rest.len) : (idx += 1) {
         const a = rest[idx];
-        if (std.mem.eql(u8, a, "--path") and idx + 1 < rest.len) {
-            idx += 1;
-            req.path = rest[idx];
-        } else if (std.mem.eql(u8, a, "--new-path") and idx + 1 < rest.len) {
-            idx += 1;
-            req.new_path = rest[idx];
-        } else if (std.mem.eql(u8, a, "--parent") and idx + 1 < rest.len) {
-            idx += 1;
-            req.parent_id = rest[idx];
+        if (std.mem.eql(u8, a, "--")) {
+            break;
+        } else if (std.mem.eql(u8, a, "--path")) {
+            req.path = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--new-path")) {
+            req.new_path = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--parent")) {
+            req.parent_id = require_flag_val(io, rest, &idx, a) orelse return 2;
         } else if (std.mem.eql(u8, a, "--readonly")) {
             req.view = .readonly;
         } else if (std.mem.eql(u8, a, "--worktree")) {
             req.view = .worktree;
         } else if (std.mem.eql(u8, a, "--harness")) {
-            idx += 1;
-            if (idx == rest.len) return 2;
-            req.auto_select = std.mem.eql(u8, rest[idx], "auto");
-            req.harness = if (req.auto_select) .claude else parse_harness(rest[idx]) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--provider") and idx + 1 < rest.len) {
-            idx += 1;
-            req.provider = rest[idx];
-        } else if (std.mem.eql(u8, a, "--model") and idx + 1 < rest.len) {
-            idx += 1;
-            req.model = rest[idx];
-        } else if (std.mem.eql(u8, a, "--effort") and idx + 1 < rest.len) {
-            idx += 1;
-            req.effort = rest[idx];
-        } else if (std.mem.eql(u8, a, "--resleeve-to") and idx + 1 < rest.len) {
-            idx += 1;
-            var parts = std.mem.splitScalar(u8, rest[idx], ',');
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            req.auto_select = std.mem.eql(u8, v, "auto");
+            req.harness = if (req.auto_select) .claude else parse_harness(v) orelse {
+                print_err(io, "unknown harness: '{s}'\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, a, "--provider")) {
+            req.provider = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--model")) {
+            req.model = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--effort")) {
+            req.effort = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--resleeve-to")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            var parts = std.mem.splitScalar(u8, v, ',');
             while (parts.next()) |p| {
                 const tr = std.mem.trim(u8, p, " \t");
-                if (parse_harness(tr)) |rh| try resleeve_list.append(arena, rh);
+                if (tr.len == 0) continue;
+                const rh = parse_harness(tr) orelse {
+                    print_err(io, "unknown harness in --resleeve-to: '{s}'\n", .{tr});
+                    return 2;
+                };
+                try resleeve_list.append(arena, rh);
             }
         } else if (std.mem.eql(u8, a, "--task-size")) {
-            idx += 1;
-            if (idx == rest.len) return 2;
-            req.task_size = parse_task_size(rest[idx]) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--budget") and idx + 1 < rest.len) {
-            idx += 1;
-            req.budget = std.fmt.parseInt(u64, rest[idx], 10) catch null;
-        } else if (std.mem.eql(u8, a, "--message") and idx + 1 < rest.len) {
-            idx += 1;
-            req.message = rest[idx];
-        } else if (std.mem.eql(u8, a, "--message-file") and idx + 1 < rest.len) {
-            idx += 1;
-            req.message = try read_message_file(arena, io, rest[idx]);
-        } else if (std.mem.eql(u8, a, "--until-done") and idx + 1 < rest.len) {
-            idx += 1;
-            req.until_done = std.fmt.parseInt(u64, rest[idx], 10) catch null;
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            req.task_size = parse_task_size(v) orelse {
+                print_err(io, "invalid task-size: '{s}' (use small|medium|large)\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, a, "--budget")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            req.budget = parse_u64_flag(io, a, v) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--message")) {
+            req.message = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--message-file")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            req.message = try read_message_file(arena, io, v);
+        } else if (std.mem.eql(u8, a, "--until-done")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            req.until_done = parse_u64_flag(io, a, v) orelse return 2;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            print_err(io, "unknown flag: {s}\n", .{a});
+            return 2;
         }
     }
     req.resleeve_to = resleeve_list.items;
@@ -621,19 +631,26 @@ fn cmd_sleeve_send(
     var until_done: ?u64 = null;
     var msg_file: ?[]const u8 = null;
     var words: std.ArrayList([]const u8) = .empty;
+    var after_dd = false;
     var idx: usize = 1;
     while (idx < rest.len) : (idx += 1) {
         const a = rest[idx];
-        if (std.mem.eql(u8, a, "--steer")) {
+        if (after_dd) {
+            try words.append(arena, a);
+        } else if (std.mem.eql(u8, a, "--")) {
+            after_dd = true;
+        } else if (std.mem.eql(u8, a, "--steer")) {
             delivery = .steer;
         } else if (std.mem.eql(u8, a, "--supersede")) {
             supersede = true;
-        } else if (std.mem.eql(u8, a, "--until-done") and idx + 1 < rest.len) {
-            idx += 1;
-            until_done = std.fmt.parseInt(u64, rest[idx], 10) catch null;
-        } else if (std.mem.eql(u8, a, "--message-file") and idx + 1 < rest.len) {
-            idx += 1;
-            msg_file = rest[idx];
+        } else if (std.mem.eql(u8, a, "--until-done")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            until_done = parse_u64_flag(io, a, v) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--message-file")) {
+            msg_file = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            print_err(io, "unknown flag: {s}\n", .{a});
+            return 2;
         } else {
             try words.append(arena, a);
         }
@@ -642,7 +659,10 @@ fn cmd_sleeve_send(
         try read_message_file(arena, io, mf)
     else
         try std.mem.join(arena, " ", words.items);
-    if (text.len == 0) return 2;
+    if (text.len == 0) {
+        print_err(io, "message text must not be empty\n", .{});
+        return 2;
+    }
     const req = try schema.encode_alloc(arena, schema.SendMessageRequest{
         .sleeve_id = sid,
         .text = text,
@@ -663,21 +683,26 @@ fn cmd_sleeve_start(
     var idx: usize = 1;
     while (idx < rest.len) : (idx += 1) {
         const a = rest[idx];
-        if (std.mem.eql(u8, a, "--harness") and idx + 1 < rest.len) {
-            idx += 1;
-            req.target = parse_harness(rest[idx]) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--provider") and idx + 1 < rest.len) {
-            idx += 1;
-            req.provider = rest[idx];
-        } else if (std.mem.eql(u8, a, "--model") and idx + 1 < rest.len) {
-            idx += 1;
-            req.model = rest[idx];
-        } else if (std.mem.eql(u8, a, "--effort") and idx + 1 < rest.len) {
-            idx += 1;
-            req.effort = rest[idx];
-        } else if (std.mem.eql(u8, a, "--until-done") and idx + 1 < rest.len) {
-            idx += 1;
-            req.until_done = std.fmt.parseInt(u64, rest[idx], 10) catch null;
+        if (std.mem.eql(u8, a, "--")) {
+            break;
+        } else if (std.mem.eql(u8, a, "--harness")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            req.target = parse_harness(v) orelse {
+                print_err(io, "unknown harness: '{s}'\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, a, "--provider")) {
+            req.provider = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--model")) {
+            req.model = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--effort")) {
+            req.effort = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--until-done")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            req.until_done = parse_u64_flag(io, a, v) orelse return 2;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            print_err(io, "unknown flag: {s}\n", .{a});
+            return 2;
         }
     }
     const body = try schema.encode_alloc(arena, req);
@@ -697,23 +722,32 @@ fn cmd_sleeve_resleeve(
     var idx: usize = 1;
     while (idx < rest.len) : (idx += 1) {
         const a = rest[idx];
-        if (std.mem.eql(u8, a, "--harness") and idx + 1 < rest.len) {
-            idx += 1;
-            target = parse_harness(rest[idx]) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--provider") and idx + 1 < rest.len) {
-            idx += 1;
-            provider = rest[idx];
-        } else if (std.mem.eql(u8, a, "--model") and idx + 1 < rest.len) {
-            idx += 1;
-            model = rest[idx];
-        } else if (std.mem.eql(u8, a, "--effort") and idx + 1 < rest.len) {
-            idx += 1;
-            effort = rest[idx];
+        if (std.mem.eql(u8, a, "--")) {
+            break;
+        } else if (std.mem.eql(u8, a, "--harness")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            target = parse_harness(v) orelse {
+                print_err(io, "unknown harness: '{s}'\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, a, "--provider")) {
+            provider = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--model")) {
+            model = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--effort")) {
+            effort = require_flag_val(io, rest, &idx, a) orelse return 2;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            print_err(io, "unknown flag: {s}\n", .{a});
+            return 2;
         }
     }
+    const chosen_target = target orelse {
+        print_err(io, "--harness is required\n", .{});
+        return 2;
+    };
     const req = try schema.encode_alloc(arena, schema.ResleeveRequest{
         .sleeve_id = rest[0],
-        .target = target orelse return 2,
+        .target = chosen_target,
         .model = model,
         .provider = provider,
         .effort = effort,
@@ -819,10 +853,14 @@ fn cmd_sleeve_attach(
     var effort: ?[]const u8 = null;
     if (sv.incarnation) |inc| {
         harness = inc.harness;
-        native_id = inc.native_id;
+        if (inc.native_id) |nid| if (nid.len > 0) {
+            native_id = nid;
+        };
         if (inc.model.len > 0) model = inc.model;
         if (inc.provider.len > 0) provider = inc.provider;
-        effort = inc.effort;
+        if (inc.effort) |ef| if (ef.len > 0) {
+            effort = ef;
+        };
     } else {
         const tx_req = try schema.encode_alloc(arena, schema.GetTranscriptRequest{ .sleeve_id = sv.id });
         if (cl.call_raw(arena, "GetTranscript", tx_req)) |tx_res| {
@@ -834,10 +872,16 @@ fn cmd_sleeve_attach(
                         switch (tx.entries[idx].entry) {
                             .session_info => |si| {
                                 harness = si.harness;
-                                native_id = si.native_id;
-                                model = si.model;
-                                provider = si.provider;
-                                effort = si.effort;
+                                if (si.native_id.len > 0) native_id = si.native_id;
+                                if (si.model) |m| if (m.len > 0) {
+                                    model = m;
+                                };
+                                if (si.provider) |p| if (p.len > 0) {
+                                    provider = p;
+                                };
+                                if (si.effort) |ef| if (ef.len > 0) {
+                                    effort = ef;
+                                };
                                 break;
                             },
                             else => {},
@@ -856,6 +900,24 @@ fn cmd_sleeve_attach(
     if (to_res.status >= 300) {
         try render.print_error_or_raw(arena, init.io, to_res.status, to_res.body, false);
         return 1;
+    }
+
+    if (sv.lifecycle != .stopped and sv.lifecycle != .parked) {
+        const deadline_ms = std.Io.Clock.awake.now(init.io).toMilliseconds() + 5_000;
+        while (std.Io.Clock.awake.now(init.io).toMilliseconds() < deadline_ms) {
+            init.io.sleep(.fromMilliseconds(150), .awake) catch break;
+            const poll_res = cl.call_raw(arena, "ListSleeves", "{}") catch continue;
+            if (poll_res.status >= 300) continue;
+            const poll_ls = schema.decode_arena(schema.SleeveList, arena, poll_res.body) catch continue;
+            var is_stopped = false;
+            for (poll_ls.sleeves) |psv| {
+                if (std.mem.eql(u8, psv.id, sv.id)) {
+                    if (psv.lifecycle == .stopped or psv.lifecycle == .parked) is_stopped = true;
+                    break;
+                }
+            }
+            if (is_stopped) break;
+        }
     }
 
     var argv: std.ArrayList([]const u8) = .empty;
@@ -878,8 +940,10 @@ fn cmd_sleeve_attach(
         .pi_vendor, .pi_local => {
             try argv.append(arena, "pi");
             if (native_id) |nid| try argv.appendSlice(arena, &.{ "--session", nid });
-            if (provider) |p| try argv.appendSlice(arena, &.{ "--provider", p });
-            if (model) |m| try argv.appendSlice(arena, &.{ "--model", m });
+            if (model) |m| {
+                if (provider) |p| try argv.appendSlice(arena, &.{ "--provider", p });
+                try argv.appendSlice(arena, &.{ "--model", m });
+            }
             if (effort) |e| try argv.appendSlice(arena, &.{ "--thinking", e });
         },
         .antigravity => {
@@ -1486,6 +1550,7 @@ fn cmd_job_run(
     var on_present: schema.OnPresent = .idle;
     var maintenance = false;
     var wait_done = false;
+    var with_logs = false;
     var arts: std.ArrayList([]const u8) = .empty;
     var argv: std.ArrayList([]const u8) = .empty;
 
@@ -1544,13 +1609,16 @@ fn cmd_job_run(
             maintenance = true;
         } else if (std.mem.eql(u8, a, "--wait")) {
             wait_done = true;
+        } else if (std.mem.eql(u8, a, "--logs")) {
+            with_logs = true;
+            wait_done = true;
         } else {
             in_argv = true;
             try argv.append(arena, a);
         }
     }
     if (argv.items.len == 0) {
-        try render.print_out(io, "usage: protectorate job run [--node <id> | --arch <arch>] [--exclusive] [--slots <n>] [--long-slots <n>] [--mem-mib <mib>] [--parent-epoch <ep>] [--wait] -- <argv...>\n", .{});
+        try render.print_out(io, "usage: protectorate job run [--node <id> | --arch <arch>] [--exclusive] [--slots <n>] [--long-slots <n>] [--mem-mib <mib>] [--parent-epoch <ep>] [--wait] [--logs] -- <argv...>\n", .{});
         return 2;
     }
 
@@ -1626,10 +1694,49 @@ fn cmd_job_run(
         job = schema.decode_arena(schema.Job, arena, gres.body) catch continue;
     }
 
-    if (json_out) {
-        try render.print_out(io, "{s}\n", .{latest_body});
-    } else {
+    if (!json_out) {
         try render.print_job_single(arena, io, latest_body);
+    }
+    if (with_logs) {
+        const max_log_bytes: u64 = 4 * 1024 * 1024;
+        var off: u64 = 0;
+        var total_printed: u64 = 0;
+        var out_buf: [4096]u8 = undefined;
+        var out_w = std.Io.File.stdout().writer(io, &out_buf);
+        var json_logs: std.ArrayList(u8) = .empty;
+        while (total_printed < max_log_bytes) {
+            const log_req = try schema.encode_alloc(arena, schema.GetJobLogRequest{
+                .job_id = job.id,
+                .offset = off,
+                .limit = 256 * 1024,
+            });
+            const lres = cl.call_raw(arena, "GetJobLog", log_req) catch break;
+            if (lres.status >= 300) break;
+            const jl = schema.decode_arena(schema.JobLog, arena, lres.body) catch break;
+            if (jl.text.len > 0) {
+                const remain: usize = @intCast(max_log_bytes - total_printed);
+                const chunk = jl.text[0..@min(jl.text.len, remain)];
+                if (json_out) {
+                    try json_logs.appendSlice(arena, chunk);
+                } else {
+                    try out_w.interface.writeAll(chunk);
+                }
+                total_printed += chunk.len;
+            }
+            if (jl.eof or jl.next_offset <= off) break;
+            off = jl.next_offset;
+        }
+        if (json_out) {
+            var aw: std.Io.Writer.Allocating = .init(arena);
+            try aw.writer.print("{{\"job\":{s},\"logs\":", .{latest_body});
+            try std.json.Stringify.encodeJsonString(json_logs.items, .{}, &aw.writer);
+            try aw.writer.writeAll("}\n");
+            try render.print_out(io, "{s}", .{aw.written()});
+        } else if (total_printed > 0) {
+            try out_w.interface.flush();
+        }
+    } else if (json_out) {
+        try render.print_out(io, "{s}\n", .{latest_body});
     }
     return switch (job.state) {
         .succeeded => 0,
@@ -1717,10 +1824,12 @@ fn cmd_lease(
     const act = rest[0];
     const node_id = rest[1];
     if (std.mem.eql(u8, act, "list")) {
+        if (rest.len > 2 and reject_unknown_flags(io, rest[2..]) != 0) return 2;
         const req = try schema.encode_alloc(arena, schema.NodeRef{ .node_id = node_id });
         return call_and_render(arena, io, cl, "GetNodeAdmission", req, json_out, render.print_node_admission);
     }
     if (std.mem.eql(u8, act, "unquarantine")) {
+        if (rest.len > 2 and reject_unknown_flags(io, rest[2..]) != 0) return 2;
         const req = try schema.encode_alloc(arena, schema.NodeRef{ .node_id = node_id });
         return call_and_print(arena, io, cl, "ClearNodeQuarantine", req);
     }
@@ -1736,29 +1845,34 @@ fn cmd_lease(
         var idx: usize = 2;
         while (idx < rest.len) : (idx += 1) {
             const a = rest[idx];
-            if (std.mem.eql(u8, a, "--holder") and idx + 1 < rest.len) {
-                idx += 1;
-                holder = rest[idx];
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--holder")) {
+                holder = require_flag_val(io, rest, &idx, a) orelse return 2;
             } else if (std.mem.eql(u8, a, "--exclusive")) {
                 exclusive = true;
-            } else if (std.mem.eql(u8, a, "--slots") and idx + 1 < rest.len) {
-                idx += 1;
-                slots = std.fmt.parseInt(u32, rest[idx], 10) catch 1;
-            } else if (std.mem.eql(u8, a, "--long-slots") and idx + 1 < rest.len) {
-                idx += 1;
-                long_slots = std.fmt.parseInt(u32, rest[idx], 10) catch 0;
-            } else if (std.mem.eql(u8, a, "--mem-mib") and idx + 1 < rest.len) {
-                idx += 1;
-                mem_bytes = (std.fmt.parseInt(u64, rest[idx], 10) catch 0) *| (1024 * 1024);
-            } else if (std.mem.eql(u8, a, "--ttl-ms") and idx + 1 < rest.len) {
-                idx += 1;
-                ttl_ms = std.fmt.parseInt(u64, rest[idx], 10) catch null;
-            } else if (std.mem.eql(u8, a, "--wait-ms") and idx + 1 < rest.len) {
-                idx += 1;
-                wait_ms = std.fmt.parseInt(u64, rest[idx], 10) catch null;
-            } else if (std.mem.eql(u8, a, "--parent-epoch") and idx + 1 < rest.len) {
-                idx += 1;
-                parent_epoch = std.fmt.parseInt(u64, rest[idx], 10) catch null;
+            } else if (std.mem.eql(u8, a, "--slots")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                slots = parse_u32_flag(io, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--long-slots")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                long_slots = parse_u32_flag(io, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--mem-mib")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                const mib = parse_u64_flag(io, a, v) orelse return 2;
+                mem_bytes = mib *| (1024 * 1024);
+            } else if (std.mem.eql(u8, a, "--ttl-ms")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                ttl_ms = parse_u64_flag(io, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--wait-ms")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                wait_ms = parse_u64_flag(io, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--parent-epoch")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                parent_epoch = parse_u64_flag(io, a, v) orelse return 2;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
             }
         }
         const req = try schema.encode_alloc(arena, schema.AcquireLeaseRequest{
@@ -1775,7 +1889,8 @@ fn cmd_lease(
         return call_and_print(arena, io, cl, "AcquireLease", req);
     }
     if (std.mem.eql(u8, act, "renew") and rest.len >= 4) {
-        const ep = std.fmt.parseInt(u64, rest[3], 10) catch return 2;
+        if (rest.len > 4 and reject_unknown_flags(io, rest[4..]) != 0) return 2;
+        const ep = parse_u64_flag(io, "epoch", rest[3]) orelse return 2;
         const req = try schema.encode_alloc(arena, schema.RenewLeaseRequest{
             .node_id = node_id,
             .lease_id = rest[2],
@@ -1784,7 +1899,8 @@ fn cmd_lease(
         return call_and_print(arena, io, cl, "RenewLease", req);
     }
     if (std.mem.eql(u8, act, "release") and rest.len >= 4) {
-        const ep = std.fmt.parseInt(u64, rest[3], 10) catch return 2;
+        if (rest.len > 4 and reject_unknown_flags(io, rest[4..]) != 0) return 2;
+        const ep = parse_u64_flag(io, "epoch", rest[3]) orelse return 2;
         const req = try schema.encode_alloc(arena, schema.ReleaseLeaseRequest{
             .node_id = node_id,
             .lease_id = rest[2],
@@ -1793,7 +1909,8 @@ fn cmd_lease(
         return call_and_print(arena, io, cl, "ReleaseLease", req);
     }
     if (std.mem.eql(u8, act, "verify") and rest.len >= 4) {
-        const ep = std.fmt.parseInt(u64, rest[3], 10) catch return 2;
+        if (rest.len > 4 and reject_unknown_flags(io, rest[4..]) != 0) return 2;
+        const ep = parse_u64_flag(io, "epoch", rest[3]) orelse return 2;
         const req = try schema.encode_alloc(arena, schema.VerifyEpochRequest{
             .node_id = node_id,
             .boot_id = rest[2],
@@ -1905,6 +2022,47 @@ fn resolve_hub_home(arena: std.mem.Allocator, env: *const std.process.Environ.Ma
     return arena.dupe(u8, ".protectorate");
 }
 
+fn print_err(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.print(fmt, args) catch return;
+    w.interface.flush() catch {};
+}
+
+fn require_flag_val(io: std.Io, rest: []const []const u8, idx: *usize, flag: []const u8) ?[]const u8 {
+    if (idx.* + 1 >= rest.len) {
+        print_err(io, "missing value for {s}\n", .{flag});
+        return null;
+    }
+    idx.* += 1;
+    return rest[idx.*];
+}
+
+fn parse_u64_flag(io: std.Io, flag: []const u8, val: []const u8) ?u64 {
+    return std.fmt.parseInt(u64, val, 10) catch {
+        print_err(io, "invalid integer for {s}: '{s}'\n", .{ flag, val });
+        return null;
+    };
+}
+
+fn parse_u32_flag(io: std.Io, flag: []const u8, val: []const u8) ?u32 {
+    return std.fmt.parseInt(u32, val, 10) catch {
+        print_err(io, "invalid integer for {s}: '{s}'\n", .{ flag, val });
+        return null;
+    };
+}
+
+fn reject_unknown_flags(io: std.Io, args: []const []const u8) u8 {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--")) break;
+        if (std.mem.startsWith(u8, a, "--")) {
+            print_err(io, "unknown flag: {s}\n", .{a});
+            return 2;
+        }
+    }
+    return 0;
+}
+
 fn cmd_preview(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -1913,6 +2071,7 @@ fn cmd_preview(
     json_out: bool,
 ) !u8 {
     if (rest.len == 0 or std.mem.eql(u8, rest[0], "list") or std.mem.eql(u8, rest[0], "ls")) {
+        if (rest.len > 1 and reject_unknown_flags(io, rest[1..]) != 0) return 2;
         return try call_and_render(arena, io, cl, "ListPreviews", "{}", json_out, render.print_preview_list);
     }
     const verb = rest[0];
@@ -1933,25 +2092,24 @@ fn cmd_preview(
                 i += 1;
                 while (i < rest.len) : (i += 1) try argv.append(arena, rest[i]);
                 break;
-            } else if (std.mem.eql(u8, a, "--dir") and i + 1 < rest.len) {
-                i += 1;
-                dir = rest[i];
-            } else if (std.mem.eql(u8, a, "--cwd") and i + 1 < rest.len) {
-                i += 1;
-                cwd = rest[i];
-            } else if (std.mem.eql(u8, a, "--port") and i + 1 < rest.len) {
-                i += 1;
-                port = std.fmt.parseInt(u32, rest[i], 10) catch null;
+            } else if (std.mem.eql(u8, a, "--dir")) {
+                dir = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--cwd")) {
+                cwd = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--port")) {
+                const v = require_flag_val(io, rest, &i, a) orelse return 2;
+                port = parse_u32_flag(io, a, v) orelse return 2;
             } else if (std.mem.eql(u8, a, "--https")) {
                 https = true;
             } else if (std.mem.eql(u8, a, "--coop")) {
                 coop = true;
-            } else if (std.mem.eql(u8, a, "--sleeve") and i + 1 < rest.len) {
-                i += 1;
-                sleeve_id = rest[i];
-            } else if (std.mem.eql(u8, a, "--note") and i + 1 < rest.len) {
-                i += 1;
-                note = rest[i];
+            } else if (std.mem.eql(u8, a, "--sleeve")) {
+                sleeve_id = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--note")) {
+                note = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
             }
         }
         // Resolve relative --dir from caller cwd when invoked from the owner shell.
@@ -1990,26 +2148,26 @@ fn cmd_preview(
         var i: usize = 2;
         while (i < rest.len) : (i += 1) {
             const a = rest[i];
-            if ((std.mem.eql(u8, a, "--url") or std.mem.eql(u8, a, "--target")) and i + 1 < rest.len) {
-                i += 1;
-                target_url = rest[i];
-            } else if (std.mem.eql(u8, a, "--host") and i + 1 < rest.len) {
-                i += 1;
-                host = rest[i];
-            } else if (std.mem.eql(u8, a, "--port") and i + 1 < rest.len) {
-                i += 1;
-                port = std.fmt.parseInt(u32, rest[i], 10) catch null;
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--url") or std.mem.eql(u8, a, "--target")) {
+                target_url = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--host")) {
+                host = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--port")) {
+                const v = require_flag_val(io, rest, &i, a) orelse return 2;
+                port = parse_u32_flag(io, a, v) orelse return 2;
             } else if (std.mem.eql(u8, a, "--https")) {
                 https = true;
-            } else if (std.mem.eql(u8, a, "--sleeve") and i + 1 < rest.len) {
-                i += 1;
-                sleeve_id = rest[i];
-            } else if (std.mem.eql(u8, a, "--node") and i + 1 < rest.len) {
-                i += 1;
-                node_id = rest[i];
-            } else if (std.mem.eql(u8, a, "--note") and i + 1 < rest.len) {
-                i += 1;
-                note = rest[i];
+            } else if (std.mem.eql(u8, a, "--sleeve")) {
+                sleeve_id = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--node")) {
+                node_id = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--note")) {
+                note = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
             }
         }
         const body = try schema.encode_alloc(arena, schema.RegisterPreviewRequest{
@@ -2025,6 +2183,7 @@ fn cmd_preview(
         return try call_and_render(arena, io, cl, "RegisterPreview", body, json_out, render.print_preview);
     }
     if ((std.mem.eql(u8, verb, "stop") or std.mem.eql(u8, verb, "rm")) and rest.len >= 2) {
+        if (rest.len > 2 and reject_unknown_flags(io, rest[2..]) != 0) return 2;
         const body = try schema.encode_alloc(arena, schema.PreviewRef{ .id_or_name = rest[1] });
         return try call_and_render(arena, io, cl, "StopPreview", body, json_out, render.print_ok);
     }
@@ -2049,7 +2208,7 @@ fn print_usage(io: std.Io) !void {
         \\  protectorate [--json] mail <id> <text> [--message-file <path>] (alias for sleeve send)
         \\  protectorate [--json] node (list | show <n> | set <n> --jobs any|owner|none [--note <txt>] | join-token |
         \\                              add <reg> | approve <id> [--name <n>] [--fingerprint <fp>] | rename <n> <new> | rm <n> | update [opts])
-        \\  protectorate [--json] job (list [--node <n>] [--limit <k>] | get <id> | run [opts] -- <argv...> | cancel <id> | logs <id> [opts] | artifact <id> <path> [--out <f>])
+        \\  protectorate [--json] job (list [--node <n>] [--limit <k>] | get <id> | run [--wait] [--logs] [opts] -- <argv...> | cancel <id> | logs <id> [opts] | artifact <id> <path> [--out <f>])
         \\  protectorate [--json] lease (list <node> | acquire <node> [opts] | renew <node> <lid> <ep> | release <node> <lid> <ep> | verify <node> <boot> <ep> | unquarantine <node>)
         \\  protectorate [--json] approval (list [--pending] | decide <id> allow|allow-once|allow-session|deny)
         \\  protectorate [--json] event (list [--from <seq>] [--limit <n>] | read <seq>)

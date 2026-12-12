@@ -173,6 +173,127 @@ pub fn check_latest(
     );
 }
 
+const max_asset_bytes: usize = 256 << 20;
+const max_api_bytes: usize = 16 << 20;
+const max_sums_bytes: usize = 1 << 20;
+const http_timeout_secs: i64 = 30;
+const release_pages_max: usize = 4;
+const release_per_page: usize = 50;
+
+fn set_conn_timeouts(conn_opt: ?*std.http.Client.Connection, secs: i64) void {
+    if (comptime builtin.os.tag == .windows) return;
+    const conn = conn_opt orelse return;
+    const fd = conn.stream_writer.stream.socket.handle;
+    const tv: std.posix.timeval = .{ .sec = @intCast(secs), .usec = 0 };
+    const bytes = std.mem.asBytes(&tv);
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch {};
+}
+
+const HttpResponse = struct {
+    status: std.http.Status,
+    body: []u8,
+};
+
+fn http_get_bounded(
+    client: *std.http.Client,
+    gpa: std.mem.Allocator,
+    url: []const u8,
+    extra_headers: []const std.http.Header,
+    max_bytes: usize,
+    timeout_secs: i64,
+) !HttpResponse {
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.GET, uri, .{
+        .redirect_behavior = .init(5),
+        .headers = .{ .user_agent = .{ .override = "protectorate" } },
+        .extra_headers = extra_headers,
+    });
+    defer req.deinit();
+
+    set_conn_timeouts(req.connection, timeout_secs);
+    try req.sendBodiless();
+
+    const redirect_buffer = try gpa.alloc(u8, 8 * 1024);
+    defer gpa.free(redirect_buffer);
+
+    var response = try req.receiveHead(redirect_buffer);
+    set_conn_timeouts(req.connection, timeout_secs);
+
+    if (response.head.status != .ok) {
+        req.payload_pending = true;
+        return .{ .status = response.head.status, .body = &.{} };
+    }
+    if (response.head.content_length) |cl| {
+        if (cl > max_bytes) {
+            req.payload_pending = true;
+            return error.StreamTooLong;
+        }
+    }
+
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try gpa.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try gpa.alloc(u8, std.compress.flate.max_window_len),
+        .compress => {
+            req.payload_pending = true;
+            return error.UnsupportedCompressionMethod;
+        },
+    };
+    defer if (decompress_buffer.len > 0) gpa.free(decompress_buffer);
+
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+
+    const bytes = reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| {
+        req.payload_pending = true;
+        switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            else => |e| return e,
+        }
+    };
+    return .{ .status = response.head.status, .body = bytes };
+}
+
+fn extract_release_info(
+    arena: std.mem.Allocator,
+    rel: std.json.Value,
+    want_asset: []const u8,
+    tag: []const u8,
+    parsed_v: version.Version,
+) !?ReleaseInfo {
+    const assets = json_util.value_array(rel, "assets") orelse return null;
+    var asset_url: ?[]const u8 = null;
+    var asset_name: ?[]const u8 = null;
+    var sums_url: ?[]const u8 = null;
+    var clients_list: std.ArrayList(ClientAsset) = .empty;
+    for (assets) |a| {
+        const name = json_util.value_str(a, "name") orelse continue;
+        const dl = json_util.value_str(a, "browser_download_url") orelse continue;
+        if (std.mem.eql(u8, name, "SHA256SUMS")) {
+            sums_url = dl;
+        } else if (std.mem.eql(u8, name, want_asset)) {
+            asset_url = dl;
+            asset_name = name;
+        } else if (is_known_client_asset(name)) {
+            try clients_list.append(arena, .{
+                .name = try arena.dupe(u8, name),
+                .url = try arena.dupe(u8, dl),
+            });
+        }
+    }
+    if (asset_url == null or sums_url == null or asset_name == null) return null;
+    return .{
+        .tag = try arena.dupe(u8, tag),
+        .version = parsed_v,
+        .asset_url = try arena.dupe(u8, asset_url.?),
+        .asset_name = try arena.dupe(u8, asset_name.?),
+        .sums_url = try arena.dupe(u8, sums_url.?),
+        .clients = clients_list.items,
+    };
+}
+
 pub fn check_latest_for_asset(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -183,70 +304,52 @@ pub fn check_latest_for_asset(
     want_tag_opt: ?[]const u8,
 ) !?ReleaseInfo {
     const cur = version.Version.parse_tag(current_str) orelse version.Version{ .major = 0, .minor = 0, .patch = 0 };
-    const url = try std.fmt.allocPrint(arena, "https://api.github.com/repos/{s}/releases?per_page=25", .{repo});
+    const api_headers = [_]std.http.Header{
+        .{ .name = "accept", .value = "application/vnd.github+json" },
+    };
 
     var client = init_http_client(arena, io);
     defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const res = try client.fetch(.{
-        .location = .{ .url = url },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "protectorate" } },
-        .extra_headers = &.{
-            .{ .name = "accept", .value = "application/vnd.github+json" },
-        },
-        .response_writer = &out.writer,
-    });
-    if (res.status != .ok) return error.HttpFailed;
 
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{}) catch return null;
-    if (root != .array) return null;
+    if (want_tag_opt) |want_tag| {
+        const url = try std.fmt.allocPrint(arena, "https://api.github.com/repos/{s}/releases/tags/{s}", .{ repo, want_tag });
+        const res = try http_get_bounded(&client, arena, url, &api_headers, max_api_bytes, http_timeout_secs);
+        if (res.status == .not_found) return null;
+        if (res.status != .ok) return error.HttpFailed;
+
+        const rel = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch return null;
+        if (rel != .object) return null;
+        if (json_util.value_bool(rel, "draft") == true) return null;
+        const tag = json_util.value_str(rel, "tag_name") orelse return null;
+        const parsed_v = version.Version.parse_tag(tag) orelse return null;
+        return try extract_release_info(arena, rel, want_asset, tag, parsed_v);
+    }
 
     var best: ?ReleaseInfo = null;
+    var page: usize = 1;
+    while (page <= release_pages_max) : (page += 1) {
+        const url = try std.fmt.allocPrint(
+            arena,
+            "https://api.github.com/repos/{s}/releases?per_page={d}&page={d}",
+            .{ repo, release_per_page, page },
+        );
+        const res = try http_get_bounded(&client, arena, url, &api_headers, max_api_bytes, http_timeout_secs);
+        if (res.status != .ok) return error.HttpFailed;
 
-    for (root.array.items) |rel| {
-        if (json_util.value_bool(rel, "draft") == true) continue;
-        const tag = json_util.value_str(rel, "tag_name") orelse continue;
-        const parsed_v = version.Version.parse_tag(tag) orelse continue;
+        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch return best;
+        if (root != .array) break;
 
-        if (want_tag_opt) |want_tag| {
-            if (!std.mem.eql(u8, tag, want_tag)) continue;
-        } else {
+        for (root.array.items) |rel| {
+            if (json_util.value_bool(rel, "draft") == true) continue;
+            const tag = json_util.value_str(rel, "tag_name") orelse continue;
+            const parsed_v = version.Version.parse_tag(tag) orelse continue;
             const baseline = if (best) |b| b.version else cur;
             if (!parsed_v.is_newer(baseline, channel)) continue;
-        }
-
-        const assets = json_util.value_array(rel, "assets") orelse continue;
-        var asset_url: ?[]const u8 = null;
-        var asset_name: ?[]const u8 = null;
-        var sums_url: ?[]const u8 = null;
-        var clients_list: std.ArrayList(ClientAsset) = .empty;
-        for (assets) |a| {
-            const name = json_util.value_str(a, "name") orelse continue;
-            const dl = json_util.value_str(a, "browser_download_url") orelse continue;
-            if (std.mem.eql(u8, name, "SHA256SUMS")) {
-                sums_url = dl;
-            } else if (std.mem.eql(u8, name, want_asset)) {
-                asset_url = dl;
-                asset_name = name;
-            } else if (is_known_client_asset(name)) {
-                try clients_list.append(arena, .{
-                    .name = try arena.dupe(u8, name),
-                    .url = try arena.dupe(u8, dl),
-                });
+            if (try extract_release_info(arena, rel, want_asset, tag, parsed_v)) |info| {
+                best = info;
             }
         }
-        if (asset_url != null and sums_url != null and asset_name != null) {
-            best = .{
-                .tag = try arena.dupe(u8, tag),
-                .version = parsed_v,
-                .asset_url = try arena.dupe(u8, asset_url.?),
-                .asset_name = try arena.dupe(u8, asset_name.?),
-                .sums_url = try arena.dupe(u8, sums_url.?),
-                .clients = clients_list.items,
-            };
-            if (want_tag_opt != null) break;
-        }
+        if (root.array.items.len < release_per_page) break;
     }
     return best;
 }
@@ -259,16 +362,10 @@ fn fetch_sums(
     var client = init_http_client(gpa, io);
     defer client.deinit();
 
-    var sums_aw: std.Io.Writer.Allocating = .init(gpa);
-    defer sums_aw.deinit();
-    const sums_res = try client.fetch(.{
-        .location = .{ .url = sums_url },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "protectorate" } },
-        .response_writer = &sums_aw.writer,
-    });
+    const sums_res = try http_get_bounded(&client, gpa, sums_url, &.{}, max_sums_bytes, http_timeout_secs);
     if (sums_res.status != .ok) return error.HttpFailed;
-    return try version.parse_sha256sums(gpa, sums_aw.written());
+    defer gpa.free(sums_res.body);
+    return try version.parse_sha256sums(gpa, sums_res.body);
 }
 
 fn find_sum_hex(entries: []const version.SumEntry, filename: []const u8) ?[64]u8 {
@@ -294,21 +391,17 @@ pub fn download_release_asset(
     var client = init_http_client(gpa, io);
     defer client.deinit();
 
-    var pkg_aw: std.Io.Writer.Allocating = .init(gpa);
-    defer pkg_aw.deinit();
-    const pkg_res = try client.fetch(.{
-        .location = .{ .url = info.asset_url },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "protectorate" } },
-        .response_writer = &pkg_aw.writer,
-    });
+    const pkg_res = try http_get_bounded(&client, gpa, info.asset_url, &.{}, max_asset_bytes, http_timeout_secs);
     if (pkg_res.status != .ok) return error.HttpFailed;
-    if (!version.verify_sha256(pkg_aw.written(), &want_hex)) {
+    errdefer gpa.free(pkg_res.body);
+
+    if (!version.verify_sha256(pkg_res.body, &want_hex)) {
+        gpa.free(pkg_res.body);
         return error.ChecksumMismatch;
     }
 
     return .{
-        .bytes = try gpa.dupe(u8, pkg_aw.written()),
+        .bytes = pkg_res.body,
         .sha256_hex = want_hex,
     };
 }
@@ -366,20 +459,14 @@ pub fn cache_release_clients(
     for (info.clients) |ca| {
         const want_hex = find_sum_hex(entries, ca.name) orelse continue;
 
-        var dl_aw: std.Io.Writer.Allocating = .init(gpa);
-        defer dl_aw.deinit();
-        const dl_res = client.fetch(.{
-            .location = .{ .url = ca.url },
-            .method = .GET,
-            .headers = .{ .user_agent = .{ .override = "protectorate" } },
-            .response_writer = &dl_aw.writer,
-        }) catch continue;
+        const dl_res = http_get_bounded(&client, gpa, ca.url, &.{}, max_asset_bytes, http_timeout_secs) catch continue;
         if (dl_res.status != .ok) continue;
-        if (!version.verify_sha256(dl_aw.written(), &want_hex)) continue;
+        defer gpa.free(dl_res.body);
+        if (!version.verify_sha256(dl_res.body, &want_hex)) continue;
 
         const tmp_name = try std.fmt.allocPrint(gpa, "{s}.tmp", .{ca.name});
         defer gpa.free(tmp_name);
-        try tag_dir.writeFile(io, .{ .sub_path = tmp_name, .data = dl_aw.written() });
+        try tag_dir.writeFile(io, .{ .sub_path = tmp_name, .data = dl_res.body });
         try std.Io.Dir.rename(tag_dir, tmp_name, tag_dir, ca.name, io);
     }
 }
@@ -396,19 +483,13 @@ pub fn stage_from_url(
     var client = init_http_client(gpa, io);
     defer client.deinit();
 
-    var pkg_aw: std.Io.Writer.Allocating = .init(gpa);
-    defer pkg_aw.deinit();
-    const pkg_res = try client.fetch(.{
-        .location = .{ .url = url },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "protectorate" } },
-        .response_writer = &pkg_aw.writer,
-    });
+    const pkg_res = try http_get_bounded(&client, gpa, url, &.{}, max_asset_bytes, http_timeout_secs);
     if (pkg_res.status != .ok) return error.HttpFailed;
+    defer gpa.free(pkg_res.body);
 
     const clean_url = std.mem.sliceTo(url, '?');
     const asset_name = std.fs.path.basename(clean_url);
-    try stage_archive_bytes(gpa, io, releases_dir_path, tag, asset_name, expected_hex, pkg_aw.written(), component);
+    try stage_archive_bytes(gpa, io, releases_dir_path, tag, asset_name, expected_hex, pkg_res.body, component);
 }
 
 pub fn stage_archive_bytes(

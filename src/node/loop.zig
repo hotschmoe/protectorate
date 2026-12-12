@@ -238,6 +238,12 @@ pub const Server = struct {
     telemetry_inflight: bool = false,
     telemetry_next: u64 = 0,
     healthy_wanted: bool = false,
+    healthy_submitted: bool = false,
+    connected_gen: u64 = 0,
+    connected_next_id: u64 = 0,
+    heartbeat_seen: bool = false,
+    heartbeat_rx_serial: u64 = 0,
+    telemetry_while_connected: bool = false,
     threads: [workers_max]?std.Thread = @splat(null),
     alive: [workers_max]bool = @splat(false),
     live: usize = 0,
@@ -385,7 +391,19 @@ pub const Server = struct {
         if (!self.telemetry_inflight and now >= self.telemetry_next) {
             if (self.core.submit_task(.telemetry, 0)) self.telemetry_inflight = true else self.core.stalled = true;
         }
-        if (self.healthy_wanted and self.core.submit_task(.healthy, 0)) self.healthy_wanted = false;
+        if (!self.healthy_submitted and link.phase == .established and link.generation == self.connected_gen) {
+            if (!self.heartbeat_seen and link.next_id != self.connected_next_id) {
+                self.heartbeat_seen = true;
+                self.heartbeat_rx_serial = link.conn.rx_serial;
+            }
+            if (self.heartbeat_seen and self.telemetry_while_connected and link.conn.rx_serial > self.heartbeat_rx_serial) {
+                self.healthy_wanted = true;
+            }
+        }
+        if (self.healthy_wanted and self.core.submit_task(.healthy, 0)) {
+            self.healthy_wanted = false;
+            self.healthy_submitted = true;
+        }
         self.kick();
     }
 
@@ -402,11 +420,19 @@ pub const Server = struct {
 
     fn connected(context: *anyopaque) void {
         const self: *Server = @ptrCast(@alignCast(context));
-        self.healthy_wanted = true;
+        self.connected_gen = self.core.link.generation;
+        self.connected_next_id = self.core.link.next_id;
+        self.heartbeat_seen = false;
+        self.heartbeat_rx_serial = 0;
+        self.telemetry_while_connected = false;
         std.debug.print("node: connected to the hub\n", .{});
     }
 
-    fn disconnected(_: *anyopaque) void {
+    fn disconnected(context: *anyopaque) void {
+        const self: *Server = @ptrCast(@alignCast(context));
+        self.heartbeat_seen = false;
+        self.telemetry_while_connected = false;
+        self.healthy_wanted = false;
         std.debug.print("node: lost the hub; reconnecting\n", .{});
     }
 
@@ -430,6 +456,9 @@ pub const Server = struct {
                     self.full_len = self.staged_full_len;
                     @memcpy(self.beat[0..self.staged_beat_len], self.staged_beat[0..self.staged_beat_len]);
                     self.beat_len = self.staged_beat_len;
+                    if (established and self.core.link.generation == self.connected_gen) {
+                        self.telemetry_while_connected = true;
+                    }
                 }
             },
             .healthy, .request, .cleanup => {},
@@ -549,8 +578,13 @@ pub const Server = struct {
             .resolve => self.run_resolve(work.id),
             .telemetry => self.refresh_hello(arena),
             .healthy => {
-                const dir = std.fs.path.join(arena, &.{ self.cfg.home_path, "releases" }) catch return;
-                u_store.mark_healthy(self.cfg.gpa, self.cfg.io, dir) catch {};
+                const dir = std.fs.path.join(arena, &.{ self.cfg.home_path, "releases" }) catch |err| {
+                    std.log.warn("node: mark_healthy path error: {s}", .{@errorName(err)});
+                    return;
+                };
+                u_store.mark_healthy(self.cfg.gpa, self.cfg.io, dir) catch |err| {
+                    std.log.warn("node: mark_healthy failed in {s}: {s}", .{ dir, @errorName(err) });
+                };
             },
             .request => self.serve(arena, work),
             .cleanup => self.release_orphan(arena, work),

@@ -20,6 +20,7 @@ const JobEntry = struct {
     io: std.Io,
     runner: *Runner,
     id: []const u8,
+    seq: u64 = 0,
     job_dir_path: []const u8,
     log_path: []const u8,
     cwd: []const u8,
@@ -53,6 +54,8 @@ const JobEntry = struct {
     collecting: bool = false,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    thread_done: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(u32) = .init(1),
     started_ms: i64,
     proc_exited: std.atomic.Value(bool) = .init(false),
     kill_issued: bool = false,
@@ -89,6 +92,16 @@ const JobEntry = struct {
         };
     }
 
+    fn retain(self: *JobEntry) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *JobEntry) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.deinit();
+        }
+    }
+
     fn deinit(self: *JobEntry) void {
         if (self.thread) |t| t.join();
         self.gpa.free(self.id);
@@ -119,6 +132,7 @@ pub const Runner = struct {
     jobs_dir_path: []const u8,
     mu: std.Io.Mutex = .init,
     jobs: std.StringHashMapUnmanaged(*JobEntry) = .empty,
+    next_job_seq: u64 = 1,
     supervisor: ?std.Thread = null,
     supervisor_stop: std.atomic.Value(bool) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
@@ -154,9 +168,15 @@ pub const Runner = struct {
         self.mu.lockUncancelable(self.io);
         self.closed.store(true, .release);
         var list: std.ArrayList(*JobEntry) = .empty;
-        defer list.deinit(self.gpa);
+        defer {
+            for (list.items) |job| job.release();
+            list.deinit(self.gpa);
+        }
         var it = self.jobs.iterator();
-        while (it.next()) |e| list.append(self.gpa, e.value_ptr.*) catch break;
+        while (it.next()) |e| {
+            list.append(self.gpa, e.value_ptr.*) catch break;
+            e.value_ptr.*.retain();
+        }
         self.mu.unlock(self.io);
         for (list.items) |job| cancel_live(job);
     }
@@ -175,7 +195,7 @@ pub const Runner = struct {
 
         for (list.items) |job| {
             cancel_live(job);
-            job.deinit();
+            job.release();
         }
         list.deinit(self.gpa);
         self.gpa.free(self.jobs_dir_path);
@@ -191,22 +211,26 @@ pub const Runner = struct {
         self.mu.lockUncancelable(self.io);
         if (self.closed.load(.acquire)) {
             self.mu.unlock(self.io);
-            je.deinit();
+            je.release();
             return error.RunnerClosed;
         }
         if (self.jobs.get(req.job_id) != null) {
             self.mu.unlock(self.io);
-            je.deinit();
+            je.release();
             return (try self.known(arena, req.job_id)).?;
         }
+        je.seq = self.next_job_seq;
+        self.next_job_seq += 1;
         self.jobs.put(self.gpa, je.id, je) catch |err| {
             self.mu.unlock(self.io);
-            je.deinit();
+            je.release();
             return err;
         };
+        je.retain();
         self.mu.unlock(self.io);
+        defer je.release();
 
-        // From here the entry is published and is never freed before deinit: a failure turns it into a failed job.
+        // From here the entry is published and kept alive by refcounts: a failure turns it into a failed job.
         self.start_entry(je) catch |err| self.fail_start(je, err);
         self.ensure_supervisor();
         return je.info_snapshot(arena);
@@ -216,8 +240,10 @@ pub const Runner = struct {
     fn known(self: *Runner, arena: std.mem.Allocator, job_id: []const u8) !?msg.JobInfo {
         self.mu.lockUncancelable(self.io);
         const existing = self.jobs.get(job_id);
+        if (existing) |j| j.retain();
         self.mu.unlock(self.io);
         const job = existing orelse return null;
+        defer job.release();
         var waited: i64 = 0;
         job.mu.lockUncancelable(self.io);
         while (job.starting and waited < start_wait_ms) : (waited += 100) {
@@ -328,8 +354,10 @@ pub const Runner = struct {
     pub fn get_status(self: *Runner, arena: std.mem.Allocator, job_id: []const u8) !?msg.JobInfo {
         self.mu.lockUncancelable(self.io);
         const je = self.jobs.get(job_id);
+        if (je) |j| j.retain();
         self.mu.unlock(self.io);
         const job = je orelse return null;
+        defer job.release();
         self.renew_if_collecting(arena, job);
         return try job.info_snapshot(arena);
     }
@@ -337,10 +365,14 @@ pub const Runner = struct {
     pub fn list_all(self: *Runner, arena: std.mem.Allocator) ![]msg.JobInfo {
         self.mu.lockUncancelable(self.io);
         var refs: std.ArrayList(*JobEntry) = .empty;
-        defer refs.deinit(arena);
+        defer {
+            for (refs.items) |je| je.release();
+            refs.deinit(self.gpa);
+        }
         var it = self.jobs.iterator();
         while (it.next()) |e| {
-            try refs.append(arena, e.value_ptr.*);
+            refs.append(self.gpa, e.value_ptr.*) catch break;
+            e.value_ptr.*.retain();
         }
         self.mu.unlock(self.io);
 
@@ -354,8 +386,10 @@ pub const Runner = struct {
     pub fn cancel(self: *Runner, arena: std.mem.Allocator, job_id: []const u8) !?msg.JobInfo {
         self.mu.lockUncancelable(self.io);
         const je = self.jobs.get(job_id);
+        if (je) |j| j.retain();
         self.mu.unlock(self.io);
         const job = je orelse return null;
+        defer job.release();
         cancel_live(job);
         return try job.info_snapshot(arena);
     }
@@ -363,8 +397,14 @@ pub const Runner = struct {
     pub fn ack_job(self: *Runner, arena: std.mem.Allocator, job_id: []const u8) !?msg.AckJobReply {
         self.mu.lockUncancelable(self.io);
         const je = self.jobs.get(job_id);
+        if (je) |j| j.retain();
         self.mu.unlock(self.io);
         const job = je orelse return null;
+        defer job.release();
+        defer {
+            join_finished_thread(job);
+            self.cleanup_terminal_jobs();
+        }
 
         var lid_opt: ?[]u8 = null;
         var ep_opt: ?u64 = null;
@@ -404,8 +444,10 @@ pub const Runner = struct {
     ) !?struct { data: []const u8, eof: bool, next_offset: u64 } {
         self.mu.lockUncancelable(self.io);
         const je = self.jobs.get(job_id);
+        if (je) |j| j.retain();
         self.mu.unlock(self.io);
         const job = je orelse return null;
+        defer job.release();
         self.renew_if_collecting(arena, job);
 
         var f = std.Io.Dir.cwd().openFile(self.io, job.log_path, .{}) catch {
@@ -443,8 +485,10 @@ pub const Runner = struct {
     ) !?struct { data: []const u8, eof: bool, next_offset: u64, size_bytes: u64, sha256: []const u8 } {
         self.mu.lockUncancelable(self.io);
         const je = self.jobs.get(job_id);
+        if (je) |j| j.retain();
         self.mu.unlock(self.io);
         const job = je orelse return null;
+        defer job.release();
         self.renew_if_collecting(arena, job);
 
         job.mu.lockUncancelable(self.io);
@@ -462,8 +506,10 @@ pub const Runner = struct {
         job.mu.unlock(self.io);
 
         const abs = match_abs orelse return null;
-        var f = std.Io.Dir.cwd().openFile(self.io, abs, .{}) catch return null;
+        var f = std.Io.Dir.cwd().openFile(self.io, abs, .{ .follow_symlinks = false }) catch return null;
         defer f.close(self.io);
+        const st = f.stat(self.io) catch return null;
+        if (st.kind != .file) return null;
         const hex_dup = try arena.dupe(u8, &sha_hex);
         if (offset >= total_size) {
             return .{ .data = "", .eof = true, .next_offset = total_size, .size_bytes = total_size, .sha256 = hex_dup };
@@ -504,6 +550,72 @@ pub const Runner = struct {
         }
     }
 
+    const TerminalItem = struct {
+        je: *JobEntry,
+        collecting: bool,
+        seq: u64,
+    };
+
+    fn cleanup_terminal_jobs(self: *Runner) void {
+        var all_refs: std.ArrayList(*JobEntry) = .empty;
+        defer {
+            for (all_refs.items) |je| je.release();
+            all_refs.deinit(self.gpa);
+        }
+
+        self.mu.lockUncancelable(self.io);
+        var it = self.jobs.iterator();
+        while (it.next()) |e| {
+            all_refs.append(self.gpa, e.value_ptr.*) catch break;
+            e.value_ptr.*.retain();
+        }
+        self.mu.unlock(self.io);
+
+        var terminals: std.ArrayList(TerminalItem) = .empty;
+        defer terminals.deinit(self.gpa);
+
+        for (all_refs.items) |je| {
+            join_finished_thread(je);
+            je.mu.lockUncancelable(self.io);
+            const eligible = is_terminal(je.state) and !je.starting and je.thread == null;
+            const collecting = je.collecting;
+            const seq = je.seq;
+            je.mu.unlock(self.io);
+            if (eligible) {
+                terminals.append(self.gpa, .{ .je = je, .collecting = collecting, .seq = seq }) catch break;
+            }
+        }
+
+        if (terminals.items.len <= max_terminal_jobs) return;
+
+        std.mem.sort(TerminalItem, terminals.items, {}, struct {
+            fn less(_: void, a: TerminalItem, b: TerminalItem) bool {
+                if (a.collecting != b.collecting) return !a.collecting;
+                return a.seq < b.seq;
+            }
+        }.less);
+
+        const excess = terminals.items.len - max_terminal_jobs;
+        var removed: std.ArrayList(*JobEntry) = .empty;
+        defer {
+            for (removed.items) |je| je.release();
+            removed.deinit(self.gpa);
+        }
+
+        self.mu.lockUncancelable(self.io);
+        for (terminals.items[0..excess]) |item| {
+            if (self.jobs.fetchRemove(item.je.id)) |kv| {
+                removed.append(self.gpa, kv.value) catch {
+                    // Release directly if tracking list OOMs, after unlocking below.
+                    self.mu.unlock(self.io);
+                    kv.value.release();
+                    self.mu.lockUncancelable(self.io);
+                };
+            }
+        }
+        self.mu.unlock(self.io);
+    }
+
     fn fence_job_cb(
         ctx: ?*anyopaque,
         io: std.Io,
@@ -518,8 +630,10 @@ pub const Runner = struct {
 
         self.mu.lockUncancelable(io);
         const je = self.jobs.get(jid);
+        if (je) |j| j.retain();
         self.mu.unlock(io);
         const job = je orelse return true;
+        defer job.release();
 
         job.cancel_requested.store(true, .release);
         job.mu.lockUncancelable(io);
@@ -553,7 +667,17 @@ fn kill_job_proc(job: *JobEntry) void {
     job.mu.unlock(job.io);
 }
 
+fn join_finished_thread(job: *JobEntry) void {
+    if (!job.thread_done.load(.acquire)) return;
+    job.mu.lockUncancelable(job.io);
+    const thr = job.thread;
+    job.thread = null;
+    job.mu.unlock(job.io);
+    if (thr) |t| t.join();
+}
+
 fn run_job_thread(job: *JobEntry) void {
+    defer job.thread_done.store(true, .release);
     var arena_st = std.heap.ArenaAllocator.init(job.gpa);
     defer arena_st.deinit();
     const arena = arena_st.allocator();
@@ -741,6 +865,10 @@ fn run_job_thread(job: *JobEntry) void {
 
 const pipe_chunk = 4096;
 const start_wait_ms = 5_000;
+const max_terminal_jobs: usize = 128;
+const max_log_bytes: u64 = 64 << 20;
+const log_truncated_notice = "\n[protectorate-node] log output truncated at 64 MiB limit\n";
+const log_content_cap: u64 = max_log_bytes - log_truncated_notice.len;
 
 /// Copies a job's stdout and stderr into its log from this one thread until both pipes close.
 fn pump_output(job: *JobEntry, child: *std.process.Child, log_file: ?std.Io.File) void {
@@ -758,8 +886,13 @@ fn pump_output(job: *JobEntry, child: *std.process.Child, log_file: ?std.Io.File
         batch.addAt(@intCast(i), .{ .file_read_streaming = .{ .file = file, .data = &vectors[i] } });
         open[i] = true;
     }
+
+    var tail_buf: [log_truncated_notice.len]u8 = undefined;
+    var tail_len: usize = 0;
+    var truncated = false;
+
     while (open[0] or open[1]) {
-        batch.awaitConcurrent(io, .none) catch return;
+        batch.awaitConcurrent(io, .none) catch break;
         while (batch.next()) |completion| {
             const i = completion.index;
             const n = completion.result.file_read_streaming catch 0;
@@ -767,14 +900,44 @@ fn pump_output(job: *JobEntry, child: *std.process.Child, log_file: ?std.Io.File
                 open[i] = false;
                 continue;
             }
-            job.mu.lockUncancelable(io);
-            if (log_file) |lf| {
-                lf.writePositionalAll(io, buffers[i][0..n], job.log_bytes) catch {};
+            if (!truncated) {
+                job.mu.lockUncancelable(io);
+                const written_total = job.log_bytes + tail_len;
+                var rem = buffers[i][0..n];
+                if (written_total < log_content_cap) {
+                    const room: usize = @intCast(@min(@as(u64, rem.len), log_content_cap - written_total));
+                    if (log_file) |lf| {
+                        lf.writePositionalAll(io, rem[0..room], job.log_bytes) catch {};
+                    }
+                    job.log_bytes += room;
+                    rem = rem[room..];
+                }
+                if (rem.len > 0) {
+                    if (tail_len + rem.len <= log_truncated_notice.len) {
+                        @memcpy(tail_buf[tail_len .. tail_len + rem.len], rem);
+                        tail_len += rem.len;
+                    } else {
+                        if (log_file) |lf| {
+                            lf.writePositionalAll(io, log_truncated_notice, job.log_bytes) catch {};
+                        }
+                        job.log_bytes += log_truncated_notice.len;
+                        tail_len = 0;
+                        truncated = true;
+                    }
+                }
+                job.mu.unlock(io);
             }
-            job.log_bytes += n;
-            job.mu.unlock(io);
             batch.addAt(i, .{ .file_read_streaming = .{ .file = files[i].?, .data = &vectors[i] } });
         }
+    }
+
+    if (!truncated and tail_len > 0) {
+        job.mu.lockUncancelable(io);
+        if (log_file) |lf| {
+            lf.writePositionalAll(io, tail_buf[0..tail_len], job.log_bytes) catch {};
+        }
+        job.log_bytes += tail_len;
+        job.mu.unlock(io);
     }
 }
 
@@ -784,6 +947,7 @@ const supervise_tick_ms = 250;
 fn supervise_jobs(self: *Runner) void {
     var arena_st = std.heap.ArenaAllocator.init(self.gpa);
     defer arena_st.deinit();
+    var clean_tick: usize = 0;
     while (!self.supervisor_stop.load(.acquire)) {
         self.io.sleep(.fromMilliseconds(supervise_tick_ms), .awake) catch return;
         _ = arena_st.reset(.retain_capacity);
@@ -791,9 +955,20 @@ fn supervise_jobs(self: *Runner) void {
         var live: std.ArrayList(*JobEntry) = .empty;
         self.mu.lockUncancelable(self.io);
         var it = self.jobs.iterator();
-        while (it.next()) |e| live.append(arena, e.value_ptr.*) catch break;
+        while (it.next()) |e| {
+            live.append(self.gpa, e.value_ptr.*) catch break;
+            e.value_ptr.*.retain();
+        }
         self.mu.unlock(self.io);
         for (live.items) |job| supervise_one(self, arena, job);
+        for (live.items) |job| job.release();
+        live.deinit(self.gpa);
+
+        clean_tick += 1;
+        if (clean_tick >= 4) {
+            clean_tick = 0;
+            self.cleanup_terminal_jobs();
+        }
     }
 }
 
@@ -836,21 +1011,59 @@ fn supervise_one(self: *Runner, arena: std.mem.Allocator, job: *JobEntry) void {
     job.mu.unlock(job.io);
 }
 
+fn is_safe_artifact_rel(rel: []const u8) bool {
+    if (rel.len == 0) return false;
+    if (std.fs.path.isAbsolute(rel)) return false;
+    if (std.mem.findPos(u8, rel, 0, "..") != null) return false;
+    var segs = std.mem.tokenizeAny(u8, rel, "/\\");
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn open_artifact_nofollow(io: std.Io, base_path: []const u8, rel: []const u8) ?std.Io.File {
+    var base_dir = std.Io.Dir.cwd().openDir(io, base_path, .{}) catch return null;
+    defer base_dir.close(io);
+
+    // Reject symlinks on intermediate directory segments as well as the leaf file.
+    var i: usize = 0;
+    while (i < rel.len) : (i += 1) {
+        if (rel[i] == '/' or rel[i] == '\\') {
+            if (i > 0) {
+                const st = base_dir.statFile(io, rel[0..i], .{ .follow_symlinks = false }) catch return null;
+                if (st.kind == .sym_link) return null;
+            }
+        }
+    }
+    const leaf_st = base_dir.statFile(io, rel, .{ .follow_symlinks = false }) catch return null;
+    if (leaf_st.kind != .file) return null;
+
+    var f = base_dir.openFile(io, rel, .{ .follow_symlinks = false }) catch return null;
+    const fst = f.stat(io) catch {
+        f.close(io);
+        return null;
+    };
+    if (fst.kind != .file) {
+        f.close(io);
+        return null;
+    }
+    return f;
+}
+
 fn collect_artifacts(job: *JobEntry) void {
     for (job.decl_artifacts) |rel| {
-        if (std.fs.path.isAbsolute(rel)) continue;
-        if (std.mem.findPos(u8, rel, 0, "..") != null) continue;
-        const cand = std.fs.path.join(job.gpa, &.{ job.cwd, rel }) catch continue;
-        var file_opt: ?std.Io.File = std.Io.Dir.cwd().openFile(job.io, cand, .{}) catch null;
-        var chosen_path = cand;
+        if (!is_safe_artifact_rel(rel)) continue;
+        var chosen_path = std.fs.path.join(job.gpa, &.{ job.cwd, rel }) catch continue;
+        var file_opt: ?std.Io.File = open_artifact_nofollow(job.io, job.cwd, rel);
         if (file_opt == null) {
-            job.gpa.free(cand);
-            const alt = std.fs.path.join(job.gpa, &.{ job.job_dir_path, rel }) catch continue;
-            file_opt = std.Io.Dir.cwd().openFile(job.io, alt, .{}) catch {
-                job.gpa.free(alt);
+            job.gpa.free(chosen_path);
+            chosen_path = std.fs.path.join(job.gpa, &.{ job.job_dir_path, rel }) catch continue;
+            file_opt = open_artifact_nofollow(job.io, job.job_dir_path, rel);
+            if (file_opt == null) {
+                job.gpa.free(chosen_path);
                 continue;
-            };
-            chosen_path = alt;
+            }
         }
         defer file_opt.?.close(job.io);
 
