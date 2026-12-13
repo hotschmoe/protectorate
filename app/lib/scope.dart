@@ -11,6 +11,8 @@ class AppScope extends InheritedWidget {
     super.key,
     required this.hub,
     required this.state,
+    required this.connected,
+    this.hubError,
     required this.go,
     required this.openSleeve,
     required this.openNode,
@@ -26,6 +28,8 @@ class AppScope extends InheritedWidget {
 
   final HubClient hub;
   final HubState state;
+  final bool connected;
+  final String? hubError;
   final void Function(Screen) go;
   final void Function(String sleeveId) openSleeve;
   final void Function(String nodeId) openNode;
@@ -59,5 +63,11 @@ class AppScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(AppScope old) =>
-      old.state != state || old.dark != dark || old.hub != hub || old.hubUrl != hubUrl;
+      old.state != state ||
+      old.dark != dark ||
+      old.hub != hub ||
+      old.hubUrl != hubUrl ||
+      old.hubToken != hubToken ||
+      old.connected != connected ||
+      old.hubError != hubError;
 }

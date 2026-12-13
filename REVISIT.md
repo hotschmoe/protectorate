@@ -123,23 +123,23 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
 - **F-keys in the web build**: the browser may keep some keys (F12 always opens devtools; F5 and F11
   depend on the browser). Right: check per browser; the sidebar and the command palette (Esc,
   Ctrl+K; `app/lib/shell.dart`) cover every F-key screen meanwhile.
-- **Journal retention** (`src/journal/store.zig`): every segment (rotated at 64 MiB,
-  `max_segment_bytes`) is kept forever, because nothing prunes them. `write_snapshot` exists but
-  nothing calls it, and `replay_into` reads only segments. Right: a retention rule (keep the last N
-  snapshots and their segments, archive the rest into backups) once the owner approves deleting old
-  segments. The stream log is bounded on purpose (below): its messages are derived output, not the
-  record.
-- **State records are kept forever** (`src/core/state.zig`, `src/core/apply.zig`): every approval,
-  job and rollout stays in the state, and removed sleeves and nodes are only flagged. There is no
-  State encoding (`src/core/codec.zig` encodes events only), so the journal is only ever replayed
-  from the start of the first segment (`JournalStore.replay_into`). Right: a versioned State codec
-  for `JournalStore.write_snapshot`, then pruning terminal records once they are reported and older
-  than the snapshot.
-- **Hub polls every in-flight job every second** (`src/hub/runtime.zig`, `poll_inflight_jobs`,
-  `tick_loop`): each job that is not terminal and has a node gets a status call once a second, with
-  no backoff, whatever its lease. A lease that expires (`job_lease_ms`, 5 min, `handle_tick` in
-  `src/core/apply.zig`) emits `verify_job`, whose executor (`verify_job_async`) does nothing. Right:
-  per-job backoff driven by the lease, and a real verify probe.
+- **Journal retention** (`src/journal/store.zig`): `JournalStore.checkpoint` now snapshots at
+  `checkpoint_every_events` (2000) or `checkpoint_bytes` (4 MiB) and on clean shutdown, rotates to
+  a fresh tail segment, keeps `keep_snapshots` (2) newest snapshots, and prunes superseded
+  segments. `load_latest_snapshot` fails with `JournalCorrupted` if snapshot files exist on disk
+  and every one fails validation/decoding. Checkpoint errors are logged on shutdown and commit
+  instead of failing open silently. The stream log is bounded on purpose (below): its messages are
+  derived output, not the record.
+- **State records are bounded and snapshotted** (`src/core/state.zig`, `src/core/snapshot.zig`,
+  `src/core/apply.zig`): terminal jobs and approvals are pruned in working state, a binary
+  `snapshot.zig` v2 codec + `state_hash` round-trips full live state on checkpoint/replay, and
+  removed sleeves/nodes stay flagged in state. Right: archive or prune cold removed flags across
+  long-lived hubs if counts ever grow large.
+- **Hub polls in-flight jobs every second** (`src/hub/runtime.zig`, `poll_inflight_jobs`,
+  `verify_job_async`, `tick_loop`): each active job still polls once per second with no backoff,
+  while `verify_job_async` now probes the node via `fleet_srv.job_status` and commits `job_verified`
+  so long-running jobs do not time out into `lost`. Right: per-job polling backoff driven by the
+  remaining lease.
 - **Linux job fencing falls back to a process group** (`src/sandbox/exec.zig`, `ProcessGuard`,
   `create_job_cgroup`): the node makes one cgroup per job under its own cgroup (`cgroup.kill`,
   `memory.max`). When that cgroup is not writable it uses the process group plus a `/proc` scan for
@@ -148,11 +148,10 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   has no `Delegate=`. Right: the system service's delegated cgroup subtree, one cgroup per job with
   `cgroup.kill`, and no fallback.
 - **Job isolation is limits only** (`src/node/runner.zig`): a job gets its timeout, an optional
-  `mem_bytes` limit (cgroup `memory.max`, or the Job Object memory limit on Windows) and the process
-  guard, and runs as the agent's user with the agent's environment plus the `PROTECTORATE_*` ids.
-  The log is not capped (`pump_fn` appends all output). There is no `cpu.max` or `pids.max`, no
-  namespaces and no `mode` (sandboxed, plain, admin). Right:
-  `docs/design/nodes-ci-deliverables-verus.md` 1.3.
+  `mem_bytes` limit (cgroup `memory.max`, or the Job Object memory limit on Windows), a 64 MiB
+  log cap (`max_log_bytes`), and the process guard, and runs as the agent's user with the agent's
+  environment plus the `PROTECTORATE_*` ids. There is no `cpu.max` or `pids.max`, no namespaces and
+  no `mode` (sandboxed, plain, admin). Right: `docs/design/nodes-ci-deliverables-verus.md` 1.3.
 - **No runner account** (`src/node/service.zig`, `src/sandbox/exec.zig`; D11): jobs run as the
   agent's account, so as root for a system systemd unit and LocalSystem for the Windows service made
   by `sc.exe create`, inside a Job Object with kill-on-close. SPEC 2 principle 10 (2026-11-01)
@@ -168,11 +167,10 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   lowered (the node has no priority change on either OS). UNKNOWN changes nothing mid-job and does
   not block a start either (`dispatch_ready_jobs` skips only PRESENT nodes). Right: decide whether a
   detector failing mid-job should lower jobs too, and whether UNKNOWN should block a start.
-- **Node jobs have no bound** (`src/node/runner.zig`): every job stays in the node's in-memory table
-  and its `jobs/<id>/` directory (log, and the working directory when the job has no `cwd`) stays on
-  disk; `ack_job` only releases the lease and deletes nothing. The hub acks after collection
-  (`poll_inflight_jobs`), so the growth is the node's own. Right: remove the entry and directory on
-  ack after a retention period, and have `doctor` report old uncollected jobs.
+- **Node job table is bounded in memory; disks stay** (`src/node/runner.zig`): terminal entries in
+  the node's in-memory table are joined and capped at 128 (`cleanup_terminal_jobs`), while
+  `jobs/<id>/` directories stay on disk after `ack_job`. Right: remove old job directories on ack
+  after a retention period, and have `doctor` report uncollected jobs.
 - **The sleeve sandbox hides only credentials, not other workspaces** (`src/hub/runtime.zig`,
   `launch_driver`; `src/sandbox/spec.zig`, `build_bwrap_argv`): `/` is bound read-only, the sleeve's
   workspace and git dirs read-write, and only the default credential paths under the host home
@@ -194,30 +192,28 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
 - **Hub Git runs outside the sandbox** (`src/hub/git.zig`): Git still runs as the hub user and
   honors configuration for filters, credential helpers, and transports. A read-only sandbox
   runner or narrower configuration policy would contain those effects.
-- **Provision has no completion barrier** (`src/hub/git.zig`, `provision_worktree`): an existing
-  worktree directory counts as provisioned, so a directory left by a cut-short `worktree add` is
-  reused as it is. If both `worktree add` forms fail in a git repo, the function falls back to
-  creating an empty directory instead of failing. Right: a marker written after the layout is whole,
-  and a failed provision when git refuses.
-- **FetchArtifact buffers the whole file and hashes it once** (`src/node/runner.zig`
-  `read_artifact`, `collect_artifacts`; `src/hub/fleet.zig` `fetch_artifact`): the node hashes each
-  declared artifact when the job ends; the hub reads 256 KiB slices into memory, compares the
-  SHA-256 at the end and writes the file. There is no size limit and no retry, and a file changed
-  after collection fails with `ChecksumMismatch`. Only single files are collected, and the path
-  check is lexical (no absolute path, no `..`), so a symlink inside the job's directory is followed.
-  Right: a bounded archive when jobs return trees, a size limit, and opening without following
-  symlinks.
+- **Git worktree provision fails cleanly on error** (`src/hub/git.zig`, `provision_worktree`): an
+  existing directory still short-circuits as provisioned, while failed `git worktree add` or
+  non-git base repos now return `GitWorktreeAddFailed` / `NotAGitRepo` instead of creating an
+  empty directory. Right: write a completion marker after `worktree add` finishes.
+- **FetchArtifact hashes whole declared artifacts** (`src/node/runner.zig` `read_artifact`,
+  `collect_artifacts`, `src/hub/artifact_sink.zig`, `src/hub/fleet.zig`): the node rejects symlinks
+  along intermediate directory segments and leaf files (`.follow_symlinks = false`) and caps sizes,
+  and `artifact_sink.zig` validates IDs, relative paths, and 64-hex SHA-256 digests, though it
+  still buffers hashes rather than streaming. Right: chunked streaming hashing if artifacts outgrow
+  memory.
 - **The scheduler picks the first eligible node by id** (`src/core/apply.zig`,
   `dispatch_ready_jobs`): approved, online, not removed, not excluded, `jobs_policy` not none,
   presence not PRESENT (unless `even_if_present`), matching target node and arch; the lowest node id
   wins, with no look at load or free slots. It runs on job and node events and on every 10 s Tick. A
   node's own admission queue (`src/node/admission.zig`) holds the excess; there is no fairness
   between requesters. Right: node slots from the inventory and a queue per requester.
-- **Hub job logs are mirrored by re-fetching** (`src/hub/runtime.zig`, `poll_inflight_jobs`): while
-  a job runs, each poll fetches the first 1 MiB of the node's log from offset 0 and rewrites the
-  hub's copy, so `job log` lags up to a second and anything past 1 MiB never reaches the hub.
-  `GetJobLog` (`src/hub/api_dispatch.zig`) reads the whole mirror, up to 16 MiB. Right: a log follow
-  RPC that pushes appended bytes, fetched by offset.
+- **Hub job logs are mirrored incrementally** (`src/hub/runtime.zig`, `poll_inflight_jobs`,
+  `fetch_log_mirror`): while a job runs, each 1 s poll fetches up to 1 MiB from `jm.log_bytes` and
+  writes positionally up to `log_mirror_max` (16 MiB), fetching any remaining bytes up to 16 MiB on
+  terminal state. `GetJobLog` (`src/hub/api_dispatch.zig`) reads the mirrored file up to 16 MiB.
+  Output past 16 MiB stays on the node only. Right: a push-based stream if live logs need <1 s lag
+  or tailing past 16 MiB.
 - **Hub job metadata is memory only** (`src/hub/runtime.zig`, `JobMeta` in `job_meta`): the request
   record (argv, cwd, declared artifacts, limits), the artifact results, the log path and the lease
   ids live only in memory, while the journaled `JobRecord` holds just the state. After a hub restart
@@ -249,20 +245,24 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   report from <name>] ...`, since a prompt has no sender field; mail from Envoy and owner messages
   arrive unprefixed, and the transcript's `user_message.from` is always "owner". Right: revisit if a
   harness grows a sender field, and record the real sender in the transcript entry.
-- **The brief is a stub** (`src/hub/brief.zig`, `write_handoff`): one markdown file per sleeve with
-  the generation, the cause and a fixed one-line summary ("Auto handoff", "Context ceiling reached;
-  auto-handoff", "Terminal takeover handoff"). It has no workspace facts, no pre-run history hits,
-  no planned-resleeve summary and no checkpoint id.
+- **Handoff brief skips semantic summarization** (`src/hub/brief.zig`, `src/hub/runtime.zig`,
+  `write_sleeve_brief`): one markdown file per sleeve written before generation swaps/takeovers
+  with retiring harness/model/turn/context/budget/status metadata, queued inbox mail, active child
+  sleeves, workspace git branch/commits/status, relevant history hits, and the last assistant reply
+  (injected on fresh resleeves, skipped on in-place `resume_id` crash recoveries). No separate
+  checkpoint id or LLM-distilled summary yet.
 - **Ticks are journaled** (`src/hub/runtime.zig`, `tick_loop`, `commit`): a Tick event every 10 s is
   appended and fsynced, 8640 frames a day, and replay applies each one. Right: the State codec and
   snapshots (above).
-- **Transcripts never rotate** (`src/hub/transcript.zig`): one JSONL per sleeve, and every read
-  loads and parses the whole file to find its range. A file over 64 MiB reads as an empty
-  transcript. Fast: an offset index.
-- **Long calls past eight get 503** (`src/hub/http_server.zig`, the long worker pool): `Wait`,
-  `EnvoyWait`, `AcquireLease`, `SpawnSleeve`, `RemoveSleeve`, `GitPush`, `RunJob` and the update
-  calls run on 8 long workers with no queue, so a ninth concurrent one is refused at once rather than
-  queued. Right: continuations (a waiting call holds a slot, not a thread) if Envoy fans out.
+- **Transcripts tail-read without file rotation** (`src/hub/transcript.zig`): one JSONL per sleeve,
+  with default reads and `extract_reply` bounded to a 4-8 MiB tail window and `from_seq` reads
+  streaming line-by-line within a 16 MiB line limit rather than loading full multi-megabyte files.
+  Right: rotate or add a seek index if long histories need fast arbitrary-offset pagination.
+- **Long calls past 24 workers + 16 queued get 503** (`src/hub/http_server.zig`, the long worker pool):
+  `Wait`, `EnvoyWait`, `AcquireLease`, `SpawnSleeve`, `RemoveSleeve`, `GitPush`, `RunJob` and the
+  update calls run on 24 long workers with a bounded queue of 16 (`long_workers = 24`,
+  `long_queue = 16`), so up to 40 concurrent long calls are admitted before returning 503. Right:
+  continuations (a waiting call holds a slot, not a thread) if fan-out exceeds 40.
 - **A revoked caller's event stream stays open** (`src/hub/http_server.zig`, `handle_websocket`):
   the token is checked once when `/api/events` is opened. `revoke_device` (`src/hub/home.zig`) stops
   the token working for new requests but does not end streams already open, which keep receiving
@@ -273,15 +273,12 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   `make e2e` because it needs Chrome and the local model (`make app-e2e`). Reconnect backoff is 1
   to 30 s; a transcript keeps at most 2000 entries (`_Tx.keep`) with no paging back. Right: add
   paging when a chat scrolls past its first entry, and run the script in CI once a runner has Chrome.
-- **Pairing codes are unthrottled and short** (`src/hub/home.zig`, `create_pairing`,
-  `claim_pairing`, `random_short_code_alloc`): `AddDevice` makes a ten-minute, single-use code of 8
-  characters from a 32-letter alphabet, but only 6 random bytes feed it, so characters 7 and 8
-  repeat characters 1 and 2 (about 30 bits). `PairDevice` is public (`src/api/schema.zig`) and has
-  no attempt limit. Codes are saved in `auth.json` (mode 0600 off Windows) and survive a restart.
-  Device tokens are stored there in plain text and compared in constant time. `last_seen_ms` is
-  updated in memory on each request and reaches disk only at the next `auth.json` save. Right: 8
-  independent random characters, a per-address attempt limit if the hub is ever reachable beyond the
-  owner's networks, hashed device tokens, and a QR code in the app for scan to join.
+- **Pairing codes use 8 random bytes with a local rate limit** (`src/hub/home.zig`, `create_pairing`,
+  `claim_pairing`, `random_short_code_alloc`): `AddDevice` generates 8 independent random bytes
+  mapped to a 32-letter code, and `claim_pairing` enforces a 10-failure / 60s sliding-window rate
+  limit (`error.RateLimited`). Device tokens remain plaintext in `auth.json` (mode 0600 off
+  Windows). Right: per-address throttling if exposed beyond LAN/Tailscale, hashed device tokens,
+  and QR scan-to-join in the app.
 - **TakeoverTerminal only stops the managed sleeve** (`src/hub/runtime.zig` `takeover_sleeve`,
   `src/cli/commands.zig` `cmd_sleeve_attach`): the hub writes a handoff brief, posts a notice and
   stops the incarnation, and `sleeve attach` then runs the harness's own TUI with its resume flag in
@@ -294,26 +291,21 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   `/api/events`. The hub accepts `access_token` or `token` in the query of any request, where a
   reverse proxy's access log may record it. Right: a short-lived ticket from a POST, or a
   same-origin cookie for the web build the hub serves.
-- **Scopes are coarse** (`src/api/schema.zig` `Scope`, `src/hub/api_dispatch.zig`): owner, sleeve,
-  envoy_only or public per method, and the check only tests the kind of caller. `owner` admits the
-  owner token and paired devices, `envoy_only` adds Envoy, and `sleeve` admits any authenticated
-  caller. Each launched non-Envoy sleeve now receives an in-memory per-sleeve `PROTECTORATE_TOKEN`
-  (`HubHome.ensure_sleeve_token`) so `SendMessage` tags its mail as `[from sleeve <name>]` and
-  owner-only methods refuse it, but there is still no per-request subtree rule (own sleeve and
-  children). Envoy cannot `Decide` (owner scope), though the design lists answering sleeves as
-  Envoy's. Right: decide whether Envoy may answer tool approvals, enforce the subtree rule per
-  request, and mask `<home>/auth.json` inside sleeve sandboxes.
+- **Scopes and per-request checks** (`src/api/schema.zig` `Scope`, `src/hub/api_dispatch.zig`,
+  `src/hub/http_server.zig`, `src/hub/runtime.zig`): `.sleeve` tokens are restricted to own/child
+  subtrees on `GetTranscript`, `GetInbox`, `DropQueued`, `SearchHistory`, and `ReadHistory`,
+  restricted to static `--dir` previews inside their workspace on `StartPreview` and own previews on
+  `StopPreview`, excluded from `/api/events` (403 for `.sleeve`/`.envoy`), and `<home>/auth.json`
+  is masked inside Linux sleeve sandboxes. Envoy remains excluded from owner-only `Decide`. Right:
+  decide whether Envoy may answer non-D9 tool approvals.
 - **Large integers on web** (`app/lib/api/api.g.dart`, `src/tools/apigen.zig` `dart_type_name`):
   u64, i64, u32, i32 and usize fields are all Dart `int`, which on web is a JS double, exact only to
   2^53. Seqs, sizes and epoch ms stay far below; a random 64-bit value would not. Right: send such
   fields as strings if one ever appears.
-- **Job log text must be valid UTF-8** (`src/api/schema.zig` `JobLog`, `src/hub/api_dispatch.zig`
-  `GetJobLog`): a log page is sliced at a byte offset and limit and returned as the `text` string.
-  Zig's JSON writer emits a slice that is not valid UTF-8 as an array of byte values instead of a
-  string, which happens for a binary log or a page boundary that splits a multibyte character, and
-  the Dart client (`_string` in `api.g.dart`) then rejects the response. The hub reads at most 16
-  MiB of a log, and a larger log reads as empty. Right: base64 bytes, or pages cut on character
-  boundaries.
+- **Job log text requires valid UTF-8** (`src/api/schema.zig` `JobLog`, `src/hub/api_dispatch.zig`
+  `GetJobLog`): `GetJobLog` snaps offset/limit slice bounds to UTF-8 codepoint boundaries (up to 16
+  MiB), though arbitrary non-UTF-8 binary bytes emitted directly to logs would still serialize as
+  byte arrays in JSON. Right: sanitize or base64-encode binary job output.
 - **Torn tail versus corruption** (`src/journal/store.zig` `JournalStore.open`,
   `src/journal/codec.zig` `recovery`): a frame failing its CRC is cut as a torn append only when no
   intact frame follows it (`has_intact_frame_after`); otherwise open fails with `JournalCorrupted`.
@@ -354,12 +346,11 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   runs on real machines and `install.sh`'s real path against a scratch home with stand-in
   `systemctl` and `loginctl`; no real node install through an installer is recorded. Right: one real
   install each on a throwaway VM, then on a spare box.
-- **Approvals are core state and kept forever** (`src/core/apply.zig`, `src/core/state.zig`): the
-  ledger is journaled like every other record and never pruned. The hub never writes a snapshot
-  (`write_snapshot` in `src/journal/store.zig` has no caller), so replay reads every segment.
-  `allow_session` reaches the driver as given, but only Codex maps it to `acceptForSession`; Claude
-  and Grok treat it as allow once. Right: prune terminal approvals once they are older than a
-  snapshot, and keep session rules once a driver supports them.
+- **Approvals are core state and bounded by pruning** (`src/core/apply.zig`, `src/core/state.zig`):
+  terminal approvals are pruned past `max_terminal_approvals` (512), and `JournalStore.checkpoint`
+  writes periodic and shutdown snapshots (`keep_snapshots = 2`). `allow_session` reaches the
+  driver as given, but only Codex maps it to `acceptForSession`; Claude and Grok treat it as allow
+  once. Right: keep session rules once each driver supports them.
 - **A D9 call does not survive a restart** (`src/hub/runtime.zig` `gate_d9`, `src/core/apply.zig`):
   the API call waiting on an action approval holds its request thread (`d9_approval_timeout_secs`,
   300 s by default, at most 600) and dies with the hub. After a restart the approval stays pending
@@ -385,11 +376,11 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   with no windows keeps the previous windows if they are younger than 24 h and not yet reset.
   Readings are not journaled. Right: fine; persist the last good reading if a restart must keep
   dispatch weighting.
-- **A stuck quota read blocks every reader** (`src/quota/readers.zig`): only the Antigravity reader
-  has deadlines (5 s to connect, 10 s in all). The Claude, Codex, Grok and local readers call
-  `std.http.Client.fetch` with none, and the single refresh thread runs the readers one after
-  another, so one hung request stops all quota refreshes. Right: a deadline on every read, or a
-  killable helper process if a hung endpoint becomes a practical problem.
+- **Quota readers run sequentially with bounded HTTP requests** (`src/quota/readers.zig`): all
+  readers use `http_get_bounded` with 8 s `SO_RCVTIMEO`/`SO_SNDTIMEO` deadlines and a 256 KiB body
+  cap, and `poll_local` restricts `baseUrl` to loopback/LAN/Tailscale addresses and allowed API-key
+  env var prefixes (`PI_`, `LOCAL_LLM_`, `OPENAI_`, `VLLM_`, `LLAMA_`). They still run one after
+  another on the single quota thread. Right: parallelize readers across providers if timeouts accumulate.
 - **The MCP bridge has tools only** (`protectorate mcp [--envoy]`, `src/cli/mcp.zig`):
   line-delimited JSON-RPC answering `initialize`, `ping`, `tools/list` and `tools/call`, with a
   fixed protocol version 2024-11-05 (the client's is not negotiated). No resources, prompts or
@@ -541,10 +532,11 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   `DBUS_SESSION_BUS_ADDRESS` are absent and a project test that needs `systemd-run --user` fails
   inside a sleeve. Right: decide whether a sleeve gets its own user manager or a scope-local one, if
   such tests matter.
-- **Doctor ignores API-key env vars** (`src/doctor/doctor.zig`): `ANTHROPIC_API_KEY`,
-  `OPENAI_API_KEY` and `XAI_API_KEY` do not count as a login, since sleeves never see them (the
-  sandbox environment is an allowlist). Right: a deliberate API-key login per harness if API billing
-  is wanted for a sleeve.
+- **Doctor checks credential files and API-key env vars** (`src/doctor/doctor.zig`): `run_checks`
+  reports `.pi/agent/{models,auth}.json` and host `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+  `XAI_API_KEY`, `GEMINI_API_KEY` readiness, though sandboxed sleeves still exclude host API-key
+  env vars via `--clearenv`. Right: explicit per-harness credential injection if API billing is
+  wanted inside sandboxes.
 - **Rate limits are a failed turn, not a guardrail** (`src/drivers/protocol.zig`, `classify_error`;
   `src/hub/runtime.zig`, `on_driver_event`): a 429 or "overloaded" error is classed `rate_limit` and
   recorded as an error entry in the transcript; it does not resleeve or hold the queue, and the next
@@ -575,10 +567,11 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   return `Unsupported`, so at the Envoy ceiling the hub writes a handoff brief and resleeves the
   same harness instead of compacting. Right: map each harness's own compaction, checked against the
   real CLI.
-- **A compaction that never reports stays Compacting** (`src/drivers/claude.zig`): `compacting` is
-  set by `compact` and cleared only by a `compact_boundary` system message, and `send_user` and
-  `compact` return `Busy` while it is set; there is no failure notice and no timeout. Right: a
-  G6-like timeout for Compacting.
+- **Stuck compactions recover via timeout and fallbacks** (`src/core/apply.zig`, `src/drivers/claude.zig`,
+  `src/drivers/pi.zig`, `src/hub/runtime.zig`): core `.compacting` recovers on `compacted`, via a
+  60 s tick timeout (`start_timeout_ms`), or immediately when `compact_incarnation` fails or is
+  unsupported; `claude.zig` and `pi.zig` emit fallback `.compaction` events on error/`result` when
+  a boundary marker is omitted. Right: observe real Claude `/compact` outputs after CLI updates.
 - **The Envoy context ceiling counts the last model call's prompt** (`src/drivers/claude.zig`,
   `src/core/apply.zig`): Claude's input plus cache reads and writes of the turn's last assistant
   message become `context_tokens`, checked against `envoy_context_ceiling` (500k,
@@ -607,21 +600,19 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   With bearer tokens and no cookies a foreign page cannot ride a session, so this stays by decision.
   Right: an allow-list of the hub's own origin and the proxy's host before any cookie or ambient
   credential is added.
-- **History and transcripts ignore the caller's reach** (`src/hub/api_dispatch.zig`,
-  `GetTranscript`, `SearchHistory`, `ReadHistory`; `src/api/schema.zig`, scope `.sleeve`): these
-  methods are open to every authenticated caller, the envoy-only token included, and none checks
-  that the caller may reach the sleeve it names; `SearchHistory` takes `sleeves` only as a
-  filter. SPEC 3.7 and D26 limit a sleeve to its own docs, with a parent reading a child's
-  transcript, and Envoy and the owner unrestricted. This is the history side of "Scopes are
-  coarse". Right: issue per-sleeve credentials, derive the caller's sleeve from them, and apply the
-  reach rule inside these three methods before anything is read.
+- **History and transcripts enforce caller subtree reach** (`src/hub/api_dispatch.zig`,
+  `src/history/index.zig`): `GetTranscript`, `GetInbox`, `DropQueued`, `SearchHistory`, and
+  `ReadHistory` restrict `.sleeve` callers to their own sleeve and descendant children, while owner,
+  paired devices, and Envoy remain unrestricted. Right: re-verify whenever new history RPCs or roles
+  are added.
 - **An artifact refusal excludes the node** (`src/hub/runtime.zig`, `poll_inflight_jobs`;
   `src/core/apply.zig` `.job_failed`): a job whose artifact is over the cap or fails collection
   commits `job_failed`, and the existing rule then keeps that node out of placement for a while,
   as for any failure. Right: decide whether a collection failure should count against the node.
-- **The job log mirror re-reads from offset 0** (`src/hub/runtime.zig`, `fetch_log_mirror`):
-  every poll pulls the first 1 MiB of a running job's log again in 256 KiB pieces. Right: append
-  from the last offset.
+- **The job log mirror is capped at 16 MiB** (`src/hub/runtime.zig`, `fetch_log_mirror`):
+  `poll_inflight_jobs` fetches incrementally from `jm.log_bytes` (1 MiB per tick in-flight, full
+  remainder on terminal state) up to `log_mirror_max` (16 MiB). Right: tail-streaming past 16 MiB if
+  unbounded build logs need Hub mirroring.
 - **Git sleeve mounts require bubblewrap** (`src/sandbox/`): Landlock grants write access to
   whole trees and cannot exclude protected Git paths from the workspace grant. A Git checkout
   is refused when Landlock is the only Linux sandbox available.
@@ -684,10 +675,10 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   `running_release`): not from the executable that was launched. If `current.txt` is switched
   between exec and `Runtime.open`, the process marks the wrong release healthy. Right: have the
   supervisor pass the release tag, or resolve `/proc/self/exe` against `releases/<tag>`.
-- **A new journal segment's directory entry is not fsynced** (`src/journal/store.zig`,
-  `rotate_segment`): every append syncs its file, but the directory entry of a segment created at
-  a rollover is not synced, so a power loss right after a rollover can lose that segment. Right: sync
-  the journal directory after creating a segment.
+- **Journal directories and torn empty segments are handled** (`src/journal/store.zig`): POSIX
+  `sync_dir` fsyncs the journal directory after snapshot rename, segment rotation, and pruning, and
+  trailing <12-byte segments are treated as torn empty tails on open/replay. Right: add checksummed
+  lengths and headers as noted under "Torn tail versus corruption".
 - **One thread per live job, no cap on live jobs** (`src/node/runner.zig`): each job reads its stdout
   and stderr on its own thread through one bounded batched read, and one supervisor thread per node
   handles timeouts and lease renewals. Right: a live-job cap, or jobs on the node loop.

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const tiger = @import("../tiger.zig");
 const json_util = @import("../json_util.zig");
 const select = @import("select.zig");
@@ -210,8 +211,102 @@ pub fn read_all(
 
 fn read_json_rel(arena: std.mem.Allocator, io: std.Io, home: []const u8, rel: []const u8) !?std.json.Value {
     const p = try std.fs.path.join(arena, &.{ home, rel });
+    if (comptime builtin.os.tag == .linux) {
+        var lb: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().readLink(io, p, &lb)) |_| return null else |_| {}
+    }
     const raw = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(2 << 20)) catch return null;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
+}
+
+const BoundedHttpResponse = struct {
+    status: std.http.Status,
+    body: []const u8,
+};
+
+fn http_get_bounded(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    headers: std.http.Client.Request.Headers,
+    extra_headers: []const std.http.Header,
+) !BoundedHttpResponse {
+    const uri = try std.Uri.parse(url);
+    var client: std.http.Client = .{ .allocator = arena, .io = io };
+    defer client.deinit();
+    var req = try client.request(.GET, uri, .{
+        .redirect_behavior = @fromBackingInt(@intCast(3)),
+        .headers = headers,
+        .extra_headers = extra_headers,
+        .keep_alive = false,
+    });
+    defer req.deinit();
+    if (comptime builtin.os.tag != .windows) {
+        if (req.connection) |conn| {
+            const fd = conn.stream_reader.stream.socket.handle;
+            const tv = std.posix.timeval{ .sec = 8, .usec = 0 };
+            std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        }
+    }
+    try req.sendBodiless();
+    const redirect_buf = try arena.alloc(u8, 8 * 1024);
+    var response = try req.receiveHead(redirect_buf);
+    const decompress_buf: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    var transfer_buf: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+    const body_buf = try arena.alloc(u8, 256 * 1024);
+    var fixed_w = std.Io.Writer.fixed(body_buf);
+    _ = reader.streamRemaining(&fixed_w) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr().?,
+        error.WriteFailed => return error.ResponseTooLarge,
+    };
+    return .{ .status = response.head.status, .body = fixed_w.buffered() };
+}
+
+fn is_allowed_local_url(raw_url: []const u8) bool {
+    const uri = std.Uri.parse(raw_url) catch return false;
+    if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) return false;
+    const h = uri.host orelse return false;
+    const host = std.mem.trim(u8, h.percent_encoded, "[]");
+    if (std.mem.eql(u8, host, "localhost") or std.mem.eql(u8, host, "::1")) return true;
+    if (std.Io.net.Ip4Address.parse(host, 0)) |ip4| {
+        const b = ip4.bytes;
+        if (b[0] == 127 or b[0] == 10) return true;
+        if (b[0] == 172 and b[1] >= 16 and b[1] <= 31) return true;
+        if (b[0] == 192 and b[1] == 168) return true;
+        if (b[0] == 100 and b[1] >= 64 and b[1] <= 127) return true;
+        return false;
+    } else |_| {}
+    if (std.Io.net.Ip6Address.parse(host, 0)) |ip6| {
+        const b = ip6.bytes;
+        const lo = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        if (std.mem.eql(u8, &b, &lo)) return true;
+        if ((b[0] & 0xfe) == 0xfc) return true;
+        return false;
+    } else |_| {}
+    if (std.mem.endsWith(u8, host, ".local") or std.mem.endsWith(u8, host, ".ts.net")) return true;
+    return false;
+}
+
+fn resolve_local_api_key(env: ?*const std.process.Environ.Map, raw_api_key: []const u8) []const u8 {
+    if (env) |e| {
+        const allowed_prefix = std.mem.startsWith(u8, raw_api_key, "PI_") or
+            std.mem.startsWith(u8, raw_api_key, "LOCAL_LLM_") or
+            std.mem.startsWith(u8, raw_api_key, "OPENAI_") or
+            std.mem.startsWith(u8, raw_api_key, "VLLM_") or
+            std.mem.startsWith(u8, raw_api_key, "LLAMA_");
+        if (allowed_prefix) {
+            if (e.get(raw_api_key)) |v| return v;
+        }
+    }
+    return raw_api_key;
 }
 
 const GrokLogin = struct {
@@ -243,20 +338,17 @@ fn poll_claude(
     now_ms: i64,
 ) void {
     const auth = std.fmt.allocPrint(arena, "Bearer {s}", .{token}) catch return;
-    var client: std.http.Client = .{ .allocator = arena, .io = io };
-    defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const res = client.fetch(.{
-        .location = .{ .url = "https://api.anthropic.com/api/oauth/usage" },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "protectorate" } },
-        .extra_headers = &.{
+    const res = http_get_bounded(
+        arena,
+        io,
+        "https://api.anthropic.com/api/oauth/usage",
+        .{ .user_agent = .{ .override = "protectorate" } },
+        &.{
             .{ .name = "authorization", .value = auth },
             .{ .name = "anthropic-beta", .value = "oauth-2025-04-20" },
             .{ .name = "accept", .value = "application/json" },
         },
-        .response_writer = &out.writer,
-    }) catch |err| {
+    ) catch |err| {
         out_q.reading = .@"error";
         out_q.note = @errorName(err);
         return;
@@ -271,7 +363,7 @@ fn poll_claude(
         out_q.note = std.fmt.allocPrint(arena, "oauth usage http {d}", .{@intFromEnum(res.status)}) catch "oauth usage http error";
         return;
     }
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{}) catch {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch {
         out_q.reading = .@"error";
         out_q.note = "bad usage json";
         return;
@@ -357,16 +449,13 @@ fn poll_codex(
         hdr_len += 1;
     }
 
-    var client: std.http.Client = .{ .allocator = arena, .io = io };
-    defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const res = client.fetch(.{
-        .location = .{ .url = "https://chatgpt.com/backend-api/wham/usage" },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "protectorate" } },
-        .extra_headers = hdrs_buf[0..hdr_len],
-        .response_writer = &out.writer,
-    }) catch |err| {
+    const res = http_get_bounded(
+        arena,
+        io,
+        "https://chatgpt.com/backend-api/wham/usage",
+        .{ .user_agent = .{ .override = "protectorate" } },
+        hdrs_buf[0..hdr_len],
+    ) catch |err| {
         out_q.reading = .@"error";
         out_q.note = @errorName(err);
         return;
@@ -381,7 +470,7 @@ fn poll_codex(
         out_q.note = std.fmt.allocPrint(arena, "wham usage http {d}", .{@intFromEnum(res.status)}) catch "wham usage http error";
         return;
     }
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{}) catch {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch {
         out_q.reading = .@"error";
         out_q.note = "bad usage json";
         return;
@@ -452,20 +541,17 @@ fn poll_grok(
     now_ms: i64,
 ) void {
     const auth = std.fmt.allocPrint(arena, "Bearer {s}", .{key}) catch return;
-    var client: std.http.Client = .{ .allocator = arena, .io = io };
-    defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const res = client.fetch(.{
-        .location = .{ .url = "https://cli-chat-proxy.grok.com/v1/billing?format=credits" },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "protectorate" } },
-        .extra_headers = &.{
+    const res = http_get_bounded(
+        arena,
+        io,
+        "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+        .{ .user_agent = .{ .override = "protectorate" } },
+        &.{
             .{ .name = "authorization", .value = auth },
             .{ .name = "x-xai-token-auth", .value = "xai-grok-cli" },
             .{ .name = "accept", .value = "application/json" },
         },
-        .response_writer = &out.writer,
-    }) catch |err| {
+    ) catch |err| {
         out_q.reading = .@"error";
         out_q.note = @errorName(err);
         return;
@@ -480,7 +566,7 @@ fn poll_grok(
         out_q.note = std.fmt.allocPrint(arena, "grok billing http {d}", .{@intFromEnum(res.status)}) catch "grok billing http error";
         return;
     }
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{}) catch {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch {
         out_q.reading = .@"error";
         out_q.note = "bad billing json";
         return;
@@ -561,6 +647,12 @@ fn poll_local(
         out_q.note = "apiKey uses command; health check skipped";
         return;
     }
+    if (!is_allowed_local_url(base)) {
+        out_q.reading = .@"error";
+        out_q.fetched_at_ms = now_ms;
+        out_q.note = "local provider baseUrl must be loopback or LAN";
+        return;
+    }
     const trimmed = std.mem.trimEnd(u8, base, "/");
     const url = if (std.mem.endsWith(u8, trimmed, "/v1"))
         std.fmt.allocPrint(arena, "{s}/models", .{trimmed}) catch return
@@ -572,22 +664,20 @@ fn poll_local(
     hdrs_buf[hdr_len] = .{ .name = "accept", .value = "application/json" };
     hdr_len += 1;
     if (raw_api_key.len > 0) {
-        const resolved_k = if (env) |e| (e.get(raw_api_key) orelse raw_api_key) else raw_api_key;
+        const resolved_k = resolve_local_api_key(env, raw_api_key);
         const auth = std.fmt.allocPrint(arena, "Bearer {s}", .{resolved_k}) catch return;
         hdrs_buf[hdr_len] = .{ .name = "authorization", .value = auth };
         hdr_len += 1;
     }
 
     const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
-    var client: std.http.Client = .{ .allocator = arena, .io = io };
-    defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const res = client.fetch(.{
-        .location = .{ .url = url },
-        .method = .GET,
-        .extra_headers = hdrs_buf[0..hdr_len],
-        .response_writer = &out.writer,
-    }) catch |err| {
+    const res = http_get_bounded(
+        arena,
+        io,
+        url,
+        .{},
+        hdrs_buf[0..hdr_len],
+    ) catch |err| {
         out_q.reading = .@"error";
         out_q.fetched_at_ms = now_ms;
         out_q.note = std.fmt.allocPrint(arena, "offline ({s})", .{@errorName(err)}) catch "offline";
@@ -600,7 +690,7 @@ fn poll_local(
         out_q.note = std.fmt.allocPrint(arena, "offline (http {d})", .{@intFromEnum(res.status)}) catch "offline";
         return;
     }
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{}) catch {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch {
         out_q.reading = .@"error";
         out_q.fetched_at_ms = now_ms;
         out_q.note = "bad /models json";

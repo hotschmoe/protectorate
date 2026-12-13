@@ -278,6 +278,10 @@ pub const HistoryIndex = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        if (comptime @import("builtin").os.tag == .linux) {
+            var lb: [std.fs.max_path_bytes]u8 = undefined;
+            if (std.Io.Dir.cwd().readLink(self.io, file_path, &lb)) |_| return 0 else |_| {}
+        }
         var file = std.Io.Dir.cwd().openFile(self.io, file_path, .{}) catch return 0;
         defer file.close(self.io);
         const st = file.stat(self.io) catch return 0;
@@ -637,6 +641,7 @@ pub const HistoryIndex = struct {
         to_turn: ?u64,
         after_doc: ?u64,
         limit: usize,
+        allowed_sleeves: ?[]const []const u8,
     ) !ReadResult {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -664,6 +669,20 @@ pub const HistoryIndex = struct {
                     }
                     if (after_doc) |ad| {
                         if (d.id <= ad) continue;
+                    }
+                }
+                if (allowed_sleeves) |allowed| {
+                    const sl_ok = blk: {
+                        const ss = d.sleeve_sym orelse break :blk false;
+                        const sl_name = s.sym(ss);
+                        for (allowed) |want| {
+                            if (std.mem.eql(u8, sl_name, want)) break :blk true;
+                        }
+                        break :blk false;
+                    };
+                    if (!sl_ok) {
+                        if (doc_id != null) return error.PermissionDenied;
+                        continue;
                     }
                 }
                 if (list.items.len >= limit) {

@@ -23,9 +23,12 @@ pub const Claude = struct {
     running_request_id: ?[]const u8 = null,
     announced: bool = false,
     compacting: bool = false,
+    compact_result_pending: bool = false,
+    streamed_text_blks: u32 = 0,
+    streamed_thinking_blks: u32 = 0,
+    last_stream_idx: ?u64 = null,
     context_tokens: ?u64 = null,
     unechoed: std.ArrayList(Pending) = .empty,
-    done_uuids: std.ArrayList([]const u8) = .empty,
     approvals: std.StringHashMapUnmanaged(bool) = .empty,
     denied: std.StringHashMapUnmanaged(void) = .empty,
 
@@ -167,26 +170,42 @@ pub const Claude = struct {
     }
 
     fn on_stream_event(self: *Claude, arena: std.mem.Allocator, msg: std.json.Value, out: *proto.Out) !void {
-        _ = self;
         _ = arena;
         const ev = json_util.value_get(msg, "event") orelse return;
         const etype = json_util.value_str(ev, "type") orelse return;
-        if (std.mem.eql(u8, etype, "content_block_delta")) {
+        if (std.mem.eql(u8, etype, "message_start")) {
+            self.streamed_text_blks = 0;
+            self.streamed_thinking_blks = 0;
+            self.last_stream_idx = null;
+        } else if (std.mem.eql(u8, etype, "content_block_delta")) {
             const d = json_util.value_get(ev, "delta") orelse return;
             const dt = json_util.value_str(d, "type") orelse return;
             const idx_n = json_util.value_u64(ev, "index") orelse 0;
             var kbuf: [32]u8 = undefined;
             const key = std.fmt.bufPrint(&kbuf, "claude-blk-{d}", .{idx_n}) catch "claude-blk-0";
             if (std.mem.eql(u8, dt, "text_delta")) {
-                if (json_util.value_str(d, "text")) |t| try out.delta(false, key, t);
+                if (json_util.value_str(d, "text")) |t| {
+                    if (t.len > 0 and (self.last_stream_idx == null or self.last_stream_idx.? != idx_n)) {
+                        self.last_stream_idx = idx_n;
+                        self.streamed_text_blks += 1;
+                    }
+                    try out.delta(false, key, t);
+                }
             } else if (std.mem.eql(u8, dt, "thinking_delta")) {
-                if (json_util.value_str(d, "thinking")) |t| try out.delta(true, key, t);
+                if (json_util.value_str(d, "thinking")) |t| {
+                    if (t.len > 0 and (self.last_stream_idx == null or self.last_stream_idx.? != idx_n)) {
+                        self.last_stream_idx = idx_n;
+                        self.streamed_thinking_blks += 1;
+                    }
+                    try out.delta(true, key, t);
+                }
             }
         }
     }
 
     fn on_assistant(self: *Claude, arena: std.mem.Allocator, msg: std.json.Value, out: *proto.Out) !void {
         _ = arena;
+        try out.flush_open();
         const m = json_util.value_get(msg, "message") orelse return;
         if (json_util.value_get(m, "usage")) |u| {
             const total = (out.count_u64("input_tokens", json_util.value_get(u, "input_tokens") orelse .null) orelse 0) +|
@@ -201,9 +220,21 @@ pub const Claude = struct {
             var kbuf: [64]u8 = undefined;
             const key = std.fmt.bufPrint(&kbuf, "{s}-{d}", .{ msg_id, idx }) catch msg_id;
             if (std.mem.eql(u8, pt, "text")) {
-                if (json_util.value_str(part, "text")) |t| try out.finish_text(false, key, t);
+                if (json_util.value_str(part, "text")) |t| {
+                    if (t.len > 0 and self.streamed_text_blks > 0) {
+                        self.streamed_text_blks -= 1;
+                    } else {
+                        try out.finish_text(false, key, t);
+                    }
+                }
             } else if (std.mem.eql(u8, pt, "thinking")) {
-                if (json_util.value_str(part, "thinking")) |t| try out.finish_text(true, key, t);
+                if (json_util.value_str(part, "thinking")) |t| {
+                    if (t.len > 0 and self.streamed_thinking_blks > 0) {
+                        self.streamed_thinking_blks -= 1;
+                    } else {
+                        try out.finish_text(true, key, t);
+                    }
+                }
             } else if (std.mem.eql(u8, pt, "tool_use")) {
                 const tid = json_util.value_str(part, "id") orelse "";
                 const tname = json_util.value_str(part, "name") orelse "tool";
@@ -216,6 +247,9 @@ pub const Claude = struct {
                 }
             }
         }
+        self.streamed_text_blks = 0;
+        self.streamed_thinking_blks = 0;
+        self.last_stream_idx = null;
     }
 
     fn on_user(self: *Claude, arena: std.mem.Allocator, msg: std.json.Value, out: *proto.Out) !void {
@@ -227,7 +261,6 @@ pub const Claude = struct {
                 if (std.mem.eql(u8, p.uuid, uuid)) {
                     const req_id = p.request_id;
                     _ = self.unechoed.orderedRemove(idx);
-                    try self.done_uuids.append(out.alloc, p.uuid);
                     try out.emit(.{ .prompt_ack = .{
                         .request_id = req_id,
                         .ack = .confirmed,
@@ -309,7 +342,28 @@ pub const Claude = struct {
 
     fn on_result(self: *Claude, arena: std.mem.Allocator, msg: std.json.Value, out: *proto.Out) !void {
         _ = arena;
+        try out.flush_open();
         const is_err = json_util.value_bool(msg, "is_error") == true;
+        if (self.compact_result_pending) {
+            self.compact_result_pending = false;
+            if (is_err) {
+                if (json_util.value_str(msg, "result")) |err_txt| {
+                    if (err_txt.len > 0) try out.emit_error(proto.classify_error(err_txt), err_txt);
+                }
+            }
+            if (self.compacting) {
+                self.compacting = false;
+                try out.emit(.{ .compaction = .{
+                    .trigger = "manual",
+                    .tokens_before = self.context_tokens,
+                    .tokens_after = null,
+                } });
+            }
+            self.streamed_text_blks = 0;
+            self.streamed_thinking_blks = 0;
+            self.last_stream_idx = null;
+            return;
+        }
         const sub = json_util.value_str(msg, "subtype") orelse "";
         const stop: proto.Stop = if (std.mem.eql(u8, sub, "error_max_turns"))
             .max_turns
@@ -342,6 +396,10 @@ pub const Claude = struct {
         self.running = false;
         self.running_request_id = null;
         self.announced = false;
+        self.streamed_text_blks = 0;
+        self.streamed_thinking_blks = 0;
+        self.last_stream_idx = null;
+        self.unechoed.clearRetainingCapacity();
         self.approvals.clearRetainingCapacity();
         self.denied.clearRetainingCapacity();
     }
@@ -412,6 +470,7 @@ pub const Claude = struct {
             .message = .{ .role = "user", .content = "/compact" },
         }, null);
         self.compacting = true;
+        self.compact_result_pending = true;
     }
 };
 

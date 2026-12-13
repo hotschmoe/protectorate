@@ -33,9 +33,13 @@ pub const AdmissionManager = struct {
     fence_fn: ?FenceFn = null,
 
     stopping: std.atomic.Value(bool) = .init(false),
+    active_conns: std.atomic.Value(u32) = .init(0),
     tick_thread: ?std.Thread = null,
     sock_thread: ?std.Thread = null,
     sock_srv: if (builtin.os.tag != .windows) ?std.Io.net.Server else void = if (builtin.os.tag != .windows) null else {},
+
+    const max_sock_conns: u32 = 16;
+    const sock_timeout_secs: i64 = 10;
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -132,6 +136,12 @@ pub const AdmissionManager = struct {
         }
         if (self.sock_thread) |t| t.join();
         if (self.tick_thread) |t| t.join();
+        if (comptime builtin.os.tag != .windows) {
+            var waited_ms: u32 = 0;
+            while (self.active_conns.load(.acquire) > 0 and waited_ms < 12_000) : (waited_ms += 10) {
+                self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+        }
 
         if (comptime builtin.os.tag != .windows) {
             if (self.sock_srv) |*srv| {
@@ -649,6 +659,31 @@ pub const AdmissionManager = struct {
         }
     }
 
+    fn set_socket_timeouts(fd: std.Io.net.Socket.Handle, secs: i64) void {
+        if (comptime builtin.os.tag == .windows) return;
+        const tv: std.posix.timeval = .{ .sec = @intCast(secs), .usec = 0 };
+        const bytes = std.mem.asBytes(&tv);
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch {};
+    }
+
+    fn acquire_conn_slot(self: *AdmissionManager) bool {
+        while (true) {
+            const cur = self.active_conns.load(.acquire);
+            if (cur >= max_sock_conns) return false;
+            if (self.active_conns.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) return true;
+        }
+    }
+
+    fn sock_conn_thread(self: *AdmissionManager, stream_val: std.Io.net.Stream) void {
+        var stream = stream_val;
+        defer {
+            stream.close(self.io);
+            _ = self.active_conns.fetchSub(1, .acq_rel);
+        }
+        self.handle_sock_conn(&stream);
+    }
+
     fn sock_loop(self: *AdmissionManager) void {
         if (comptime builtin.os.tag == .windows) return;
         const srv = &(self.sock_srv orelse return);
@@ -661,8 +696,17 @@ pub const AdmissionManager = struct {
                 stream.close(self.io);
                 break;
             }
-            self.handle_sock_conn(&stream);
-            stream.close(self.io);
+            if (!self.acquire_conn_slot()) {
+                stream.close(self.io);
+                continue;
+            }
+            set_socket_timeouts(stream.socket.handle, sock_timeout_secs);
+            const t = std.Thread.spawn(.{}, sock_conn_thread, .{ self, stream }) catch {
+                stream.close(self.io);
+                _ = self.active_conns.fetchSub(1, .acq_rel);
+                continue;
+            };
+            t.detach();
         }
     }
 

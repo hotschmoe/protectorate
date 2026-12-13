@@ -77,6 +77,7 @@ pub const HubHome = struct {
     cache_path: []const u8,
     guides_path: []const u8,
     previews_path: []const u8,
+    auth_path: []const u8,
 
     mu: std.Io.Mutex = .init,
     hub_keypair: noise.KeyPair,
@@ -85,6 +86,9 @@ pub const HubHome = struct {
     hub_secret_hex: []const u8,
     devices: std.ArrayList(DeviceRecord) = .empty,
     pairing_codes: std.ArrayList(PairingRecord) = .empty,
+    pairing_fails: [10]i64 = @splat(0),
+    pairing_fail_head: usize = 0,
+    pairing_fail_len: usize = 0,
     sleeve_tokens: std.StringHashMapUnmanaged([]const u8) = .empty,
     config: ConfigFile,
 
@@ -129,6 +133,8 @@ pub const HubHome = struct {
         errdefer gpa.free(guides_path);
         const previews_path = try std.fs.path.join(gpa, &.{ root_path, "previews" });
         errdefer gpa.free(previews_path);
+        const auth_path = try std.fs.path.join(gpa, &.{ root_path, "auth.json" });
+        errdefer gpa.free(auth_path);
 
         for ([_][]const u8{
             "journal",
@@ -168,6 +174,7 @@ pub const HubHome = struct {
             .cache_path = cache_path,
             .guides_path = guides_path,
             .previews_path = previews_path,
+            .auth_path = auth_path,
             .hub_keypair = undefined,
             .owner_token = "",
             .envoy_token = "",
@@ -191,6 +198,7 @@ pub const HubHome = struct {
         self.gpa.free(self.cache_path);
         self.gpa.free(self.guides_path);
         self.gpa.free(self.previews_path);
+        self.gpa.free(self.auth_path);
         self.gpa.free(self.owner_token);
         self.gpa.free(self.envoy_token);
         self.gpa.free(self.hub_secret_hex);
@@ -306,7 +314,7 @@ pub const HubHome = struct {
         try self.save_auth_locked(root_dir);
     }
 
-    pub fn authorize(self: *HubHome, token: []const u8) ?Principal {
+    pub fn authorize(self: *HubHome, arena: std.mem.Allocator, token: []const u8) ?Principal {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (const_time_eql(token, self.owner_token)) return .owner;
@@ -314,11 +322,13 @@ pub const HubHome = struct {
         for (self.devices.items) |*d| {
             if (const_time_eql(token, d.token)) {
                 d.last_seen_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-                return .{ .device = d.id };
+                const id_dup = arena.dupe(u8, d.id) catch return null;
+                return .{ .device = id_dup };
             }
         }
         if (self.sleeve_tokens.get(token)) |sid| {
-            return .{ .sleeve = sid };
+            const sid_dup = arena.dupe(u8, sid) catch return null;
+            return .{ .sleeve = sid_dup };
         }
         return null;
     }
@@ -360,7 +370,7 @@ pub const HubHome = struct {
         }
     }
 
-    pub fn create_pairing(self: *HubHome, name: []const u8, now_ms: i64) !schema.PairingCode {
+    pub fn create_pairing(self: *HubHome, arena: std.mem.Allocator, name: []const u8, now_ms: i64) !schema.PairingCode {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const code = try random_short_code_alloc(self.gpa, self.io);
@@ -373,12 +383,19 @@ pub const HubHome = struct {
             .code = code,
             .expires_at_ms = exp,
         });
+        errdefer {
+            const popped = self.pairing_codes.pop();
+            if (popped) |p| {
+                self.gpa.free(p.name);
+                self.gpa.free(p.code);
+            }
+        }
         var root_dir = try std.Io.Dir.cwd().openDir(self.io, self.root_path, .{});
         defer root_dir.close(self.io);
         try self.save_auth_locked(root_dir);
         return .{
-            .name = n_dup,
-            .code = code,
+            .name = try arena.dupe(u8, n_dup),
+            .code = try arena.dupe(u8, code),
             .expires_at_ms = .{ .ms = exp },
         };
     }
@@ -387,14 +404,28 @@ pub const HubHome = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        var recent_fails: usize = 0;
+        for (0..self.pairing_fail_len) |idx| {
+            const ts = self.pairing_fails[idx];
+            if (now_ms >= ts and now_ms - ts < 60_000) recent_fails += 1;
+        }
+        if (recent_fails >= self.pairing_fails.len) {
+            return error.RateLimited;
+        }
+
         var found_idx: ?usize = null;
         for (self.pairing_codes.items, 0..) |p, idx| {
-            if (std.mem.eql(u8, p.code, code) and p.expires_at_ms >= now_ms) {
+            if (p.expires_at_ms >= now_ms and const_time_eql(p.code, code)) {
                 found_idx = idx;
                 break;
             }
         }
-        const idx = found_idx orelse return null;
+        const idx = found_idx orelse {
+            self.pairing_fails[self.pairing_fail_head] = now_ms;
+            self.pairing_fail_head = (self.pairing_fail_head + 1) % self.pairing_fails.len;
+            if (self.pairing_fail_len < self.pairing_fails.len) self.pairing_fail_len += 1;
+            return null;
+        };
         const p = self.pairing_codes.orderedRemove(idx);
         defer {
             self.gpa.free(p.name);
@@ -615,6 +646,8 @@ fn load_or_create_config(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Di
         .quota_local_provider = if (cf.quota_local_provider) |provider| (gpa.dupe(u8, provider) catch null) else null,
         .projects_dir = if (cf.projects_dir) |pd| (gpa.dupe(u8, pd) catch null) else null,
         .max_artifacts_mb = cf.max_artifacts_mb,
+        .preview_port_min = cf.preview_port_min,
+        .preview_port_max = cf.preview_port_max,
     };
 }
 
@@ -649,13 +682,12 @@ pub fn random_token_alloc(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
 }
 
 fn random_short_code_alloc(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
-    var raw: [6]u8 = undefined;
+    var raw: [8]u8 = undefined;
     io.random(&raw);
     const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     var out = try gpa.alloc(u8, 8);
     for (0..8) |i| {
-        const b = raw[i % raw.len];
-        out[i] = alphabet[b % alphabet.len];
+        out[i] = alphabet[raw[i] % alphabet.len];
     }
     return out;
 }

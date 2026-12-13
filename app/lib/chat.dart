@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import 'api/api.g.dart';
 import 'derived.dart';
+import 'hub.dart';
 import 'icons.dart';
 import 'local.dart';
 import 'model_selection.dart';
@@ -37,10 +38,14 @@ class SleeveView extends StatefulWidget {
 
 enum _Pending { none, resleeve, stop }
 
+enum _SendMode { queue, steer, supersede }
+
 class _SleeveViewState extends State<SleeveView> {
   final _text = TextEditingController();
   final _focus = FocusNode();
   _Pending _pending = _Pending.none;
+  _SendMode _sendMode = _SendMode.queue;
+  bool _sending = false;
   Harness? _resleeveTarget;
   ModelSelection _selection = defaultModelSelection;
   bool _takeover = false;
@@ -48,7 +53,9 @@ class _SleeveViewState extends State<SleeveView> {
   @override
   void initState() {
     super.initState();
-    _focus.addListener(() => setState(() {}));
+    _focus.addListener(() {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
@@ -56,6 +63,8 @@ class _SleeveViewState extends State<SleeveView> {
     super.didUpdateWidget(old);
     if (old.sleeveId != widget.sleeveId) {
       _pending = _Pending.none;
+      _sendMode = _SendMode.queue;
+      _sending = false;
       _takeover = false;
     }
   }
@@ -67,12 +76,47 @@ class _SleeveViewState extends State<SleeveView> {
     super.dispose();
   }
 
-  void _send(AppScope app) {
+  bool _canSteer(Sleeve s) {
+    if (s.lifecycle != Lifecycle.running) return false;
+    final h = s.incarnation?.harness;
+    return h == Harness.codex || h == Harness.piVendor || h == Harness.piLocal;
+  }
+
+  _SendMode _effectiveSendMode(Sleeve s) {
+    if (s.lifecycle != Lifecycle.running) return _SendMode.queue;
+    if (_sendMode == _SendMode.steer && !_canSteer(s)) return _SendMode.queue;
+    return _sendMode;
+  }
+
+  Future<void> _send(AppScope app, Sleeve s) async {
+    if (_sending || s.lifecycle != Lifecycle.running) return;
     final t = _text.text.trim();
     if (t.isEmpty) return;
-    _text.clear();
-    unawaited(app.act(() => app.hub.send(widget.sleeveId, t)));
-    _focus.requestFocus();
+    final mode = _effectiveSendMode(s);
+    final delivery = mode == _SendMode.steer ? Delivery.steer : Delivery.queue;
+    final supersede = mode == _SendMode.supersede;
+    setState(() => _sending = true);
+    try {
+      await app.hub.send(
+        widget.sleeveId,
+        t,
+        delivery: delivery,
+        supersede: supersede,
+      );
+      if (mounted) {
+        _text.clear();
+        if (_sendMode == _SendMode.supersede) _sendMode = _SendMode.queue;
+      }
+    } catch (e) {
+      if (mounted) {
+        app.say(e is StateError ? e.message : '$e', level: Level.alarm);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _sending = false);
+        _focus.requestFocus();
+      }
+    }
   }
 
   @override
@@ -115,8 +159,18 @@ class _SleeveViewState extends State<SleeveView> {
             padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
             decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
             child: Row(children: [
-              status,
-              const Spacer(),
+              Flexible(
+                fit: FlexFit.tight,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: status,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
               for (final a in actions) IconBtn(a.glyph, tooltip: a.label, onTap: a.onTap, size: 34),
             ]),
           )
@@ -164,6 +218,9 @@ class _SleeveViewState extends State<SleeveView> {
 
   Widget _composer(AppScope app, Sleeve s, Palette p, bool running, bool phone) {
     final focused = _focus.hasFocus;
+    final canSteer = _canSteer(s);
+    final mode = _effectiveSendMode(s);
+    final canSend = running && !_sending;
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 12, 8, 8),
       decoration: BoxDecoration(
@@ -180,16 +237,54 @@ class _SleeveViewState extends State<SleeveView> {
             bare: true,
             hint: widget.envoy ? 'Message Envoy' : 'Message ${s.name}',
             multiline: true,
-            onSubmit: (_) => _send(app),
+            onSubmit: canSend ? (_) => unawaited(_send(app, s)) : null,
           ),
           const SizedBox(height: 6),
           Row(children: [
-            if (!phone)
-              Expanded(child: T('Enter to send, Shift+Enter for a new line', color: p.faint, size: kSmall))
-            else
-              const Spacer(),
-            Btn('Send', glyph: Glyph.send, kind: BtnKind.primary, dense: true,
-                onTap: running ? () => _send(app) : null),
+            Expanded(
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Btn(
+                    'Queue',
+                    dense: true,
+                    active: running && mode == _SendMode.queue,
+                    tooltip: 'Queue message for the next turn',
+                    onTap: canSend ? () => setState(() => _sendMode = _SendMode.queue) : null,
+                  ),
+                  Btn(
+                    'Steer',
+                    dense: true,
+                    active: canSteer && mode == _SendMode.steer,
+                    tooltip: canSteer
+                        ? 'Inject directly into the active turn'
+                        : 'Steer requires a running Codex or Pi sleeve',
+                    onTap: canSteer && !_sending
+                        ? () => setState(() => _sendMode = _SendMode.steer)
+                        : null,
+                  ),
+                  Btn(
+                    'Supersede',
+                    dense: true,
+                    active: running && mode == _SendMode.supersede,
+                    tooltip: 'Clear queued messages and interrupt the running turn',
+                    onTap: canSend ? () => setState(() => _sendMode = _SendMode.supersede) : null,
+                  ),
+                  if (!phone)
+                    T('Enter to send, Shift+Enter for a new line', color: p.faint, size: kSmall),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Btn(
+              _sending ? 'Sending...' : 'Send',
+              glyph: Glyph.send,
+              kind: BtnKind.primary,
+              dense: true,
+              onTap: canSend ? () => unawaited(_send(app, s)) : null,
+            ),
           ]),
         ],
       ),
@@ -230,9 +325,13 @@ class _SleeveViewState extends State<SleeveView> {
               const SizedBox(height: 10),
               Buttons([
                 Btn('Resleeve', kind: BtnKind.primary, dense: true, onTap: target == null ? null : () {
-                  final req = ResleeveRequest(sleeveId: s.id, target: target,
-                      model: _selection.model ?? '', provider: _selection.provider ?? '',
-                      effort: _selection.effort ?? '');
+                  final req = ResleeveRequest(
+                    sleeveId: s.id,
+                    target: target,
+                    model: _selection.model,
+                    provider: _selection.provider,
+                    effort: _selection.effort,
+                  );
                   setState(() => _pending = _Pending.none);
                   unawaited(app.act(() => app.hub.resleeve(req),
                       done: 'Resleeving ${s.name} to ${harnessName(target)}'));
@@ -287,52 +386,103 @@ class _Stats extends StatelessWidget {
     final p = pal(context);
     final app = AppScope.of(context);
     final inc = sleeve.incarnation;
+    final parkReason = sleeve.parkReason;
+    final warning = sleeve.warning;
     Widget item(String label, Widget value) => Row(
       mainAxisSize: MainAxisSize.min,
       children: [T(label, color: p.faint, size: kSmall), const SizedBox(width: 6), value],
     );
     Widget v(String t, {Color? color, bool mono = false}) =>
         T(t, color: color ?? p.dim, size: kSmall, mono: mono);
-    if (inc == null) {
-      return Wrap(spacing: 20, children: [
-        item('No incarnation', v(cap(sleeve.lifecycle.wire))),
-        if (sleeve.branch != null) _branch(context, sleeve.branch!),
-      ]);
-    }
-    final q = app.state.quota(inc.subscription);
-    final w = q?.tightest;
-    return Wrap(
-      spacing: 20,
-      runSpacing: 6,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Row(mainAxisSize: MainAxisSize.min, children: [
-          Pill(harnessName(inc.harness), color: p.accent),
-          const SizedBox(width: 8),
-          v(inc.model, mono: true, color: p.fg),
-        ]),
-        item('Gen', v('${inc.g}  ${inc.mode.wire}')),
-        item('Turn', v('${inc.turn}')),
-        item('Context', Row(mainAxisSize: MainAxisSize.min, children: [
-          Meter(inc.contextFraction, width: 64, pct: false, warnAt: 0.75, alarmAt: 0.9),
+    Widget banner(String text, Color color) => Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Icon16(Glyph.alert, color: color, size: 13),
+          ),
           const SizedBox(width: 6),
-          v(tokens(inc.contextTokens)),
-        ])),
-        if (inc.cacheRatio != null) item('Cache', v('${(inc.cacheRatio! * 100).round()}%')),
-        if (sleeve.budgetLimit != null)
-          item('Budget', Meter((sleeve.budgetUsed ?? 0) / sleeve.budgetLimit!, width: 56, pct: false)),
-        if (w != null)
-          item('Quota', Line([
-            sp(context, '${subscriptionLetter(inc.subscription)} ${w.label} ', color: p.dim, size: kSmall),
-            sp(context, '${w.usedPct!.round()}%', size: kSmall,
-                color: w.usedPct! >= 95 ? p.alarm : w.usedPct! >= 80 ? p.warn : p.dim),
-            if (w.resetsAt != null)
-              sp(context, '  resets in ${span(w.resetsAt!.difference(DateTime.now()))}',
-                  color: p.faint, size: kSmall),
-          ]))
-        else
-          item('Quota', v('-')),
-        if (sleeve.branch != null) _branch(context, sleeve.branch!),
+          Expanded(child: T(text, color: color, size: kSmall, maxLines: 3)),
+        ],
+      ),
+    );
+    final Widget stats;
+    if (inc == null) {
+      stats = Wrap(
+        spacing: 20,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          item('No incarnation', v(cap(sleeve.lifecycle.wire))),
+          if (sleeve.queued > 0) item('Queued', Pill('${sleeve.queued}', color: p.info)),
+          if (sleeve.branch != null) _branch(context, sleeve.branch!),
+        ],
+      );
+    } else {
+      final q = app.state.quota(inc.subscription);
+      final w = q?.tightest;
+      final modelLabel = inc.provider.isNotEmpty && !inc.model.startsWith('${inc.provider}/')
+          ? '${inc.provider}/${inc.model.isEmpty ? '-' : inc.model}'
+          : (inc.model.isEmpty ? '-' : inc.model);
+      stats = Tick(
+        builder: (c, now) => Wrap(
+          spacing: 20,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              Pill(harnessName(inc.harness), color: p.accent),
+              const SizedBox(width: 8),
+              v(modelLabel, mono: true, color: p.fg),
+              if (inc.effort != null && inc.effort!.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Pill(inc.effort!, color: p.dim),
+              ],
+            ]),
+            item('Gen', v('${inc.g}  ${inc.mode.wire}')),
+            item('Turn', v('${inc.turn}')),
+            item('Context', Row(mainAxisSize: MainAxisSize.min, children: [
+              Meter(inc.contextFraction, width: 64, pct: false, warnAt: 0.75, alarmAt: 0.9),
+              const SizedBox(width: 6),
+              v(tokens(inc.contextTokens)),
+            ])),
+            if (inc.cacheRatio != null) item('Cache', v('${(inc.cacheRatio! * 100).round()}%')),
+            if (sleeve.queued > 0) item('Queued', Pill('${sleeve.queued}', color: p.info)),
+            if (sleeve.budgetLimit != null)
+              item('Budget', Meter((sleeve.budgetUsed ?? 0) / sleeve.budgetLimit!, width: 56, pct: false)),
+            if (w != null)
+              item('Quota', Line([
+                sp(context, '${subscriptionLetter(inc.subscription)} ${w.label} ', color: p.dim, size: kSmall),
+                sp(context, '${w.usedPct!.round()}%', size: kSmall,
+                    color: w.usedPct! >= 95 ? p.alarm : w.usedPct! >= 80 ? p.warn : p.dim),
+                if (w.resetsAt != null)
+                  sp(
+                    context,
+                    w.resetsAt!.difference(now).isNegative
+                        ? '  resetting'
+                        : '  resets in ${span(w.resetsAt!.difference(now))}',
+                    color: p.faint,
+                    size: kSmall,
+                  ),
+              ]))
+            else
+              item('Quota', v('-')),
+            if (sleeve.branch != null) _branch(context, sleeve.branch!),
+          ],
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        stats,
+        if (parkReason != null && parkReason.isNotEmpty)
+          banner('Parked: $parkReason', p.alarm),
+        if (warning != null && warning.isNotEmpty)
+          banner(warning, p.warn),
       ],
     );
   }
@@ -416,8 +566,9 @@ class TranscriptView extends StatefulWidget {
 
 class _TranscriptViewState extends State<TranscriptView> {
   final Set<String> _open = {};
-  StreamSubscription<Transcript>? _sub;
-  late Transcript _t;
+  StreamSubscription<TranscriptSnapshot>? _sub;
+  HubClient? _hub;
+  late TranscriptSnapshot _snap;
 
   @override
   void didChangeDependencies() {
@@ -436,10 +587,13 @@ class _TranscriptViewState extends State<TranscriptView> {
 
   void _listen() {
     final hub = AppScope.of(context).hub;
-    if (_sub != null && _t.sleeveId == widget.sleeveId) return;
+    if (_sub != null && _hub == hub && _snap.transcript.sleeveId == widget.sleeveId) return;
     unawaited(_sub?.cancel());
-    _t = hub.transcript(widget.sleeveId);
-    _sub = hub.transcripts(widget.sleeveId).listen((t) => setState(() => _t = t));
+    _hub = hub;
+    _snap = hub.transcriptSnapshot(widget.sleeveId);
+    _sub = hub.transcriptSnapshots(widget.sleeveId).listen((s) {
+      if (mounted) setState(() => _snap = s);
+    });
   }
 
   @override
@@ -450,16 +604,43 @@ class _TranscriptViewState extends State<TranscriptView> {
 
   @override
   Widget build(BuildContext context) {
-    final rows = foldTranscript(_t.entries);
+    final app = AppScope.of(context);
+    final p = pal(context);
+    final rows = foldTranscript(_snap.transcript.entries);
     final phone = Look.of(context).phone;
     if (rows.isEmpty) {
+      if (_snap.error != null) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon16(Glyph.alert, color: p.alarm, size: 24),
+                const SizedBox(height: 12),
+                T('Could not load transcript', weight: FontWeight.w500, color: p.alarm),
+                const SizedBox(height: 4),
+                T(_snap.error!, color: p.dim, size: kSmall, maxLines: 3, align: TextAlign.center),
+                const SizedBox(height: 14),
+                Btn(
+                  'Retry',
+                  kind: BtnKind.primary,
+                  onTap: () => app.hub.retryTranscript(widget.sleeveId),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      if (_snap.loading) {
+        return const EmptyState('Loading transcript...', glyph: Glyph.envoy);
+      }
       return EmptyState(widget.envoy ? 'No messages yet' : 'Nothing in this transcript yet',
           glyph: Glyph.envoy, detail: widget.envoy ? 'Ask Envoy anything below.' : null);
     }
-    final app = AppScope.of(context);
     final s = app.state.sleeve(widget.sleeveId);
     final harness = s?.incarnation?.harness;
-    return ListView.builder(
+    final list = ListView.builder(
       reverse: true,
       padding: EdgeInsets.fromLTRB(phone ? 12 : 24, 12, phone ? 12 : 24, 16),
       itemCount: rows.length,
@@ -484,6 +665,29 @@ class _TranscriptViewState extends State<TranscriptView> {
           }),
         ));
       },
+    );
+    if (_snap.error == null) return list;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: EdgeInsets.fromLTRB(phone ? 12 : 24, 6, phone ? 12 : 24, 6),
+          decoration: BoxDecoration(
+            color: p.tint(p.alarm, 0.08),
+            border: Border(bottom: BorderSide(color: p.alarm.withValues(alpha: 0.35))),
+          ),
+          child: Row(
+            children: [
+              Icon16(Glyph.alert, color: p.alarm, size: 14),
+              const SizedBox(width: 8),
+              Expanded(child: T('Transcript refresh failed: ${_snap.error}', color: p.alarm, size: kSmall, maxLines: 2)),
+              const SizedBox(width: 8),
+              Btn('Retry', dense: true, onTap: () => app.hub.retryTranscript(widget.sleeveId)),
+            ],
+          ),
+        ),
+        Expanded(child: list),
+      ],
     );
   }
 
@@ -522,7 +726,7 @@ class _EntryRow extends StatelessWidget {
     final Widget body = switch (r) {
       UserRow(:final msg, :final ack) => Line([
         sp(context, msg.text, size: kBody),
-        if (ack == AckKind.confirmed) sp(context, '  ✓', color: p.faint, size: kSmall),
+        if (ack == AckKind.confirmed) sp(context, '  ok', color: p.faint, size: kSmall),
       ], maxLines: null),
       TextRow(thinking: true) => _Thinking(row: r, open: open, onToggle: onToggle),
       TextRow(:final text, :final streaming) => Markdown(text: text, streaming: streaming),
@@ -791,7 +995,6 @@ class _ToolBody extends StatelessWidget {
       children: [
         head,
         Container(
-          padding: const EdgeInsets.only(bottom: 12),
           decoration: BoxDecoration(
             color: p.dark ? p.side : p.raised,
             borderRadius: const BorderRadius.vertical(bottom: Radius.circular(kRadius)),
@@ -801,18 +1004,27 @@ class _ToolBody extends StatelessWidget {
               bottom: BorderSide(color: p.line),
             ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              block('Input', '${r.input}${r.call.truncated ? '\n(truncated)' : ''}'),
-              block('Output', out),
-            ],
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 360),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  block('Input', '${r.input}${r.call.truncated ? '\n(truncated)' : ''}'),
+                  block('Output', out),
+                ],
+              ),
+            ),
           ),
         ),
       ],
     );
   }
 }
+
+String _timeoutCountdown(Duration d) =>
+    d.isNegative ? 'timed out' : 'times out in ${span(d)}';
 
 /// An approval with its decision buttons; used inline in a chat and in the queue.
 class ApprovalBlock extends StatelessWidget {
@@ -893,7 +1105,7 @@ class ApprovalBlock extends StatelessWidget {
                 onTap: () => unawaited(app.act(() => app.hub.decide(a.id, Decision.deny)))),
             T([
               'Asked ${span(now.difference(a.requestedAt))} ago',
-              if (a.timeoutAt != null) 'times out in ${span(a.timeoutAt!.difference(now))}',
+              if (a.timeoutAt != null) _timeoutCountdown(a.timeoutAt!.difference(now)),
             ].join(', '), color: p.faint, size: kSmall),
           ])),
         ],
@@ -1010,7 +1222,7 @@ InlineSpan _linkSpan(BuildContext c, String label, String href, TextStyle style)
     child: MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
-        onTap: () => unawaited(openUrl(href)),
+        onTap: () => unawaited(AppScope.of(c).act(() => openUrl(href))),
         child: Text(
           label,
           style: style.copyWith(

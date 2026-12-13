@@ -33,7 +33,6 @@ class RealHub implements HubClient {
   final List<(String, ChatEntry)> _pendingEntries = [];
   bool _connected = false;
   bool _closed = false;
-  bool _subscriptionsChanged = false;
   int _backoff = 1;
   String? _lastError;
   StreamSubscription<HubStreamMessage>? _sub;
@@ -49,6 +48,9 @@ class RealHub implements HubClient {
 
   @override
   bool get connected => _connected;
+
+  @override
+  String? get lastError => _lastError;
 
   @override
   HubState get state => _state;
@@ -74,15 +76,10 @@ class RealHub implements HubClient {
     while (!_closed) {
       _beginCatchup();
       _reloadTranscripts = true;
-      _subscriptionsChanged = false;
+      final prevErr = _lastError;
       final drop = _drop = Completer<void>();
       _sub = _api
-          .events(
-            transcripts: [
-              for (final e in _tx.entries)
-                if (e.value.ctl.hasListener) e.key,
-            ],
-          )
+          .events()
           .listen(
             _onMessage,
             onError: (Object e) {
@@ -103,8 +100,7 @@ class RealHub implements HubClient {
         _reloadTranscripts = false;
         _catchingUp = false;
       }
-      if (_subscriptionsChanged) continue;
-      if (_connected) {
+      if (_connected || _lastError != prevErr) {
         _connected = false;
         _changed();
       }
@@ -116,12 +112,6 @@ class RealHub implements HubClient {
   void _finish() {
     final d = _drop;
     if (d != null && !d.isCompleted) d.complete();
-  }
-
-  void _subscriptionsChangedNow() {
-    if (_closed) return;
-    _subscriptionsChanged = true;
-    _finish();
   }
 
   static String _short(Object e) {
@@ -164,6 +154,7 @@ class RealHub implements HubClient {
       for (final MapEntry(:key, :value) in _tx.entries) {
         if (_reloadTranscripts) {
           value.loaded = false;
+          value.error = null;
           if (value.loading) {
             value.reload = true;
           } else if (value.ctl.hasListener) {
@@ -218,13 +209,14 @@ class RealHub implements HubClient {
             ],
           ),
         );
+        _tx.remove(id)?.close();
       case HubStreamMessageEntry(:final sleeveId, :final entry):
         final t = _tx[sleeveId];
         if (t != null) {
           if (_catchingUp) {
             _pendingEntries.add((sleeveId, entry));
           } else {
-            t.add(entry);
+            t.add(entry, capture: t.loading);
             _emitTx(sleeveId, t);
           }
         }
@@ -344,48 +336,88 @@ class RealHub implements HubClient {
 
   // ---- transcripts ---------------------------------------------------------------------------
 
-  _Tx _txFor(String sleeveId) =>
-      _tx.putIfAbsent(sleeveId, () => _Tx(_subscriptionsChangedNow));
+  _Tx _txFor(String sleeveId) => _tx.putIfAbsent(sleeveId, _Tx.new);
 
   @override
-  Transcript transcript(String sleeveId) {
+  Transcript transcript(String sleeveId) => transcriptSnapshot(sleeveId).transcript;
+
+  @override
+  Stream<Transcript> transcripts(String sleeveId) =>
+      transcriptSnapshots(sleeveId).map((s) => s.transcript);
+
+  @override
+  TranscriptSnapshot transcriptSnapshot(String sleeveId) {
     final t = _txFor(sleeveId);
-    if (!t.loaded && !t.loading) unawaited(_load(sleeveId, t));
+    if (!t.loaded && !t.loading && t.error == null) {
+      unawaited(_load(sleeveId, t));
+    }
     return t.snapshot(sleeveId);
   }
 
   @override
-  Stream<Transcript> transcripts(String sleeveId) =>
+  Stream<TranscriptSnapshot> transcriptSnapshots(String sleeveId) =>
       _txFor(sleeveId).ctl.stream;
 
+  @override
+  void retryTranscript(String sleeveId) {
+    final t = _txFor(sleeveId);
+    t.error = null;
+    t.loaded = false;
+    if (t.loading) {
+      t.reload = true;
+    } else {
+      unawaited(_load(sleeveId, t));
+    }
+    _emitTx(sleeveId, t);
+  }
+
   Future<void> _load(String sleeveId, _Tx t) async {
-    if (t.loading) return;
+    if (t.loading || t.ctl.isClosed || _closed) return;
     t.loading = true;
+    t.error = null;
+    t.buffered = [];
     try {
       final r = await _api.getTranscript(
         GetTranscriptRequest(sleeveId: sleeveId, limit: _Tx.keep),
       );
+      if (t.ctl.isClosed || _closed) return;
+      final live = t.buffered;
+      t.buffered = null;
+      t.entries.clear();
       for (final e in r.entries) {
         t.add(e);
       }
+      final maxSeq = t.entries.isEmpty ? -1 : t.entries.lastKey()!;
+      if (live != null) {
+        for (final e in live) {
+          if (e.seq > maxSeq) t.add(e);
+        }
+      }
       t.trim();
       t.loaded = true;
-      _emitTx(sleeveId, t);
+      t.error = null;
     } on Object catch (e) {
-      _lastError = _short(e);
-      _changed();
+      t.buffered = null;
+      t.loaded = false;
+      t.error = _short(e);
+      if (!_connected) {
+        _lastError = t.error;
+        _changed();
+      }
     } finally {
       t.loading = false;
-      if (t.reload) {
-        t.reload = false;
-        t.loaded = false;
-        if (!_closed && t.ctl.hasListener) unawaited(_load(sleeveId, t));
+      final needReload = t.reload;
+      t.reload = false;
+      if (!t.ctl.isClosed && !_closed) {
+        _emitTx(sleeveId, t);
+        if (needReload && t.ctl.hasListener) {
+          unawaited(_load(sleeveId, t));
+        }
       }
     }
   }
 
   void _emitTx(String sleeveId, _Tx t) {
-    if (_catchingUp) return;
     t.flush ??= Timer(const Duration(milliseconds: 50), () {
       t.flush = null;
       if (!t.ctl.isClosed) t.ctl.add(t.snapshot(sleeveId));
@@ -395,8 +427,19 @@ class RealHub implements HubClient {
   // ---- actions -------------------------------------------------------------------------------
 
   @override
-  Future<void> send(String sleeveId, String text) =>
-      _api.sendMessage(SendMessageRequest(sleeveId: sleeveId, text: text));
+  Future<void> send(
+    String sleeveId,
+    String text, {
+    Delivery delivery = Delivery.queue,
+    bool supersede = false,
+  }) => _api.sendMessage(
+    SendMessageRequest(
+      sleeveId: sleeveId,
+      text: text,
+      delivery: delivery,
+      supersede: supersede,
+    ),
+  );
 
   @override
   Future<Sleeve> spawnSleeve(SpawnSleeveRequest req) async {
@@ -420,6 +463,17 @@ class RealHub implements HubClient {
       _api.stopSleeve(SleeveRef(sleeveId: sleeveId));
 
   @override
+  Future<void> removeSleeve(String sleeveId) async {
+    final res = await _api.removeSleeve(SleeveRef(sleeveId: sleeveId));
+    if (res.approvalId == null) {
+      final cur = _pendingState ?? _state;
+      _setState(_copy(cur, sleeves: cur.sleeves.where((s) => s.id != sleeveId).toList()));
+      _tx.remove(sleeveId)?.close();
+      _changed();
+    }
+  }
+
+  @override
   Future<ModelCatalog> listModels(Harness harness) =>
       _api.listModels(ModelCatalogRequest(harness: harness));
 
@@ -436,6 +490,19 @@ class RealHub implements HubClient {
     final cur = _pendingState ?? _state;
     _setState(_copy(cur, nodes: cur.nodes.where((n) => n.id != nodeId).toList()));
     _changed();
+  }
+
+  @override
+  Future<JobLog> getJobLog(String jobId, {int offset = 0, int? limit}) =>
+      _api.getJobLog(GetJobLogRequest(jobId: jobId, offset: offset, limit: limit));
+
+  @override
+  Future<Job> cancelJob(String jobId) async {
+    final j = await _api.cancelJob(JobRef(jobId: jobId));
+    final cur = _pendingState ?? _state;
+    _setState(_copy(cur, jobs: _upsert(cur.jobs, j, (x) => x.id == j.id)));
+    _changed();
+    return j;
   }
 
   @override
@@ -478,33 +545,49 @@ class RealHub implements HubClient {
 
   @override
   Future<void> markEventsRead() async {
-    final events = _state.events;
-    if (events.isEmpty) return;
-    await _api.markEventsRead(
-      MarkEventsReadRequest(upToSeq: events.map((e) => e.seq).reduce(max)),
-    );
+    final cur = _pendingState ?? _state;
+    final events = cur.events;
+    if (!events.any((e) => !e.read)) return;
+    final upTo = events.map((e) => e.seq).reduce(max);
+    await _api.markEventsRead(MarkEventsReadRequest(upToSeq: upTo));
+    final nextCur = _pendingState ?? _state;
+    final updated = [
+      for (final e in nextCur.events)
+        if (e.seq <= upTo && !e.read)
+          HubEvent(
+            seq: e.seq,
+            at: e.at,
+            kind: e.kind,
+            source: e.source,
+            target: e.target,
+            text: e.text,
+            read: true,
+            level: e.level,
+          )
+        else
+          e,
+    ];
+    _setState(_copy(nextCur, events: updated));
+    _changed();
   }
 }
 
 /// One sleeve's transcript by seq. A delta shares the seq of its block's whole entry, so it
 /// joins the delta before it and gives way to the whole entry.
 class _Tx {
-  _Tx(void Function() changed)
-    : ctl = StreamController<Transcript>.broadcast(
-        onListen: changed,
-        onCancel: changed,
-      );
-
   static const keep = 2000;
 
   final entries = SplayTreeMap<int, ChatEntry>();
-  final StreamController<Transcript> ctl;
+  final ctl = StreamController<TranscriptSnapshot>.broadcast();
   bool loading = false;
   bool loaded = false;
   bool reload = false;
+  String? error;
+  List<ChatEntry>? buffered;
   Timer? flush;
 
-  void add(ChatEntry e) {
+  void add(ChatEntry e, {bool capture = false}) {
+    if (capture) buffered?.add(e);
     final old = entries[e.seq];
     entries[e.seq] = old == null ? e : _merge(old, e);
     trim();
@@ -550,8 +633,12 @@ class _Tx {
     unawaited(ctl.close());
   }
 
-  Transcript snapshot(String sleeveId) => Transcript(
-    sleeveId: sleeveId,
-    entries: List.unmodifiable(entries.values),
+  TranscriptSnapshot snapshot(String sleeveId) => TranscriptSnapshot(
+    transcript: Transcript(
+      sleeveId: sleeveId,
+      entries: List.unmodifiable(entries.values),
+    ),
+    loading: loading,
+    error: error,
   );
 }

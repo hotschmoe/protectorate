@@ -22,8 +22,10 @@ pub fn provision_worktree(
             }
             if (try worktree_add(gpa, io, base_repo, &.{ "worktree", "add", "-b", branch_name, "--", wt_path })) return;
             if (try worktree_add(gpa, io, base_repo, &.{ "worktree", "add", "--", wt_path, branch_name })) return;
+            return error.GitWorktreeAddFailed;
         }
     }
+    if (!std.mem.eql(u8, base_repo, wt_path)) return error.NotAGitRepo;
     try std.Io.Dir.cwd().createDirPath(io, wt_path);
 }
 
@@ -31,7 +33,14 @@ fn worktree_add(gpa: std.mem.Allocator, io: std.Io, base_repo: []const u8, args:
     const res = try git_process.run(gpa, io, .worktree_add, base_repo, args, 64 * 1024);
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
-    return res.term.success();
+    if (!res.term.success()) {
+        const err_txt = std.mem.trim(u8, res.stderr, " \t\r\n");
+        if (err_txt.len > 0) {
+            std.log.warn("git worktree add failed in {s}: {s}", .{ base_repo, err_txt });
+        }
+        return false;
+    }
+    return true;
 }
 
 pub fn remove_worktree(gpa: std.mem.Allocator, io: std.Io, wt_path: []const u8) !void {
@@ -131,11 +140,16 @@ pub fn push(
     const res = try git_process.run(arena, io, .push, workdir, args, 64 * 1024);
     defer arena.free(res.stdout);
     defer arena.free(res.stderr);
+    if (!res.term.success()) {
+        const err_txt = std.mem.trim(u8, res.stderr, " \t\r\n");
+        std.log.warn("git push failed ({s} -> {s}/{s}): {s}", .{ sleeve_id, remote, branch, err_txt });
+        return error.GitPushFailed;
+    }
     return .{
         .sleeve_id = sleeve_id,
         .remote = remote,
         .branch = branch,
         .commit = commit,
-        .pushed = res.term.success(),
+        .pushed = true,
     };
 }

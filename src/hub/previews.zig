@@ -94,6 +94,7 @@ const StaticServer = struct {
     coop: bool,
     server: std.Io.net.Server,
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    active_conns: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     thread: ?std.Thread = null,
 
     fn create(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, port: u16, coop: bool) !*StaticServer {
@@ -125,6 +126,10 @@ const StaticServer = struct {
         } else |_| {}
         if (self.thread) |t| t.join();
         self.server.deinit(self.io);
+        var waited: u32 = 0;
+        while (self.active_conns.load(.acquire) > 0 and waited < 200) : (waited += 1) {
+            self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
         self.gpa.free(self.dir_path);
         self.gpa.destroy(self);
     }
@@ -139,13 +144,33 @@ const StaticServer = struct {
                 stream.close(self.io);
                 break;
             }
-            handle_http_conn(self, stream);
+            if (self.active_conns.load(.acquire) >= 16) {
+                stream.close(self.io);
+                continue;
+            }
+            _ = self.active_conns.fetchAdd(1, .acq_rel);
+            if (std.Thread.spawn(.{}, handle_conn_thread, .{ self, stream })) |t| {
+                t.detach();
+            } else |_| {
+                _ = self.active_conns.fetchSub(1, .acq_rel);
+                handle_http_conn(self, stream);
+            }
         }
     }
 };
 
+fn handle_conn_thread(srv: *StaticServer, stream: std.Io.net.Stream) void {
+    defer _ = srv.active_conns.fetchSub(1, .acq_rel);
+    handle_http_conn(srv, stream);
+}
+
 fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
     defer stream.close(srv.io);
+    if (comptime builtin.os.tag != .windows) {
+        const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+    }
     var rbuf: [8192]u8 = undefined;
     var wbuf: [16384]u8 = undefined;
     var r = stream.reader(srv.io, &rbuf);
@@ -325,6 +350,8 @@ fn mime_for_path(p: []const u8) []const u8 {
     return "application/octet-stream";
 }
 
+const PgidType = if (builtin.os.tag != .windows) std.posix.pid_t else i32;
+
 const ManagedEntry = struct {
     id: []u8,
     name: []u8,
@@ -332,6 +359,7 @@ const ManagedEntry = struct {
     url: []u8,
     host: []u8,
     port: u32,
+    app_port: ?u16 = null,
     https: bool,
     coop: bool,
     sleeve_id: ?[]u8 = null,
@@ -342,21 +370,17 @@ const ManagedEntry = struct {
     note: []u8,
     static_srv: ?*StaticServer = null,
     child: ?std.process.Child = null,
+    child_pgid: ?PgidType = null,
     proxy_child: ?std.process.Child = null,
+    proxy_pgid: ?PgidType = null,
 
     fn stop_runtime(self: *ManagedEntry, io: std.Io) void {
         if (self.static_srv) |srv| {
             srv.stop_and_destroy();
             self.static_srv = null;
         }
-        if (self.proxy_child) |*pc| {
-            kill_child(io, pc);
-            self.proxy_child = null;
-        }
-        if (self.child) |*ch| {
-            kill_child(io, ch);
-            self.child = null;
-        }
+        kill_child_pgid(io, &self.proxy_child, &self.proxy_pgid);
+        kill_child_pgid(io, &self.child, &self.child_pgid);
     }
 
     fn free_fields(self: *ManagedEntry, gpa: std.mem.Allocator) void {
@@ -372,7 +396,7 @@ const ManagedEntry = struct {
         gpa.free(self.note);
     }
 
-    fn is_alive(self: *ManagedEntry, io: std.Io) bool {
+    fn is_alive_local(self: *ManagedEntry, io: std.Io) bool {
         switch (self.kind) {
             .static => {
                 if (self.static_srv != null) return true;
@@ -388,23 +412,11 @@ const ManagedEntry = struct {
                 }
                 return true;
             },
-            .external => {
-                if (self.port == 0 or self.port > 65535) return false;
-                const probe_host = if (std.mem.eql(u8, self.host, "0.0.0.0") or std.mem.eql(u8, self.host, "::"))
-                    "127.0.0.1"
-                else
-                    self.host;
-                const addr = std.Io.net.IpAddress.parse(probe_host, @intCast(self.port)) catch return true;
-                if (addr.connect(io, .{ .mode = .stream })) |st| {
-                    st.close(io);
-                    return true;
-                } else |_| return false;
-            },
-            .unknown => return false,
+            .external, .unknown => return false,
         }
     }
 
-    fn to_schema(self: *ManagedEntry, arena: std.mem.Allocator, io: std.Io) !schema.Preview {
+    fn to_schema_with_alive(self: *ManagedEntry, arena: std.mem.Allocator, alive: bool) !schema.Preview {
         const cmd = try arena.alloc([]const u8, self.command.len);
         for (self.command, 0..) |c, i| cmd[i] = try arena.dupe(u8, c);
         return .{
@@ -416,7 +428,7 @@ const ManagedEntry = struct {
             .port = self.port,
             .https = self.https,
             .coop = self.coop,
-            .alive = self.is_alive(io),
+            .alive = alive,
             .sleeve_id = if (self.sleeve_id) |s| try arena.dupe(u8, s) else null,
             .node_id = if (self.node_id) |n| try arena.dupe(u8, n) else null,
             .dir = if (self.dir) |d| try arena.dupe(u8, d) else null,
@@ -437,18 +449,83 @@ fn kill_child(io: std.Io, ch: *std.process.Child) void {
     }
 }
 
+fn kill_child_pgid(io: std.Io, ch_opt: *?std.process.Child, pgid_opt: *?PgidType) void {
+    if (ch_opt.*) |*ch| {
+        kill_child(io, ch);
+        ch_opt.* = null;
+    }
+    if (comptime builtin.os.tag != .windows) {
+        if (pgid_opt.*) |pgid| {
+            std.posix.kill(-pgid, .TERM) catch {};
+            std.posix.kill(-pgid, .KILL) catch {};
+        }
+    }
+    pgid_opt.* = null;
+}
+
 fn child_alive(io: std.Io, ch: *std.process.Child) bool {
     const id = ch.id orelse return false;
     if (comptime builtin.os.tag == .linux) {
         var status: i32 = 0;
-        const rc = std.os.linux.waitpid(id, &status, std.os.linux.W.NOHANG);
-        const signed: isize = @bitCast(rc);
-        if (signed == 0) return true;
-        ch.id = null;
-        return false;
+        while (true) {
+            const rc = std.os.linux.waitpid(id, &status, std.os.linux.W.NOHANG);
+            const signed: isize = @bitCast(rc);
+            if (signed == 0) return true;
+            if (signed < 0 and std.os.linux.errno(rc) == .INTR) continue;
+            ch.id = null;
+            return false;
+        }
     }
     _ = io;
     return true;
+}
+
+fn probe_external_alive(io: std.Io, host_in: []const u8, port: u32) bool {
+    if (port == 0 or port > 65535) return false;
+    const port16: u16 = @intCast(port);
+    const probe_host = if (std.mem.eql(u8, host_in, "0.0.0.0"))
+        "127.0.0.1"
+    else if (std.mem.eql(u8, host_in, "::"))
+        "::1"
+    else
+        std.mem.trim(u8, host_in, "[]");
+    const addr = std.Io.net.IpAddress.parse(probe_host, port16) catch return true;
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const family: u32 = switch (addr) {
+            .ip4 => linux.AF.INET,
+            .ip6 => linux.AF.INET6,
+        };
+        const sock_rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(sock_rc) != .SUCCESS) return false;
+        const fd: i32 = @intCast(sock_rc);
+        defer _ = linux.close(fd);
+        const conn_rc = switch (addr) {
+            .ip4 => |v4| blk: {
+                const sa = linux.sockaddr.in{ .port = std.mem.nativeToBig(u16, v4.port), .addr = @bitCast(v4.bytes) };
+                break :blk linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+            },
+            .ip6 => |v6| blk: {
+                const sa = linux.sockaddr.in6{ .family = linux.AF.INET6, .port = std.mem.nativeToBig(u16, v6.port), .flowinfo = 0, .addr = v6.bytes, .scope_id = 0 };
+                break :blk linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in6));
+            },
+        };
+        const err = linux.errno(conn_rc);
+        if (err == .SUCCESS) return true;
+        if (err != .INPROGRESS and err != .ALREADY and err != .INTR) return false;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        const prc = std.posix.poll(&fds, 250) catch return false;
+        if (prc == 0) return false;
+        var sock_err: c_int = 0;
+        var sz: linux.socklen_t = @sizeOf(c_int);
+        const gsrc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&sock_err).ptr, &sz);
+        if (linux.errno(gsrc) != .SUCCESS) return false;
+        return sock_err == 0;
+    }
+    if (addr.connect(io, .{ .mode = .stream })) |st| {
+        st.close(io);
+        return true;
+    } else |_| return false;
 }
 
 const ExternalPersist = struct {
@@ -520,11 +597,24 @@ pub const PreviewManager = struct {
     }
 
     pub fn list(self: *PreviewManager, arena: std.mem.Allocator) ![]schema.Preview {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        const out = try arena.alloc(schema.Preview, self.entries.items.len);
-        for (self.entries.items, 0..) |e, i| {
-            out[i] = try e.to_schema(arena, self.io);
+        const ExtTarget = struct { idx: usize, host: []const u8, port: u32 };
+        var exts: std.ArrayList(ExtTarget) = .empty;
+        const out = blk: {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            const slice = try arena.alloc(schema.Preview, self.entries.items.len);
+            for (self.entries.items, 0..) |e, i| {
+                if (e.kind == .external) {
+                    slice[i] = try e.to_schema_with_alive(arena, false);
+                    try exts.append(arena, .{ .idx = i, .host = slice[i].host, .port = slice[i].port });
+                } else {
+                    slice[i] = try e.to_schema_with_alive(arena, e.is_alive_local(self.io));
+                }
+            }
+            break :blk slice;
+        };
+        for (exts.items) |ext| {
+            out[ext.idx].alive = probe_external_alive(self.io, ext.host, ext.port);
         }
         return out;
     }
@@ -533,7 +623,7 @@ pub const PreviewManager = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (self.entries.items) |e| {
-            if (e.node_id == null and e.port == port) return true;
+            if (e.node_id == null and (e.port == port or (e.app_port != null and e.app_port.? == port))) return true;
         }
         return false;
     }
@@ -543,9 +633,15 @@ pub const PreviewManager = struct {
         arena: std.mem.Allocator,
         env: *const std.process.Environ.Map,
         req: schema.StartPreviewRequest,
+        caller_sleeve: ?[]const u8,
     ) !schema.Preview {
         const clean_name = std.mem.trim(u8, req.name, " \t\r\n");
-        if (clean_name.len == 0 or clean_name.len > 64) return error.InvalidName;
+        if (!is_valid_preview_name(clean_name)) return error.InvalidName;
+        if (caller_sleeve) |cs| {
+            if (req.sleeve_id) |rs| {
+                if (!std.mem.eql(u8, rs, cs)) return error.OwnershipMismatch;
+            }
+        }
         const has_dir = req.dir != null and req.dir.?.len > 0;
         const has_argv = req.argv.len > 0;
         if (!has_dir and !has_argv) return error.MissingTarget;
@@ -559,81 +655,104 @@ pub const PreviewManager = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        // Replace existing preview with same name cleanly.
+        if (caller_sleeve) |cs| {
+            if (!self.can_modify_name_locked(clean_name, cs)) return error.OwnershipMismatch;
+        }
+
+        const host = self.default_host;
+        const cert_paths: ?CertPaths = if (req.https) try self.ensure_tls_cert(arena, host) else null;
+
         self.remove_by_name_locked(clean_name);
 
         const public_port: u16 = try self.alloc_port_locked(req.port);
-        const host = self.default_host;
+        const app_port: u16 = if (!has_dir and req.https) try self.alloc_port_locked_excluding(null, public_port) else public_port;
         const scheme: []const u8 = if (req.https) "https" else "http";
-        const url = try std.fmt.allocPrint(self.gpa, "{s}://{s}:{d}/", .{ scheme, host, public_port });
-        errdefer self.gpa.free(url);
+        const effective_sleeve = caller_sleeve orelse req.sleeve_id;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
-        const id = try std.fmt.allocPrint(self.gpa, "prv-{d}-{d}", .{
-            std.Io.Clock.real.now(self.io).toMilliseconds(),
-            self.next_id,
-        });
-        self.next_id += 1;
-        errdefer self.gpa.free(id);
-
-        const entry = try self.gpa.create(ManagedEntry);
-        errdefer self.gpa.destroy(entry);
-
-        const cmd_copy = try self.gpa.alloc([]u8, req.argv.len);
-        var cmd_init: usize = 0;
-        errdefer {
-            for (cmd_copy[0..cmd_init]) |c| self.gpa.free(c);
-            self.gpa.free(cmd_copy);
-        }
-        for (req.argv, 0..) |arg, idx| {
-            cmd_copy[idx] = try self.gpa.dupe(u8, arg);
-            cmd_init += 1;
-        }
-
-        entry.* = .{
-            .id = id,
-            .name = try self.gpa.dupe(u8, clean_name),
-            .kind = if (has_dir) .static else .command,
-            .url = url,
-            .host = try self.gpa.dupe(u8, host),
-            .port = public_port,
-            .https = req.https,
-            .coop = req.coop,
-            .sleeve_id = if (req.sleeve_id) |s| try self.gpa.dupe(u8, s) else null,
-            .node_id = null,
-            .dir = if (req.dir) |d| try self.gpa.dupe(u8, d) else null,
-            .command = cmd_copy,
-            .started_at_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
-            .note = try self.gpa.dupe(u8, req.note),
+        const entry = blk: {
+            const url = try std.fmt.allocPrint(self.gpa, "{s}://{s}:{d}/", .{ scheme, host, public_port });
+            errdefer self.gpa.free(url);
+            const id = try std.fmt.allocPrint(self.gpa, "prv-{d}-{d}", .{ now_ms, self.next_id });
+            errdefer self.gpa.free(id);
+            const name_dup = try self.gpa.dupe(u8, clean_name);
+            errdefer self.gpa.free(name_dup);
+            const host_dup = try self.gpa.dupe(u8, host);
+            errdefer self.gpa.free(host_dup);
+            const sleeve_dup = if (effective_sleeve) |s| try self.gpa.dupe(u8, s) else null;
+            errdefer if (sleeve_dup) |s| self.gpa.free(s);
+            const dir_dup = if (req.dir) |d| try self.gpa.dupe(u8, d) else null;
+            errdefer if (dir_dup) |d| self.gpa.free(d);
+            const cmd_copy = try self.gpa.alloc([]u8, req.argv.len);
+            var cmd_init: usize = 0;
+            errdefer {
+                for (cmd_copy[0..cmd_init]) |c| self.gpa.free(c);
+                if (cmd_copy.len > 0) self.gpa.free(cmd_copy);
+            }
+            for (req.argv, 0..) |arg, idx| {
+                cmd_copy[idx] = try self.gpa.dupe(u8, arg);
+                cmd_init += 1;
+            }
+            const note_dup = try self.gpa.dupe(u8, req.note);
+            errdefer self.gpa.free(note_dup);
+            const e = try self.gpa.create(ManagedEntry);
+            e.* = .{
+                .id = id,
+                .name = name_dup,
+                .kind = if (has_dir) .static else .command,
+                .url = url,
+                .host = host_dup,
+                .port = public_port,
+                .app_port = if (!has_dir and req.https) app_port else null,
+                .https = req.https,
+                .coop = req.coop,
+                .sleeve_id = sleeve_dup,
+                .node_id = null,
+                .dir = dir_dup,
+                .command = cmd_copy,
+                .started_at_ms = now_ms,
+                .note = note_dup,
+            };
+            break :blk e;
         };
         errdefer {
             entry.stop_runtime(self.io);
             entry.free_fields(self.gpa);
+            self.gpa.destroy(entry);
         }
+        self.next_id += 1;
 
         if (has_dir) {
             if (req.https) {
-                const cert_paths = try self.ensure_tls_cert(arena, host);
+                const cp = cert_paths.?;
                 entry.proxy_child = try self.spawn_tls_helper(
                     arena,
                     env,
                     "static",
                     public_port,
-                    cert_paths.cert,
-                    cert_paths.key,
+                    cp.cert,
+                    cp.key,
                     req.coop,
                     req.dir.?,
                 );
+                if (comptime builtin.os.tag != .windows) {
+                    if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
+                }
             } else {
                 entry.static_srv = try StaticServer.create(self.gpa, self.io, req.dir.?, public_port, req.coop);
             }
         } else {
             // Dynamic command mode.
-            const app_port: u16 = if (req.https) try self.alloc_port_locked_excluding(null, public_port) else public_port;
             var child_env = try env.clone(arena);
             const port_str = try std.fmt.allocPrint(arena, "{d}", .{app_port});
             try child_env.put("PORT", port_str);
             try child_env.put("PROTECTORATE_PREVIEW_PORT", port_str);
             try child_env.put("HOST", if (req.https) "127.0.0.1" else "0.0.0.0");
+
+            const log_name = try sanitize_log_filename(arena, clean_name);
+            const log_path = try std.fmt.allocPrint(arena, "{s}/{s}.log", .{ self.previews_dir, log_name });
+            var log_file = std.Io.Dir.cwd().createFile(self.io, log_path, .{ .truncate = true }) catch null;
+            defer if (log_file) |*lf| lf.close(self.io);
 
             entry.child = try std.process.spawn(self.io, .{
                 .argv = req.argv,
@@ -641,37 +760,49 @@ pub const PreviewManager = struct {
                 .environ_map = &child_env,
                 .stdin = .ignore,
                 .stdout = .ignore,
-                .stderr = .ignore,
+                .stderr = if (log_file) |lf| .{ .file = lf } else .ignore,
                 .pgid = if (builtin.os.tag == .windows) null else 0,
                 .create_no_window = true,
             });
+            if (comptime builtin.os.tag != .windows) {
+                if (entry.child) |ch| entry.child_pgid = ch.id;
+            }
 
             if (req.https) {
-                const cert_paths = try self.ensure_tls_cert(arena, host);
+                const cp = cert_paths.?;
                 entry.proxy_child = try self.spawn_tls_helper(
                     arena,
                     env,
                     "proxy",
                     public_port,
-                    cert_paths.cert,
-                    cert_paths.key,
+                    cp.cert,
+                    cp.key,
                     req.coop,
                     port_str,
                 );
+                if (comptime builtin.os.tag != .windows) {
+                    if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
+                }
             }
         }
 
         try self.entries.append(self.gpa, entry);
-        return try entry.to_schema(arena, self.io);
+        return try entry.to_schema_with_alive(arena, true);
     }
 
     pub fn register(
         self: *PreviewManager,
         arena: std.mem.Allocator,
         req: schema.RegisterPreviewRequest,
+        caller_sleeve: ?[]const u8,
     ) !schema.Preview {
         const clean_name = std.mem.trim(u8, req.name, " \t\r\n");
-        if (clean_name.len == 0 or clean_name.len > 64) return error.InvalidName;
+        if (!is_valid_preview_name(clean_name)) return error.InvalidName;
+        if (caller_sleeve) |cs| {
+            if (req.sleeve_id) |rs| {
+                if (!std.mem.eql(u8, rs, cs)) return error.OwnershipMismatch;
+            }
+        }
 
         var host: []const u8 = req.host orelse self.default_host;
         var port: u32 = req.port orelse 0;
@@ -711,44 +842,87 @@ pub const PreviewManager = struct {
             final_url = try std.fmt.allocPrint(arena, "{s}://{s}:{d}/", .{ scheme, host, port });
         }
 
+        const effective_sleeve = caller_sleeve orelse req.sleeve_id;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+
+            if (caller_sleeve) |cs| {
+                if (!self.can_modify_name_locked(clean_name, cs)) return error.OwnershipMismatch;
+            }
+
+            const entry = blk: {
+                const id = try std.fmt.allocPrint(self.gpa, "prv-{d}-{d}", .{ now_ms, self.next_id });
+                errdefer self.gpa.free(id);
+                const name_dup = try self.gpa.dupe(u8, clean_name);
+                errdefer self.gpa.free(name_dup);
+                const url_dup = try self.gpa.dupe(u8, final_url);
+                errdefer self.gpa.free(url_dup);
+                const host_dup = try self.gpa.dupe(u8, host);
+                errdefer self.gpa.free(host_dup);
+                const sleeve_dup = if (effective_sleeve) |s| try self.gpa.dupe(u8, s) else null;
+                errdefer if (sleeve_dup) |s| self.gpa.free(s);
+                const node_dup = if (req.node_id) |n| try self.gpa.dupe(u8, n) else null;
+                errdefer if (node_dup) |n| self.gpa.free(n);
+                const note_dup = try self.gpa.dupe(u8, req.note);
+                errdefer self.gpa.free(note_dup);
+                const e = try self.gpa.create(ManagedEntry);
+                e.* = .{
+                    .id = id,
+                    .name = name_dup,
+                    .kind = .external,
+                    .url = url_dup,
+                    .host = host_dup,
+                    .port = port,
+                    .https = https,
+                    .coop = false,
+                    .sleeve_id = sleeve_dup,
+                    .node_id = node_dup,
+                    .dir = null,
+                    .command = &.{},
+                    .started_at_ms = now_ms,
+                    .note = note_dup,
+                };
+                break :blk e;
+            };
+            errdefer {
+                entry.free_fields(self.gpa);
+                self.gpa.destroy(entry);
+            }
+            self.next_id += 1;
+
+            self.remove_by_name_locked(clean_name);
+            try self.entries.append(self.gpa, entry);
+            self.save_externals_locked();
+        }
+        const alive = probe_external_alive(self.io, host, port);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-
-        self.remove_by_name_locked(clean_name);
-
-        const id = try std.fmt.allocPrint(self.gpa, "prv-{d}-{d}", .{
-            std.Io.Clock.real.now(self.io).toMilliseconds(),
-            self.next_id,
-        });
-        self.next_id += 1;
-
-        const entry = try self.gpa.create(ManagedEntry);
-        entry.* = .{
-            .id = id,
-            .name = try self.gpa.dupe(u8, clean_name),
-            .kind = .external,
-            .url = try self.gpa.dupe(u8, final_url),
-            .host = try self.gpa.dupe(u8, host),
-            .port = port,
-            .https = https,
-            .coop = false,
-            .sleeve_id = if (req.sleeve_id) |s| try self.gpa.dupe(u8, s) else null,
-            .node_id = if (req.node_id) |n| try self.gpa.dupe(u8, n) else null,
-            .dir = null,
-            .command = &.{},
-            .started_at_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
-            .note = try self.gpa.dupe(u8, req.note),
-        };
-        try self.entries.append(self.gpa, entry);
-        self.save_externals_locked();
-        return try entry.to_schema(arena, self.io);
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.name, clean_name)) {
+                return try e.to_schema_with_alive(arena, alive);
+            }
+        }
+        return error.NotFound;
     }
 
-    pub fn stop(self: *PreviewManager, arena: std.mem.Allocator, id_or_name: []const u8) !?[]const u8 {
+    pub fn stop(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        id_or_name: []const u8,
+        caller_sleeve: ?[]const u8,
+    ) !?[]const u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (self.entries.items, 0..) |e, i| {
             if (std.mem.eql(u8, e.id, id_or_name) or std.mem.eql(u8, e.name, id_or_name)) {
+                if (caller_sleeve) |cs| {
+                    if (e.sleeve_id == null or !std.mem.eql(u8, e.sleeve_id.?, cs)) {
+                        return error.OwnershipMismatch;
+                    }
+                }
                 const removed_id = try arena.dupe(u8, e.id);
                 const was_ext = e.kind == .external;
                 _ = self.entries.orderedRemove(i);
@@ -762,11 +936,22 @@ pub const PreviewManager = struct {
         return null;
     }
 
+    fn can_modify_name_locked(self: *const PreviewManager, name: []const u8, caller_sleeve: []const u8) bool {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.name, name)) {
+                if (e.sleeve_id == null or !std.mem.eql(u8, e.sleeve_id.?, caller_sleeve)) return false;
+            }
+        }
+        return true;
+    }
+
     fn remove_by_name_locked(self: *PreviewManager, name: []const u8) void {
         var i: usize = 0;
+        var removed_ext = false;
         while (i < self.entries.items.len) {
             const e = self.entries.items[i];
             if (std.mem.eql(u8, e.name, name)) {
+                if (e.kind == .external) removed_ext = true;
                 _ = self.entries.orderedRemove(i);
                 e.stop_runtime(self.io);
                 e.free_fields(self.gpa);
@@ -775,11 +960,12 @@ pub const PreviewManager = struct {
                 i += 1;
             }
         }
+        if (removed_ext) self.save_externals_locked();
     }
 
     fn port_in_use_locked(self: *const PreviewManager, port: u16) bool {
         for (self.entries.items) |e| {
-            if (e.node_id == null and e.port == port) return true;
+            if (e.node_id == null and (e.port == port or (e.app_port != null and e.app_port.? == port))) return true;
         }
         const addr = std.Io.net.IpAddress.parse("0.0.0.0", port) catch return true;
         if (addr.listen(self.io, .{ .reuse_address = true })) |srv_val| {
@@ -967,6 +1153,24 @@ pub const PreviewManager = struct {
         }
     }
 };
+
+fn is_valid_preview_name(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    if (std.mem.findPosLinear(u8, name, 0, "..") != null) return false;
+    for (name) |c| {
+        if (c < 0x20 or c == 0x7f or c == '/' or c == '\\') return false;
+    }
+    return true;
+}
+
+fn sanitize_log_filename(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const buf = try arena.alloc(u8, name.len);
+    for (name, 0..) |c, i| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-';
+        buf[i] = if (ok) c else '_';
+    }
+    return buf;
+}
 
 fn file_exists(io: std.Io, path: []const u8) bool {
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;

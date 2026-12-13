@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const tiger = @import("../tiger.zig");
 const schema = @import("../api/schema.zig");
 
@@ -112,6 +113,43 @@ pub const Client = struct {
         if (self.token) |t| self.gpa.free(t);
     }
 
+    fn timeout_secs_for(method: []const u8) i64 {
+        const long_methods = [_][]const u8{
+            "Wait",
+            "EnvoyWait",
+            "RunJob",
+            "SpawnSleeve",
+            "UpdateHub",
+            "UpdateNodes",
+            "UpdateHarnesses",
+            "TakeoverTerminal",
+            "GetDoctor",
+            "AcquireLease",
+            "GitPush",
+            "RemoveSleeve",
+            "StartSleeve",
+            "Resleeve",
+        };
+        for (long_methods) |m| {
+            if (std.mem.eql(u8, method, m)) return 90;
+        }
+        return 15;
+    }
+
+    fn apply_socket_timeout(fd: std.Io.net.Socket.Handle, secs: i64) void {
+        if (comptime builtin.os.tag == .windows) return;
+        const tv: std.posix.timeval = .{
+            .sec = @intCast(secs),
+            .usec = 0,
+        };
+        if (comptime @hasDecl(std.posix.SO, "RCVTIMEO")) {
+            std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        }
+        if (comptime @hasDecl(std.posix.SO, "SNDTIMEO")) {
+            std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        }
+    }
+
     pub fn call_raw(
         self: *const Client,
         arena: std.mem.Allocator,
@@ -119,6 +157,7 @@ pub const Client = struct {
         req_json: []const u8,
     ) !struct { status: u16, body: []u8 } {
         const url = try std.fmt.allocPrint(arena, "{s}/api/{s}", .{ self.base_url, method });
+        const uri = try std.Uri.parse(url);
         var client: std.http.Client = .{ .allocator = arena, .io = self.io };
         defer client.deinit();
 
@@ -133,16 +172,43 @@ pub const Client = struct {
             hdr_n = 2;
         }
 
-        var out: std.Io.Writer.Allocating = .init(arena);
-        const res = try client.fetch(.{
-            .location = .{ .url = url },
-            .method = .POST,
-            .payload = req_json,
+        var req = try client.request(.POST, uri, .{
+            .redirect_behavior = .unhandled,
             .extra_headers = hdrs_buf[0..hdr_n],
-            .response_writer = &out.writer,
+            .keep_alive = false,
         });
+        defer req.deinit();
+
+        if (req.connection) |conn| {
+            apply_socket_timeout(conn.stream_reader.stream.socket.handle, timeout_secs_for(method));
+        }
+
+        req.transfer_encoding = .{ .content_length = req_json.len };
+        var body = try req.sendBodyUnflushed(&.{});
+        try body.writer.writeAll(req_json);
+        try body.end();
+        try req.connection.?.flush();
+
+        var response = try req.receiveHead(&.{});
+
+        const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        var transfer_buffer: [64]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+
+        var out: std.Io.Writer.Allocating = .init(arena);
+        _ = reader.streamRemaining(&out.writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+            else => |e| return e,
+        };
+
         return .{
-            .status = @intFromEnum(res.status),
+            .status = @intFromEnum(response.head.status),
             .body = try arena.dupe(u8, out.written()),
         };
     }

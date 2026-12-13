@@ -4,6 +4,8 @@ Quick reference for sleeves running inside Protectorate.
 
 ## CLI Cheat Sheet (`protectorate` is on PATH)
 
+Pass `--json` anywhere before `--` for machine-readable JSON output.
+
 - **Mail Envoy or your parent:**
   ```bash
   protectorate mail "$PROTECTORATE_ENVOY" "<short summary>"
@@ -18,23 +20,24 @@ Quick reference for sleeves running inside Protectorate.
 
 - **Serve a web preview over LAN (never spawn ad-hoc servers inside bwrap or via Docker):**
   ```bash
-  # Static directory (allocated open port, survives sleeve restarts, no-store cache, optional HTTPS/COOP):
+  # Static directory (available to sleeves; allocated open port, survives sleeve restarts, no-store cache, optional HTTPS/COOP):
   protectorate preview start <name> --dir <dir> [--https] [--coop] [--port N]
-  # Dynamic command (hub injects $PORT and supervises outside bwrap):
-  protectorate preview start <name> [--https] [--port N] -- <cmd...>
-  # Register an external server:
+  # Register an external server (available to sleeves):
   protectorate preview register <name> --url http://host:port
+  # Dynamic command (Envoy/owner scope only; hub injects $PORT and supervises outside bwrap):
+  protectorate preview start <name> [--https] [--port N] -- <cmd...>
   # Inspect or stop previews:
   protectorate preview list
   protectorate preview stop <name>
   ```
-  Use `--https` for WebGPU or secure-context browser APIs, and `--coop` for `SharedArrayBuffer` / WASM threads.
+  Sleeves can use `--dir` static previews and `preview register`; dynamic command previews (`-- <cmd...>`) require Envoy or owner scope. Use `--https` for WebGPU or secure-context browser APIs, and `--coop` for `SharedArrayBuffer` / WASM threads.
 
 - **Run a fleet node job (never write `sleep` polling loops):**
   ```bash
-  protectorate job run --node <node> --wait -- <cmd...>
+  protectorate job run --node <node> --wait --logs -- <cmd...>
   protectorate job logs <job-id>
   ```
+  Use `--wait --logs` to block until completion and print the job's stdout/stderr log directly.
 
 - **Git worktrees:**
   - Root sleeves: merge or cherry-pick child work by branch ref (`git merge pt/<sleeve-id>` or `git cherry-pick <sha>`) from your own repository root. Do not `cd` into another sleeve's worktree directory to run `git` commands (it is mounted read-only).

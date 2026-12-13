@@ -703,6 +703,9 @@ fn query_logind(io: std.Io, now_ms: i64) LogindResult {
     var all_locked = true;
     var min_idle: ?u64 = null;
 
+    var sess_buf: [8192]u8 = undefined;
+    var sess_fba = std.heap.FixedBufferAllocator.init(&sess_buf);
+
     var lines = std.mem.splitScalar(u8, list.stdout, '\n');
     while (lines.next()) |raw_ln| {
         const ln = std.mem.trim(u8, raw_ln, " \t\r");
@@ -710,7 +713,8 @@ fn query_logind(io: std.Io, now_ms: i64) LogindResult {
         var cols = std.mem.tokenizeAny(u8, ln, " \t");
         const sid = cols.next() orelse continue;
 
-        const sh = std.process.run(a, io, .{
+        sess_fba.reset();
+        const sh = std.process.run(sess_fba.allocator(), io, .{
             .argv = &.{
                 "loginctl", "show-session", sid,
                 "-p",       "Seat",

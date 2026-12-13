@@ -8,7 +8,33 @@ pub const PortEntry = struct {
     process: []const u8 = "",
 };
 
-const ignored_ports = [_]u32{ 111, 631, 5353, 7470, 7475 };
+const ignored_ports = [_]u32{
+    111,   139,   445,   631,   2049,  3306,  5353,
+    5357,  5432,  6379,  7470,  7475,  11211, 27017,
+};
+
+const ignored_processes = [_][]const u8{
+    "smbd",
+    "nmbd",
+    "rpcbind",
+    "mysqld",
+    "mariadbd",
+    "postgres",
+    "redis-server",
+    "wsdd",
+    "nfsd",
+    "cupsd",
+    "avahi-daemon",
+    "sshd",
+};
+
+fn is_ignored_process(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (ignored_processes) |p| {
+        if (std.mem.eql(u8, name, p)) return true;
+    }
+    return false;
+}
 
 fn is_ignored_port(port: u32) bool {
     if (port < 80 or port > 32767) return true;
@@ -53,8 +79,37 @@ fn read_proc_file(arena: std.mem.Allocator, io: std.Io, path: []const u8, max_by
     return out.items;
 }
 
+fn default_route_ip_linux(arena: std.mem.Allocator) ?[]const u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    const linux = std.os.linux;
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(@as(isize, @bitCast(rc)));
+    defer _ = linux.close(fd);
+
+    var remote: linux.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, 53),
+        .addr = @bitCast([4]u8{ 8, 8, 8, 8 }),
+    };
+    const crc = linux.connect(fd, @ptrCast(&remote), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(crc) != .SUCCESS) return null;
+
+    var local: linux.sockaddr.in = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const grc = linux.getsockname(fd, @ptrCast(&local), &len);
+    if (linux.errno(grc) != .SUCCESS) return null;
+    if (local.family != linux.AF.INET or len < @sizeOf(linux.sockaddr.in)) return null;
+
+    const bytes: *const [4]u8 = @ptrCast(&local.addr);
+    if (bytes[0] == 0 or bytes[0] == 127) return null;
+    if (bytes[0] == 169 and bytes[1] == 254) return null;
+    return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] }) catch null;
+}
+
 pub fn primary_lan_ip(arena: std.mem.Allocator, io: std.Io) ?[]const u8 {
     if (comptime builtin.os.tag != .linux) return null;
+    if (default_route_ip_linux(arena)) |ip| return ip;
+
     const raw = read_proc_file(arena, io, "/proc/net/fib_trie", 512 * 1024) orelse return null;
     var best_rfc1918: ?[]const u8 = null;
     var best_other: ?[]const u8 = null;
@@ -64,13 +119,16 @@ pub fn primary_lan_ip(arena: std.mem.Allocator, io: std.Io) ?[]const u8 {
     while (lines.next()) |line| {
         if (std.mem.find(u8, line, "/32 host LOCAL") != null) {
             if (prev_ip) |ip| {
-                if (!std.mem.startsWith(u8, ip, "127.") and !std.mem.startsWith(u8, ip, "169.254.")) {
+                if (!std.mem.startsWith(u8, ip, "127.") and
+                    !std.mem.startsWith(u8, ip, "169.254.") and
+                    !is_virtual_bridge(ip))
+                {
                     if (std.mem.startsWith(u8, ip, "192.168.")) {
                         return arena.dupe(u8, ip) catch null;
                     }
                     if (std.mem.startsWith(u8, ip, "10.")) {
                         if (best_rfc1918 == null) best_rfc1918 = ip;
-                    } else if (!is_docker_bridge(ip)) {
+                    } else {
                         if (best_other == null) best_other = ip;
                     }
                 }
@@ -100,12 +158,13 @@ fn looks_like_ipv4(s: []const u8) bool {
     return dots == 3;
 }
 
-fn is_docker_bridge(ip: []const u8) bool {
+fn is_virtual_bridge(ip: []const u8) bool {
+    if (std.mem.startsWith(u8, ip, "192.168.122.")) return true;
     if (!std.mem.startsWith(u8, ip, "172.")) return false;
     const rest = ip[4..];
     const dot = std.mem.findScalar(u8, rest, '.') orelse return false;
     const second = std.fmt.parseInt(u8, rest[0..dot], 10) catch return false;
-    return second >= 17 and second <= 31;
+    return second >= 16 and second <= 31;
 }
 
 const RawSock = struct {
@@ -147,9 +206,8 @@ pub fn collect(arena: std.mem.Allocator, io: std.Io, max_entries: usize) []PortE
         }
     }.less);
 
-    const n = @min(dedup.items.len, max_entries);
     var inode_names: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
-    for (dedup.items[0..n]) |s| {
+    for (dedup.items) |s| {
         if (s.inode != 0) {
             inode_names.put(arena, s.inode, "") catch {};
         }
@@ -158,15 +216,18 @@ pub fn collect(arena: std.mem.Allocator, io: std.Io, max_entries: usize) []PortE
         resolve_socket_inodes(arena, io, &inode_names);
     }
 
-    const out = arena.alloc(PortEntry, n) catch return &.{};
-    for (dedup.items[0..n], 0..) |s, i| {
-        out[i] = .{
+    var out: std.ArrayList(PortEntry) = .empty;
+    for (dedup.items) |s| {
+        if (out.items.len >= max_entries) break;
+        const proc = inode_names.get(s.inode) orelse "";
+        if (is_ignored_process(proc)) continue;
+        out.append(arena, .{
             .port = s.port,
             .bind = s.bind,
-            .process = inode_names.get(s.inode) orelse "",
-        };
+            .process = proc,
+        }) catch break;
     }
-    return out;
+    return out.items;
 }
 
 fn parse_proc_net_tcp(
@@ -279,12 +340,11 @@ fn resolve_socket_inodes(
             if (comm_cached == null) {
                 var comm_path_buf: [64]u8 = undefined;
                 const comm_path = std.fmt.bufPrint(&comm_path_buf, "/proc/{s}/comm", .{entry.name}) catch continue;
-                var cbuf: [64]u8 = undefined;
-                const cf = std.Io.Dir.cwd().openFile(io, comm_path, .{}) catch continue;
-                defer cf.close(io);
-                const cn = cf.readPositionalAll(io, &cbuf, 0) catch continue;
-                const trimmed = std.mem.trim(u8, cbuf[0..cn], " \t\r\n");
-                comm_cached = arena.dupe(u8, trimmed) catch "";
+                if (read_proc_file(arena, io, comm_path, 256)) |raw_comm| {
+                    comm_cached = std.mem.trim(u8, raw_comm, " \t\r\n");
+                } else {
+                    comm_cached = "";
+                }
             }
             if (comm_cached) |cname| {
                 if (cname.len > 0) {

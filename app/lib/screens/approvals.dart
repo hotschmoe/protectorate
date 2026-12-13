@@ -9,8 +9,15 @@ import '../theme.dart';
 import '../widgets.dart';
 
 /// Everything pending, from every sleeve and Envoy, oldest first; recent decisions below.
-class ApprovalsScreen extends StatelessWidget {
+class ApprovalsScreen extends StatefulWidget {
   const ApprovalsScreen({super.key});
+
+  @override
+  State<ApprovalsScreen> createState() => _ApprovalsScreenState();
+}
+
+class _ApprovalsScreenState extends State<ApprovalsScreen> {
+  bool _showAll = false;
 
   @override
   Widget build(BuildContext context) {
@@ -19,6 +26,7 @@ class ApprovalsScreen extends StatelessWidget {
     final pending = app.state.pending..sort((a, b) => a.requestedAt.compareTo(b.requestedAt));
     final done = app.state.approvals.where((a) => a.state != ApprovalState.pending).toList()
       ..sort((a, b) => (b.decidedAt ?? b.requestedAt).compareTo(a.decidedAt ?? a.requestedAt));
+    final visibleDone = _showAll ? done : done.take(20).toList();
     return Align(
       alignment: Alignment.topLeft,
       child: ConstrainedBox(
@@ -43,11 +51,24 @@ class ApprovalsScreen extends StatelessWidget {
               ),
             Section('Recent decisions', trailing: T('${done.length}', color: p.faint, size: kSmall)),
             if (done.isEmpty) const EmptyState('No decisions yet', compact: true),
-            for (final a in done.take(20))
+            for (final a in visibleDone)
               Container(
                 padding: const EdgeInsets.symmetric(vertical: 10),
                 decoration: BoxDecoration(border: Border(top: BorderSide(color: p.line))),
                 child: ApprovalBlock(approvalId: a.id),
+              ),
+            if (done.length > 20)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Btn(
+                    _showAll ? 'Show recent 20' : 'Show all (${done.length})',
+                    dense: true,
+                    kind: BtnKind.ghost,
+                    onTap: () => setState(() => _showAll = !_showAll),
+                  ),
+                ),
               ),
           ],
         ),

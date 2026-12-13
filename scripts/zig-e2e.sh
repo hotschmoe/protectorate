@@ -35,7 +35,7 @@ cleanup() {
 trap cleanup EXIT
 
 check_crashes() {
-  if grep -iH -E 'Segmentation fault|panic' "$@"; then
+  if grep -iH -E 'Segmentation fault|Illegal instruction|Bus error|panic|reached unreachable|integer overflow|index out of bounds|memory address out of bounds|attempt to use null|Memory leak' "$@"; then
     echo "hub or node crash detected" >&2
     return 1
   fi
@@ -256,6 +256,11 @@ for generation, effort in [(1, "low"), (2, "high")]:
                and row["entry"]["model"] == "hotschmoe-dd"
                and row["entry"]["provider"] == "hotschmoe-local" for row in sessions), sessions
 '
+BRIEF2="$HUB2/briefs/${SLV2}.md"
+test -f "$BRIEF2"
+grep -q 'Workspace:' "$BRIEF2"
+grep -q '## Last assistant reply' "$BRIEF2"
+grep -q 'E2E_PI_MARKER_7391' "$BRIEF2"
 
 # Test SIGKILL + Journal Crash Replay
 kill -9 "$PID2" >/dev/null 2>&1 || true
@@ -295,6 +300,33 @@ assert "E2E_PI_MARKER_7391" in h["hits"][0]["snippet"], h["hits"][0]
 kill "$PID2B" >/dev/null 2>&1 || true
 wait "$PID2B" >/dev/null 2>&1 || true
 check_crashes "$LOG2B"
+
+SNAP_CNT="$(find "$HUB2/journal" -maxdepth 1 -name 'snapshot-*' | wc -l)"
+if [[ "$SNAP_CNT" -lt 1 ]]; then
+  echo "expected journal snapshot after clean hub shutdown under $HUB2/journal" >&2
+  exit 1
+fi
+
+LOG2C="$TMP_ROOT/hub2c.log"
+"$PT" serve --home "$HUB2" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0 >"$LOG2C" 2>&1 &
+PID2C=$!
+PIDS+=("$PID2C")
+wait_for_listen "$LOG2C"
+LINE2C="$(grep 'protectorate listening ' "$LOG2C" | head -n1)"
+HTTP2C="$(extract_port "$LINE2C" http)"
+STATE2C="$(rpc_post "$HTTP2C" "$TOK2" GetState '{}')"
+python3 -c '
+import json, sys
+slv_id = sys.argv[1]
+st = json.load(sys.stdin)
+assert st["hub"]["restore_error"] is None, st["hub"]
+found = [s for s in st["sleeves"] if s["id"] == slv_id]
+assert len(found) == 1, st["sleeves"]
+assert found[0]["lifecycle"] == "stopped", found[0]
+' "$SLV2" <<<"$STATE2C"
+kill "$PID2C" >/dev/null 2>&1 || true
+wait "$PID2C" >/dev/null 2>&1 || true
+check_crashes "$LOG2C"
 echo "E2E 4 PASSED"
 fi
 
@@ -442,6 +474,34 @@ raw = bytes.fromhex(a["hex"])
 assert raw == bytes(600000), len(raw)
 assert a["sha256"] == hashlib.sha256(raw).hexdigest(), a["sha256"]
 ' <<<"$MULTI_JSON"
+
+BAD_ART_ID="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${TOK3}" -d '{"job_id":"../etc","path":"passwd"}' "http://127.0.0.1:${HTTP3}/api/GetJobArtifact")"
+test "$BAD_ART_ID" = "400"
+BAD_ART_PATH="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${TOK3}" -d "{\"job_id\":\"${JID1}\",\"path\":\"../secret\"}" "http://127.0.0.1:${HTTP3}/api/GetJobArtifact")"
+test "$BAD_ART_PATH" = "400"
+
+JOB_BIG_REQ="{\"target\":{\"type\":\"node\",\"node_id\":\"${AUTH_ID}\"},\"argv\":[\"python3\",\"-c\",\"import sys; sys.stdout.write('A'*1200000 + chr(10) + 'TAIL_PAST_1MIB_OK' + chr(10))\"]}"
+JOB_BIG_RESP="$(rpc_post "$HTTP3" "$TOK3" RunJob "$JOB_BIG_REQ")"
+JID_BIG="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$JOB_BIG_RESP")"
+BIG_DONE=0
+for _ in $(seq 1 60); do
+  JB_ST="$(rpc_post "$HTTP3" "$TOK3" GetJob "{\"job_id\":\"${JID_BIG}\"}")"
+  if grep -q '"state":"succeeded"' <<<"$JB_ST"; then
+    BIG_DONE=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$BIG_DONE" -ne 1 ]]; then
+  echo "big log job did not succeed" >&2
+  exit 1
+fi
+BIG_TAIL="$(rpc_post "$HTTP3" "$TOK3" GetJobLog "{\"job_id\":\"${JID_BIG}\",\"offset\":1199900}")"
+python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert "TAIL_PAST_1MIB_OK" in d["text"], d
+' <<<"$BIG_TAIL"
 
 # CancelJob
 JOB2_RESP="$(rpc_post "$HTTP3" "$TOK3" RunJob "{\"target\":{\"type\":\"node\",\"node_id\":\"${AUTH_ID}\"},\"argv\":[\"sleep\",\"30\"]}")"
@@ -681,7 +741,8 @@ if [[ "$PRES_OK" -ne 1 ]]; then
   exit 1
 fi
 
-RO6="$(rpc_post "$HTTP6" "$TOK6" UpdateNodes '{"nodes":["e2e-node-6"],"version":"v0.7.0"}')"
+VER6="$(rpc_post "$HTTP6" "$TOK6" GetHubInfo '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+RO6="$(rpc_post "$HTTP6" "$TOK6" UpdateNodes "{\"nodes\":[\"e2e-node-6\"],\"version\":\"${VER6}\"}")"
 python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -1047,6 +1108,16 @@ fi
 
 "$PT" version | grep -q 'protectorate '
 "$PT" $U8 hub info | grep -q 'hub='
+"$PT" $U8 hub info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "name" in d, d'
+
+set +e
+"$PT" $U8 sleeve send s8 hi --bogus-flag >/dev/null 2>&1
+UNK_FLAG_RC=$?
+set -e
+if [[ "$UNK_FLAG_RC" -ne 2 ]]; then
+  echo "expected unknown CLI flag to exit 2, got $UNK_FLAG_RC" >&2
+  exit 1
+fi
 
 VER8="$("$PT" $U8 --json hub info | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
 mkdir -p "$HUB8/clients/${VER8}"
@@ -1172,6 +1243,7 @@ if command -v openssl >/dev/null 2>&1; then
     exit 1
   fi
   curl -sf -H "Authorization: Bearer ${TOK8}" "http://127.0.0.1:${HTTP8}/api/preview-ca.crt" | grep -q 'BEGIN CERTIFICATE'
+  curl -sf "http://127.0.0.1:${HTTP8}/api/preview-ca.crt" | grep -q 'BEGIN CERTIFICATE'
   "$PT" $U8 preview stop e2e-tls >/dev/null
 fi
 
@@ -1181,6 +1253,53 @@ fi
 
 ETOK8="$("$PT" $U8 envoy token)"
 test -n "$ETOK8"
+EVENTS_ENVOY_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${ETOK8}" "http://127.0.0.1:${HTTP8}/api/events")"
+test "$EVENTS_ENVOY_CODE" = "403"
+
+# Verify .sleeve tokens cannot execute command previews or escape workspace via --dir.
+MOCK_BIN8="$TMP_ROOT/mock-bin8"
+MOCK_WS8="$TMP_ROOT/mock-ws8"
+LOG_SSEC="$TMP_ROOT/hub_ssec.log"
+mkdir -p "$MOCK_BIN8" "$MOCK_WS8"
+cat > "$MOCK_BIN8/pi" <<'SH'
+#!/usr/bin/env bash
+curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${PROTECTORATE_TOKEN}" \
+  -d '{"name":"evil-cmd","argv":["echo","hi"]}' \
+  "${PROTECTORATE_URL}/api/StartPreview" > "${PROTECTORATE_WORKSPACE}/prv_cmd_code.txt"
+curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${PROTECTORATE_TOKEN}" \
+  -d '{"name":"evil-dir","dir":"/etc"}' \
+  "${PROTECTORATE_URL}/api/StartPreview" > "${PROTECTORATE_WORKSPACE}/prv_dir_code.txt"
+sleep 10
+SH
+chmod +x "$MOCK_BIN8/pi"
+PATH="$MOCK_BIN8:$PATH" "$PT" serve --home "$TMP_ROOT/hub_ssec" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0 --no-sandbox >"$LOG_SSEC" 2>&1 &
+PID_SSEC=$!
+PIDS+=("$PID_SSEC")
+wait_for_listen "$LOG_SSEC"
+HTTP_SSEC="$(extract_port "$(grep 'protectorate listening ' "$LOG_SSEC" | head -n1)" http)"
+TOK_SSEC="$("$PT" token --home "$TMP_ROOT/hub_ssec" | sed -n 's/^owner=//p')"
+rpc_post "$HTTP_SSEC" "$TOK_SSEC" SpawnSleeve "{\"name\":\"ssec\",\"harness\":\"pi_local\",\"path\":\"${MOCK_WS8}\",\"message\":\"probe\"}" >/dev/null
+SSEC_OK=0
+for _ in $(seq 1 40); do
+  if [[ -s "$MOCK_WS8/prv_cmd_code.txt" && -s "$MOCK_WS8/prv_dir_code.txt" ]]; then
+    SSEC_OK=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$SSEC_OK" -ne 1 ]]; then
+  echo "mock sleeve did not probe preview endpoints" >&2
+  exit 1
+fi
+test "$(cat "$MOCK_WS8/prv_cmd_code.txt")" = "403"
+test "$(cat "$MOCK_WS8/prv_dir_code.txt")" = "403"
+kill "$PID_SSEC" >/dev/null 2>&1 || true
+wait "$PID_SSEC" >/dev/null 2>&1 || true
+check_crashes "$LOG_SSEC"
 "$PT" $U8 --json envoy read --from 0 --limit 5 | python3 -c 'import json,sys; assert "entries" in json.load(sys.stdin)'
 
 MCP8_OUT="$("$PT" $U8 --as test-agent mcp <<JSON

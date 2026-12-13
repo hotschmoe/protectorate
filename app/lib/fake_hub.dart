@@ -91,6 +91,9 @@ class FakeHub implements HubClient {
   bool get connected => true;
 
   @override
+  String? get lastError => null;
+
+  @override
   HubState get state => _state;
 
   @override
@@ -105,6 +108,21 @@ class FakeHub implements HubClient {
       _txCtl.putIfAbsent(sleeveId, StreamController<Transcript>.broadcast).stream;
 
   @override
+  TranscriptSnapshot transcriptSnapshot(String sleeveId) =>
+      TranscriptSnapshot(transcript: transcript(sleeveId));
+
+  @override
+  Stream<TranscriptSnapshot> transcriptSnapshots(String sleeveId) =>
+      transcripts(sleeveId).map((t) => TranscriptSnapshot(transcript: t));
+
+  @override
+  void retryTranscript(String sleeveId) {
+    if (_txCtl[sleeveId]?.hasListener ?? false) {
+      _txCtl[sleeveId]?.add(transcript(sleeveId));
+    }
+  }
+
+  @override
   void close() {
     _timer.cancel();
     unawaited(_states.close());
@@ -116,13 +134,25 @@ class FakeHub implements HubClient {
   // ---- actions -------------------------------------------------------------------------------
 
   @override
-  Future<void> send(String sleeveId, String text) async {
+  Future<void> send(
+    String sleeveId,
+    String text, {
+    Delivery delivery = Delivery.queue,
+    bool supersede = false,
+  }) async {
     final s = _sleeve(sleeveId);
     final life = s['lifecycle'];
     if (life != 'running') {
       throw StateError('${s['name']} is ${(life as String).toUpperCase()}; message not sent');
     }
-    final rid = _user(sleeveId, 'owner', text);
+    if (supersede) {
+      _cancelTurn(sleeveId);
+      for (final call in _openCalls(sleeveId)) {
+        _finishTool(sleeveId, call, '(superseded)', status: 'cancelled');
+      }
+      _notice(sleeveId, 'superseded by owner', level: 'warn');
+    }
+    final rid = _user(sleeveId, 'owner', text, steer: delivery == Delivery.steer);
     if (s['role'] == 'envoy') {
       _envoyTurn(text, rid);
     } else {
@@ -252,6 +282,20 @@ class FakeHub implements HubClient {
   }
 
   @override
+  Future<void> removeSleeve(String sleeveId) async {
+    final s = _sleeve(sleeveId);
+    final life = s['lifecycle'];
+    if (life != 'stopped' && life != 'parked') {
+      throw StateError('${s['name']} must be stopped or parked before removing');
+    }
+    _sleeves.removeWhere((x) => x['id'] == sleeveId);
+    _tx.remove(sleeveId);
+    _dirty = false;
+    _state = HubState.fromJson(_snapshot());
+    _states.add(_state);
+  }
+
+  @override
   Future<void> resleeve(ResleeveRequest req) async {
     final sleeveId = req.sleeveId;
     final target = req.target;
@@ -312,6 +356,51 @@ class FakeHub implements HubClient {
   Future<void> removeNode(String nodeId) async {
     _nodes.removeWhere((n) => n['id'] == nodeId);
     _dirty = true;
+  }
+
+  @override
+  Future<JobLog> getJobLog(String jobId, {int offset = 0, int? limit}) async {
+    final j = _jobs.firstWhere(
+      (x) => x['id'] == jobId,
+      orElse: () => throw StateError('job not found: $jobId'),
+    );
+    final argv = (j['argv'] as List<Object?>).join(' ');
+    final nodeId = j['node_id'] as String? ?? 'unknown';
+    final state = j['state'] as String;
+    final rc = j['exit_code'];
+    final body = [
+      '\$ $argv',
+      'node: $nodeId  state: $state${rc == null ? '' : '  exit: $rc'}',
+      if (state == 'succeeded') 'all checks passed',
+      if (state == 'failed') 'error: command exited with status ${rc ?? 1}',
+      if (state == 'lost') 'error: node went offline during execution',
+    ].join('\n');
+    final end = limit == null ? body.length : min(body.length, offset + limit);
+    final start = min(offset, body.length);
+    return JobLog(
+      jobId: jobId,
+      offset: start,
+      nextOffset: end,
+      text: body.substring(start, end),
+      eof: end >= body.length,
+    );
+  }
+
+  @override
+  Future<Job> cancelJob(String jobId) async {
+    final j = _jobs.firstWhere(
+      (x) => x['id'] == jobId,
+      orElse: () => throw StateError('job not found: $jobId'),
+    );
+    final st = j['state'] as String;
+    if (const {'queued', 'submitting', 'submit_uncertain', 'running', 'collecting'}.contains(st)) {
+      j['state'] = 'cancelled';
+      j['ended_at_ms'] = _now;
+      _dirty = false;
+      _state = HubState.fromJson(_snapshot());
+      _states.add(_state);
+    }
+    return Job.fromJson(j);
   }
 
   @override
@@ -386,10 +475,18 @@ class FakeHub implements HubClient {
 
   @override
   Future<void> markEventsRead() async {
+    var any = false;
     for (final e in _events) {
-      e['read'] = true;
+      if (e['read'] != true) {
+        e['read'] = true;
+        any = true;
+      }
     }
-    _dirty = true;
+    if (any) {
+      _dirty = false;
+      _state = HubState.fromJson(_snapshot());
+      _states.add(_state);
+    }
   }
 
   // ---- scripted turns ------------------------------------------------------------------------
@@ -713,9 +810,15 @@ class FakeHub implements HubClient {
     return e;
   }
 
-  String _user(String id, String from, String text) {
+  String _user(String id, String from, String text, {bool steer = false}) {
     final rid = 'r-${++_requestSeq}';
-    _entry(id, {'type': 'user_message', 'request_id': rid, 'from': from, 'text': text});
+    _entry(id, {
+      'type': 'user_message',
+      'request_id': rid,
+      'from': from,
+      'text': text,
+      if (steer) 'steer': true,
+    });
     return rid;
   }
 
@@ -1379,7 +1482,7 @@ class FakeHub implements HubClient {
     _discovered.addAll([
       {
         'node_name': 'desk-amd64',
-        'node_id': 'node-desk',
+        'node_id': 'n-desk',
         'host': '192.168.10.42',
         'port': 5173,
         'bind': '0.0.0.0',

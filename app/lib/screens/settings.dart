@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../api/api.g.dart';
 import '../hub.dart';
+import '../icons.dart';
 import '../local.dart';
 import '../scope.dart';
 import '../theme.dart';
@@ -20,17 +22,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _url = TextEditingController();
   final _token = TextEditingController();
   final _code = TextEditingController();
+  final _deviceName = TextEditingController();
+  bool _initializedFields = false;
+  String? _syncedUrl;
+  String? _syncedToken;
+
   List<Device>? _devices;
-  String? _devicesFor;
+  String? _loadedFor;
   String? _devicesError;
+  bool _addingDevice = false;
+  String? _addDeviceError;
+  PairingCode? _generatedCode;
+
   DoctorReport? _doctor;
+  String? _doctorError;
+  bool _doctorLoading = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final app = AppScope.of(context);
-    if (_url.text.isEmpty) _url.text = app.hubUrl;
-    if (_token.text.isEmpty) _token.text = app.hubToken;
+    if (!_initializedFields || app.hubUrl != _syncedUrl || app.hubToken != _syncedToken) {
+      _initializedFields = true;
+      _syncedUrl = app.hubUrl;
+      _syncedToken = app.hubToken;
+      _url.text = app.hubUrl;
+      _token.text = app.hubToken;
+    }
+    _syncHubData(app);
   }
 
   @override
@@ -38,73 +57,182 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _url.dispose();
     _token.dispose();
     _code.dispose();
+    _deviceName.dispose();
     super.dispose();
   }
 
-  HubApi _api(AppScope app) => HubApi(Uri.parse(app.hubUrl), token: app.hubToken);
+  HubApi _api(AppScope app) => HubApi(
+    Uri.parse(app.hubUrl),
+    token: app.hubToken.isEmpty ? null : app.hubToken,
+  );
 
-  /// The paired devices, loaded once per hub and token.
-  void _loadDevices(AppScope app) {
+  void _syncHubData(AppScope app) {
+    if (app.hubUrl.isEmpty || app.hubToken.isEmpty) {
+      _loadedFor = null;
+      _devices = null;
+      _devicesError = null;
+      _doctor = null;
+      _doctorError = null;
+      _doctorLoading = false;
+      _generatedCode = null;
+      _addDeviceError = null;
+      return;
+    }
     final key = '${app.hubUrl} ${app.hubToken}';
-    if (app.hubUrl.isEmpty || app.hubToken.isEmpty || _devicesFor == key) return;
-    _devicesFor = key;
+    if (_loadedFor == key) return;
+    _loadedFor = key;
     _devicesError = null;
-    unawaited(_api(app).listDevices().then((l) {
-      if (mounted) setState(() => _devices = l.devices);
-    }, onError: (Object e) {
-      if (mounted) {
+    _doctorError = null;
+    _doctorLoading = true;
+    _generatedCode = null;
+    _addDeviceError = null;
+    unawaited(_fetchDevices(app, key));
+    unawaited(_fetchDoctor(app, key, refresh: false));
+  }
+
+  Future<void> _fetchDevices(AppScope app, String key) async {
+    try {
+      final l = await _api(app).listDevices();
+      if (mounted && _loadedFor == key) {
         setState(() {
-          _devices = null;
-          _devicesError = '$e';
+          _devices = l.devices;
+          _devicesError = null;
         });
       }
-    }));
-    unawaited(_api(app).getDoctor(const GetDoctorRequest()).then((d) {
-      if (mounted) setState(() => _doctor = d);
-    }, onError: (Object _) {
-      if (mounted) setState(() => _doctor = null);
-    }));
+    } catch (e) {
+      if (mounted && _loadedFor == key) {
+        setState(() {
+          _devices = null;
+          _devicesError = e is StateError ? e.message : '$e';
+        });
+      }
+    }
+  }
+
+  Future<void> _fetchDoctor(AppScope app, String key, {required bool refresh}) async {
+    try {
+      final d = await _api(app).getDoctor(GetDoctorRequest(refresh: refresh));
+      if (mounted && _loadedFor == key) {
+        setState(() {
+          _doctor = d;
+          _doctorError = null;
+          _doctorLoading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted && _loadedFor == key) {
+        setState(() {
+          _doctorError = e is StateError ? e.message : '$e';
+          _doctorLoading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _refreshDoctor(AppScope app) async {
+    if (app.hubUrl.isEmpty || app.hubToken.isEmpty || _doctorLoading) return;
+    final key = '${app.hubUrl} ${app.hubToken}';
+    setState(() {
+      _doctorLoading = true;
+      _doctorError = null;
+    });
+    await _fetchDoctor(app, key, refresh: true);
+  }
+
+  Future<void> _addDevice(AppScope app) async {
+    if (_addingDevice) return;
+    final name = _deviceName.text.trim();
+    if (name.isEmpty) {
+      setState(() => _addDeviceError = 'Device name is required');
+      return;
+    }
+    setState(() {
+      _addingDevice = true;
+      _addDeviceError = null;
+    });
+    try {
+      final pc = await _api(app).addDevice(AddDeviceRequest(name: name));
+      if (mounted) {
+        _deviceName.clear();
+        setState(() {
+          _addingDevice = false;
+          _generatedCode = pc;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _addingDevice = false;
+          _addDeviceError = e is StateError ? e.message : '$e';
+        });
+      }
+    }
   }
 
   /// The hub machine's doctor report, read-only: one line per harness, then the problems.
-  Widget _doctorPanel(DoctorReport d, Palette p) {
-    final checked = d.checkedAt.millisecondsSinceEpoch == 0
-        ? 'not yet'
-        : '${d.checkedAt.toLocal().toIso8601String().substring(0, 10)} ${hhmm(d.checkedAt.toLocal())}';
+  Widget _doctorPanel(AppScope app, Palette p) {
+    final d = _doctor;
+    final checked = d == null
+        ? null
+        : (d.checkedAt.millisecondsSinceEpoch == 0
+              ? 'not yet'
+              : '${d.checkedAt.toLocal().toIso8601String().substring(0, 10)} ${hhmm(d.checkedAt.toLocal())}');
     return Panel(
       title: 'Doctor',
-      trailing: T('checked $checked', color: p.faint, size: kSmall),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (checked != null) ...[
+            T('checked $checked', color: p.faint, size: kSmall),
+            const SizedBox(width: 10),
+          ],
+          Btn(
+            _doctorLoading ? 'Checking...' : 'Refresh',
+            dense: true,
+            onTap: _doctorLoading ? null : () => unawaited(_refreshDoctor(app)),
+          ),
+        ],
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          KV('System', Wrap(spacing: 8, runSpacing: 6, children: [
-            Pill('${d.os}/${d.arch}', color: p.dim, mono: true),
-            Pill(d.sandboxOk ? 'sandbox ok' : 'sandbox not ok', color: d.sandboxOk ? p.ok : p.alarm, dot: true),
-            Pill(d.ghLoggedIn ? 'gh ${d.ghAccount}' : 'gh not logged in',
-                color: d.ghLoggedIn ? p.ok : p.warn, dot: true),
-          ])),
-          for (final h in d.harnesses)
-            KV(h.name, Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                Pill(h.eligible ? 'ready' : 'not ready', color: h.eligible ? p.ok : p.warn, dot: true),
-                const SizedBox(width: 8),
-                Flexible(child: T(h.present ? '${h.version} (${h.install})' : 'missing',
-                    mono: true, size: 12, color: p.dim)),
-              ]),
-              if (!h.eligible && h.reasons.isNotEmpty)
-                Padding(padding: const EdgeInsets.only(top: 3),
-                    child: T(h.reasons.join('; '), color: p.warn, size: kSmall, maxLines: 3)),
-              if (h.updateNote.isNotEmpty)
-                Padding(padding: const EdgeInsets.only(top: 3),
-                    child: T('Last update: ${h.updateNote}', color: p.faint, size: kSmall, maxLines: 2)),
+          if (_doctorError != null) ...[
+            T('Doctor failed: $_doctorError', color: p.alarm, maxLines: 3),
+            if (d != null) const SizedBox(height: 10),
+          ],
+          if (d == null && _doctorError == null)
+            T('Checking hub readiness...', color: p.faint),
+          if (d != null) ...[
+            KV('System', Wrap(spacing: 8, runSpacing: 6, children: [
+              Pill('${d.os}/${d.arch}', color: p.dim, mono: true),
+              Pill(d.sandboxOk ? 'sandbox ok' : 'sandbox not ok', color: d.sandboxOk ? p.ok : p.alarm, dot: true),
+              Pill(d.ghLoggedIn ? 'gh ${d.ghAccount}' : 'gh not logged in',
+                  color: d.ghLoggedIn ? p.ok : p.warn, dot: true),
             ])),
-          for (final x in d.problems) KV('Problem', T(x, color: p.warn, maxLines: 3)),
-          const SizedBox(height: 4),
-          Line([
-            sp(context, 'Run ', color: p.faint, size: kSmall),
-            sp(context, 'protectorate doctor --refresh', mono: true, color: p.dim, size: 11.5),
-            sp(context, ' on the hub to check again.', color: p.faint, size: kSmall),
-          ], maxLines: 2),
+            for (final h in d.harnesses)
+              KV(h.name, Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  Pill(h.eligible ? 'ready' : 'not ready', color: h.eligible ? p.ok : p.warn, dot: true),
+                  const SizedBox(width: 8),
+                  Flexible(child: T(h.present ? '${h.version} (${h.install})' : 'missing',
+                      mono: true, size: 12, color: p.dim)),
+                ]),
+                if (!h.eligible && h.reasons.isNotEmpty)
+                  Padding(padding: const EdgeInsets.only(top: 3),
+                      child: T(h.reasons.join('; '), color: p.warn, size: kSmall, maxLines: 3)),
+                if (h.updateNote.isNotEmpty)
+                  Padding(padding: const EdgeInsets.only(top: 3),
+                      child: T('Last update: ${h.updateNote}', color: p.faint, size: kSmall, maxLines: 2)),
+              ])),
+            for (final sd in d.sleeveDevices) KV('Device', T(sd, mono: true, size: 12, color: p.dim)),
+            for (final x in d.problems) KV('Problem', T(x, color: p.warn, maxLines: 3)),
+            const SizedBox(height: 4),
+            Line([
+              sp(context, 'Use Refresh above or run ', color: p.faint, size: kSmall),
+              sp(context, 'protectorate doctor --refresh', mono: true, color: p.dim, size: 11.5),
+              sp(context, ' on the hub.', color: p.faint, size: kSmall),
+            ], maxLines: 2),
+          ],
         ],
       ),
     );
@@ -114,7 +242,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final p = pal(context);
-    _loadDevices(app);
     final kept = pageOrigin() != null ? 'kept in this browser' : 'kept on this device';
     void save() {
       app.connect(_url.text, _token.text);
@@ -133,12 +260,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     Future<void> revoke(Device d) => app.act(() async {
       await _api(app).revokeDevice(DeviceRef(deviceId: d.id));
-      _devicesFor = null;
-      if (d.id == loadSetting('device_id')) app.connect(app.hubUrl, '');
-      if (mounted) setState(() {});
+      if (d.id == loadSetting('device_id')) {
+        app.connect(app.hubUrl, '');
+      } else if (mounted) {
+        final key = '${app.hubUrl} ${app.hubToken}';
+        await _fetchDevices(app, key);
+      }
     }, done: 'Revoked ${d.name}');
     final me = loadSetting('device_id');
-    final connected = app.hub.connected;
+    final connected = app.connected;
+    final hasAuthHub = app.hubUrl.isNotEmpty && app.hubToken.isNotEmpty;
     const gap = SizedBox(height: 16);
     return Align(
       alignment: Alignment.topLeft,
@@ -196,7 +327,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
               ),
             ),
-            if (_devices != null || _devicesError != null) ...[
+            if (hasAuthHub) ...[
               gap,
               Panel(
                 title: 'Devices',
@@ -204,28 +335,89 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (_devicesError != null) T('Could not load devices: $_devicesError', color: p.alarm, maxLines: 3),
-                    for (final d in _devices ?? const <Device>[])
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Field(
+                            controller: _deviceName,
+                            hint: 'New device name (e.g. phone, laptop)',
+                            enabled: !_addingDevice,
+                            onSubmit: (_) => unawaited(_addDevice(app)),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Btn(
+                          _addingDevice ? 'Generating...' : 'Pair code',
+                          onTap: _addingDevice ? null : () => unawaited(_addDevice(app)),
+                        ),
+                      ],
+                    ),
+                    if (_addDeviceError != null) ...[
+                      const SizedBox(height: 8),
+                      T(_addDeviceError!, color: p.alarm, size: kSmall, maxLines: 2),
+                    ],
+                    if (_generatedCode case final pc?) ...[
+                      const SizedBox(height: 10),
                       Container(
-                        height: 40,
-                        decoration: BoxDecoration(border: Border(top: BorderSide(color: p.line))),
-                        child: Row(children: [
-                          Expanded(child: Line([
-                            sp(context, d.name, weight: FontWeight.w500),
-                            sp(context, '   ${d.id}', mono: true, color: p.faint, size: 11.5),
-                          ])),
-                          if (d.id == me) ...[Pill('this device', color: p.accent), const SizedBox(width: 10)],
-                          Btn('Revoke', kind: BtnKind.danger, dense: true, onTap: () => unawaited(revoke(d))),
-                        ]),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: p.raised,
+                          borderRadius: BorderRadius.circular(kRadius),
+                          border: Border.all(color: p.accent.withValues(alpha: 0.45)),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  T(
+                                    'Pair code for ${pc.name} (expires ${hhmm(pc.expiresAt.toLocal())})',
+                                    size: kSmall,
+                                    color: p.dim,
+                                  ),
+                                  const SizedBox(height: 2),
+                                  T(pc.code, mono: true, weight: FontWeight.w600, color: p.accent),
+                                ],
+                              ),
+                            ),
+                            IconBtn(
+                              Glyph.copy,
+                              tooltip: 'Copy pairing code',
+                              onTap: () {
+                                unawaited(Clipboard.setData(ClipboardData(text: pc.code)));
+                                app.say('Copied pairing code');
+                              },
+                            ),
+                          ],
+                        ),
                       ),
+                    ],
+                    const SizedBox(height: 10),
+                    if (_devicesError != null)
+                      T('Could not load devices: $_devicesError', color: p.alarm, maxLines: 3)
+                    else if (_devices == null)
+                      T('Loading...', color: p.faint)
+                    else
+                      for (final d in _devices!)
+                        Container(
+                          height: 40,
+                          decoration: BoxDecoration(border: Border(top: BorderSide(color: p.line))),
+                          child: Row(children: [
+                            Expanded(child: Line([
+                              sp(context, d.name, weight: FontWeight.w500),
+                              sp(context, '   ${d.id}', mono: true, color: p.faint, size: 11.5),
+                            ])),
+                            if (d.id == me) ...[Pill('this device', color: p.accent), const SizedBox(width: 10)],
+                            Btn('Revoke', kind: BtnKind.danger, dense: true, onTap: () => unawaited(revoke(d))),
+                          ]),
+                        ),
                   ],
                 ),
               ),
-            ] else if (app.hubUrl.isNotEmpty && app.hubToken.isNotEmpty) ...[
               gap,
-              Panel(title: 'Devices', child: T('Loading', color: p.faint)),
+              _doctorPanel(app, p),
             ],
-            if (_doctor case final d?) ...[gap, _doctorPanel(d, p)],
             gap,
             Panel(
               title: 'Appearance',
@@ -255,6 +447,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ('F4', 'Nodes'),
                     ('F5', 'Quota'),
                     ('F6', 'Mail and events'),
+                    ('F7', 'Previews'),
                     ('F12', 'Settings'),
                     ('Esc, Ctrl K', 'Command palette'),
                     ('Enter', 'Send; Shift+Enter breaks the line'),
@@ -299,6 +492,7 @@ const commandHelp = [
   ('s [name]', 'Sleeves, or open one sleeve'),
   ('n [name]', 'Nodes, or open one node'),
   ('a', 'Approvals'),
+  ('p', 'Previews and ports'),
   ('q', 'Quota'),
   ('ev', 'Mail and events'),
   ('> text', 'Send text to Envoy'),

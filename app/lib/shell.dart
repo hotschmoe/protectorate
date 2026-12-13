@@ -55,6 +55,10 @@ class Shell extends StatefulWidget {
     this.initial = Screen.envoy,
     this.initialSleeve,
     this.initialNode,
+    this.pendingSleeve,
+    this.pendingNode,
+    this.notice,
+    this.onNoticeShown,
   });
 
   final HubClient hub;
@@ -67,6 +71,10 @@ class Shell extends StatefulWidget {
   final Screen initial;
   final String? initialSleeve;
   final String? initialNode;
+  final String? pendingSleeve;
+  final String? pendingNode;
+  final ({int id, String text, Level level})? notice;
+  final VoidCallback? onNoticeShown;
 
   @override
   State<Shell> createState() => _ShellState();
@@ -78,6 +86,9 @@ class _ShellState extends State<Shell> {
   late Screen _screen = widget.initial;
   late String? _sleeveId = widget.initialSleeve;
   late String? _nodeId = widget.initialNode;
+  late String? _pendingSleeve = widget.pendingSleeve;
+  late String? _pendingNode = widget.pendingNode;
+  bool _userNavigated = false;
   final _scaffold = GlobalKey<ScaffoldState>();
   final _cmd = TextEditingController();
   final _cmdFocus = FocusNode();
@@ -88,14 +99,79 @@ class _ShellState extends State<Shell> {
 
   /// The hub version whose update offer was dismissed, until the app restarts.
   static String? _dismissedUpdate;
+  static int _shownNoticeId = 0;
 
   @override
   void initState() {
     super.initState();
-    _sub = widget.hub.states.listen((s) => setState(() => _state = s));
+    _resolveDeepLink(_state);
+    _scheduleNotice(widget.notice);
+    _sub = widget.hub.states.listen((s) {
+      if (!mounted) return;
+      setState(() {
+        _state = s;
+        _resolveDeepLink(s);
+      });
+    });
     HardwareKeyboard.instance.addHandler(_onKey);
-    _cmd.addListener(() => setState(() {}));
+    _cmd.addListener(() {
+      if (mounted) setState(() {});
+    });
     unawaited(_sayLastInstall());
+  }
+
+  @override
+  void didUpdateWidget(Shell old) {
+    super.didUpdateWidget(old);
+    if (widget.notice != null && widget.notice!.id != old.notice?.id) {
+      _scheduleNotice(widget.notice);
+    }
+  }
+
+  void _scheduleNotice(({int id, String text, Level level})? n) {
+    if (n == null || n.id == _shownNoticeId) return;
+    _shownNoticeId = n.id;
+    widget.onNoticeShown?.call();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _say(n.text, level: n.level);
+    });
+  }
+
+  void _resolveDeepLink(HubState s) {
+    if (_userNavigated) return;
+    if (_pendingSleeve == null && _pendingNode == null) return;
+    if (s.seq <= 0) return;
+    final sleeveQuery = _pendingSleeve;
+    final nodeQuery = _pendingNode;
+    _pendingSleeve = null;
+    _pendingNode = null;
+    if (sleeveQuery != null) {
+      final match = s.sleeves
+          .where((x) => x.name == sleeveQuery || x.id == sleeveQuery)
+          .firstOrNull;
+      if (match != null) {
+        if (match.role == SleeveRole.envoy) {
+          _screen = Screen.envoy;
+        } else {
+          _screen = Screen.sleeve;
+          _sleeveId = match.id;
+        }
+        return;
+      }
+    }
+    if (nodeQuery != null) {
+      if (nodeQuery == 'hub') {
+        _screen = Screen.hub;
+        return;
+      }
+      final match = s.nodes
+          .where((n) => n.name == nodeQuery || n.id == nodeQuery)
+          .firstOrNull;
+      if (match != null) {
+        _screen = Screen.node;
+        _nodeId = match.id;
+      }
+    }
   }
 
   Future<void> _sayLastInstall() async {
@@ -114,7 +190,9 @@ class _ShellState extends State<Shell> {
   }
 
   bool _onKey(KeyEvent e) {
+    if (!mounted) return false;
     if (e is! KeyDownEvent) return false;
+    if (Navigator.maybeOf(context)?.canPop() ?? false) return false;
     for (final (screen, _, _, _, key) in _nav) {
       if (e.logicalKey == key) {
         _go(screen);
@@ -134,6 +212,7 @@ class _ShellState extends State<Shell> {
   }
 
   void _setPalette(bool open) {
+    if (!mounted) return;
     setState(() => _cmdOpen = open);
     if (open) {
       _cmdFocus.requestFocus();
@@ -143,11 +222,19 @@ class _ShellState extends State<Shell> {
     }
   }
 
-  void _go(Screen s) => setState(() => _screen = s);
+  void _go(Screen s) {
+    if (!mounted) return;
+    setState(() {
+      _userNavigated = true;
+      _screen = s;
+    });
+  }
 
   void _openSleeve(String id) {
+    if (!mounted) return;
     final s = _state.sleeve(id);
     setState(() {
+      _userNavigated = true;
       if (s?.role == SleeveRole.envoy) {
         _screen = Screen.envoy;
       } else {
@@ -157,10 +244,14 @@ class _ShellState extends State<Shell> {
     });
   }
 
-  void _openNode(String id) => setState(() {
-    _screen = Screen.node;
-    _nodeId = id;
-  });
+  void _openNode(String id) {
+    if (!mounted) return;
+    setState(() {
+      _userNavigated = true;
+      _screen = Screen.node;
+      _nodeId = id;
+    });
+  }
 
   void _say(String text, {Level level = Level.info}) {
     if (!mounted) return;
@@ -172,6 +263,37 @@ class _ShellState extends State<Shell> {
     _msgTimer = Timer(const Duration(seconds: 8), () {
       if (mounted) setState(() => _msg = null);
     });
+  }
+
+  Widget? _offlineBanner(Palette p, bool phone) {
+    final connected = widget.hub.connected;
+    final err = widget.hub.lastError;
+    final labelOffline = widget.hub.label.toLowerCase().contains('offline');
+    if (connected && (err == null || err.isEmpty) && !labelOffline) return null;
+    final color = connected ? p.warn : p.alarm;
+    final msg = !connected
+        ? (err != null && err.isNotEmpty
+            ? 'Hub offline: $err'
+            : (widget.hubUrl.isEmpty
+                ? 'Hub offline'
+                : 'Hub offline: reconnecting to ${widget.hubUrl}'))
+        : 'Hub error: ${err ?? widget.hub.label}';
+    return Container(
+      padding: EdgeInsets.fromLTRB(phone ? 16 : 24, 7, phone ? 8 : 16, 7),
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(p.tint(color, 0.08), p.bg),
+        border: Border(bottom: BorderSide(color: color.withValues(alpha: 0.35))),
+      ),
+      child: Row(children: [
+        Icon16(Glyph.alert, color: color, size: 14),
+        const SizedBox(width: 10),
+        Expanded(child: T(msg, color: color, maxLines: 2)),
+        if (_screen != Screen.settings) ...[
+          const SizedBox(width: 12),
+          Btn('Settings', dense: true, onTap: () => _go(Screen.settings)),
+        ],
+      ]),
+    );
   }
 
   /// The offer when the hub runs another release: its build of this app, or a reload on web.
@@ -311,6 +433,8 @@ class _ShellState extends State<Shell> {
           final app = AppScope(
             hub: widget.hub,
             state: _state,
+            connected: widget.hub.connected,
+            hubError: widget.hub.lastError,
             go: _go,
             openSleeve: _openSleeve,
             openNode: _openNode,
@@ -366,6 +490,7 @@ class _ShellState extends State<Shell> {
       connected: widget.hub.connected,
     );
     final update = _update();
+    final offlineBanner = _offlineBanner(p, phone);
     final body = phone
         ? Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -377,6 +502,7 @@ class _ShellState extends State<Shell> {
                 onBack: () => _go(_screen == Screen.sleeve ? Screen.sleeves : Screen.nodes),
                 onCommand: () => _setPalette(true),
               ),
+              ?offlineBanner,
               ?update,
               Expanded(child: SelectionArea(child: _main(context, phone, box.maxWidth))),
             ],
@@ -389,6 +515,7 @@ class _ShellState extends State<Shell> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    ?offlineBanner,
                     ?update,
                     Expanded(child: SelectionArea(child: _main(context, phone, box.maxWidth - kSidebar))),
                   ],
@@ -882,6 +1009,23 @@ class _PhoneBar extends StatelessWidget {
           const SizedBox(width: 10),
         ],
         Expanded(child: T(title, size: kTitle, weight: FontWeight.w600)),
+        if (!app.connected || app.hub.label.toLowerCase().contains('offline')) ...[
+          Hover(
+            onTap: () => app.go(Screen.settings),
+            tooltip: app.hubError ?? app.hub.label,
+            builder: (c, hot, down, focus) =>
+                Pill('Offline', color: p.alarm, dot: true),
+          ),
+          const SizedBox(width: 4),
+        ] else if (app.hubError != null && app.hubError!.isNotEmpty) ...[
+          Hover(
+            onTap: () => app.go(Screen.settings),
+            tooltip: app.hubError,
+            builder: (c, hot, down, focus) =>
+                Pill('Error', color: p.warn, dot: true),
+          ),
+          const SizedBox(width: 4),
+        ],
         if (pending > 0)
           Hover(
             onTap: () => app.go(Screen.approvals),

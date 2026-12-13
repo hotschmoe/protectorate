@@ -29,15 +29,15 @@ const tools = [_]ToolDef{
         .name = "spawn_sleeve",
         .method = "SpawnSleeve",
         .desc = "Create and start a sleeve in a workspace",
-        .required = &.{ "name", "path" },
-        .props_json = "{\"name\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"auto_select\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"task_size\":{\"enum\":[\"small\",\"medium\",\"large\"]},\"message\":{\"type\":\"string\"}}",
+        .required = &.{"name"},
+        .props_json = "{\"name\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"auto_select\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"new_path\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"view\":{\"enum\":[\"worktree\",\"readonly\"]},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"resleeve_to\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"task_size\":{\"enum\":[\"small\",\"medium\",\"large\"]},\"message\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"until_done\":{\"type\":\"integer\"}}",
     },
     .{
         .name = "send_message",
         .method = "SendMessage",
         .desc = "Send a message to a sleeve",
         .required = &.{ "sleeve_id", "text" },
-        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\"}}",
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"delivery\":{\"enum\":[\"queue\",\"steer\"]},\"supersede\":{\"type\":\"boolean\"},\"until_done\":{\"type\":\"integer\"}}",
     },
     .{
         .name = "stop_sleeve",
@@ -45,6 +45,46 @@ const tools = [_]ToolDef{
         .desc = "Stop a running sleeve",
         .required = &.{"sleeve_id"},
         .props_json = "{\"sleeve_id\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "start_sleeve",
+        .method = "StartSleeve",
+        .desc = "Start a stopped or parked sleeve",
+        .required = &.{"sleeve_id"},
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"until_done\":{\"type\":\"integer\"}}",
+    },
+    .{
+        .name = "resleeve",
+        .method = "Resleeve",
+        .desc = "Move a sleeve to another harness, model, or effort",
+        .required = &.{ "sleeve_id", "target" },
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "remove_sleeve",
+        .method = "RemoveSleeve",
+        .desc = "Remove a sleeve and its managed worktree",
+        .required = &.{"sleeve_id"},
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "interrupt_sleeve",
+        .method = "Interrupt",
+        .desc = "Interrupt a sleeve's currently running turn",
+        .required = &.{"sleeve_id"},
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "get_inbox",
+        .method = "GetInbox",
+        .desc = "Inspect queued messages in a sleeve's inbox",
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "list_models",
+        .method = "ListModels",
+        .desc = "List available models and effort levels per harness",
+        .props_json = "{\"harness\":{\"type\":\"string\"}}",
     },
     .{
         .name = "get_transcript",
@@ -66,7 +106,7 @@ const tools = [_]ToolDef{
         .method = "RunJob",
         .desc = "Submit a job to a fleet node",
         .required = &.{ "target", "argv" },
-        .props_json = "{\"target\":{\"type\":\"object\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"artifacts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"even_if_present\":{\"type\":\"boolean\"},\"exclusive\":{\"type\":\"boolean\"},\"slots\":{\"type\":\"integer\"},\"long_slots\":{\"type\":\"integer\"},\"mem_bytes\":{\"type\":\"integer\"},\"parent_epoch\":{\"type\":\"integer\"},\"ttl_ms\":{\"type\":\"integer\"},\"wait_ms\":{\"type\":\"integer\"}}",
+        .props_json = "{\"target\":{\"type\":\"object\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"artifacts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"even_if_present\":{\"type\":\"boolean\"},\"exclusive\":{\"type\":\"boolean\"},\"slots\":{\"type\":\"integer\"},\"long_slots\":{\"type\":\"integer\"},\"mem_bytes\":{\"type\":\"integer\"},\"parent_epoch\":{\"type\":\"integer\"},\"lease_ttl_ms\":{\"type\":\"integer\"},\"wait_ms\":{\"type\":\"integer\"}}",
     },
     .{
         .name = "get_job",
@@ -123,6 +163,34 @@ const tools = [_]ToolDef{
         .desc = "BM25 search across hub and harness transcripts",
         .required = &.{"query"},
         .props_json = "{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}",
+    },
+    .{
+        .name = "read_history",
+        .method = "ReadHistory",
+        .desc = "Read full history documents or session turns",
+        .props_json = "{\"doc_id\":{\"type\":\"integer\"},\"session\":{\"type\":\"string\"},\"from_turn\":{\"type\":\"integer\"},\"to_turn\":{\"type\":\"integer\"},\"after_doc\":{\"type\":\"integer\"}}",
+    },
+    .{ .name = "preview_list", .method = "ListPreviews", .desc = "List managed previews and discovered listening ports", .props_json = "{}" },
+    .{
+        .name = "preview_start",
+        .method = "StartPreview",
+        .desc = "Start a managed static directory or command LAN preview",
+        .required = &.{"name"},
+        .props_json = "{\"name\":{\"type\":\"string\"},\"dir\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"https\":{\"type\":\"boolean\"},\"coop\":{\"type\":\"boolean\"},\"sleeve_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "preview_register",
+        .method = "RegisterPreview",
+        .desc = "Register an externally served preview URL",
+        .required = &.{"name"},
+        .props_json = "{\"name\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"https\":{\"type\":\"boolean\"},\"sleeve_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "preview_stop",
+        .method = "StopPreview",
+        .desc = "Stop or unregister a preview by name or id",
+        .required = &.{"id_or_name"},
+        .props_json = "{\"id_or_name\":{\"type\":\"string\"}}",
     },
     .{ .name = "list_quotas", .method = "ListQuotas", .desc = "List cached harness subscription quotas", .props_json = "{}" },
     .{
@@ -197,13 +265,22 @@ pub fn run(
         const raw = std.mem.trim(u8, line_aw.written(), " \t\r");
         if (raw.len > 0) {
             _ = arena_st.reset(.retain_capacity);
-            if (handle_line(gpa, arena_st.allocator(), &cl, &agent_label, raw)) |resp_opt| {
+            const a = arena_st.allocator();
+            if (handle_line(gpa, a, &cl, &agent_label, raw)) |resp_opt| {
                 if (resp_opt) |resp| {
                     try out_w.interface.writeAll(resp);
                     try out_w.interface.writeByte('\n');
                     try out_w.interface.flush();
                 }
-            } else |_| {}
+            } else |err| {
+                if (extract_id_json(a, raw)) |id_json| {
+                    if (jsonrpc_err_raw_id(a, id_json, -32603, @errorName(err))) |err_resp| {
+                        try out_w.interface.writeAll(err_resp);
+                        try out_w.interface.writeByte('\n');
+                        try out_w.interface.flush();
+                    } else |_| {}
+                }
+            }
         }
         if (at_eof) break;
     }
@@ -312,12 +389,26 @@ fn handle_line(
         } else if (std.mem.eql(u8, td.name, "envoy_read") and args_val != null and args_val.? == .object) {
             if (args_val.?.object.get("from_seq") == null) {
                 if (args_val.?.object.get("after_seq")) |as| {
-                    const fseq: i64 = if (as == .integer) as.integer else 0;
+                    const raw_seq: i64 = if (as == .integer) as.integer else -1;
+                    const fseq: u64 = if (raw_seq >= 0) @as(u64, @intCast(raw_seq)) +| 1 else 0;
                     const lim: ?i64 = if (args_val.?.object.get("limit")) |lv| (if (lv == .integer) lv.integer else null) else null;
                     args_json = try std.json.Stringify.valueAlloc(arena, .{
                         .from_seq = fseq,
                         .limit = lim,
                     }, .{});
+                }
+            }
+        } else if (std.mem.eql(u8, td.name, "run_job") and args_val != null and args_val.? == .object) {
+            if (args_val.?.object.get("lease_ttl_ms") == null) {
+                if (args_val.?.object.get("ttl_ms")) |ttl_val| {
+                    var mapped: std.json.ObjectMap = .empty;
+                    var it = args_val.?.object.iterator();
+                    while (it.next()) |entry| {
+                        if (std.mem.eql(u8, entry.key_ptr.*, "ttl_ms")) continue;
+                        try mapped.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+                    }
+                    try mapped.put(arena, "lease_ttl_ms", ttl_val);
+                    args_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = mapped }, .{});
                 }
             }
         }
@@ -341,12 +432,24 @@ fn wrap_tool_result(arena: std.mem.Allocator, id_json: []const u8, text: []const
     return aw.written();
 }
 
-fn jsonrpc_err(arena: std.mem.Allocator, id_val: std.json.Value, code: i32, msg: []const u8) ![]const u8 {
-    const id_json = try std.json.Stringify.valueAlloc(arena, id_val, .{});
+fn extract_id_json(arena: std.mem.Allocator, raw: []const u8) ?[]const u8 {
+    const val = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
+    if (val != .object) return null;
+    const id_val = val.object.get("id") orelse return null;
+    if (id_val == .null) return null;
+    return std.json.Stringify.valueAlloc(arena, id_val, .{}) catch null;
+}
+
+fn jsonrpc_err_raw_id(arena: std.mem.Allocator, id_json: []const u8, code: i32, msg: []const u8) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id_json, code });
     try std.json.Stringify.encodeJsonString(msg, .{}, w);
     try w.writeAll("}}");
     return aw.written();
+}
+
+fn jsonrpc_err(arena: std.mem.Allocator, id_val: std.json.Value, code: i32, msg: []const u8) ![]const u8 {
+    const id_json = try std.json.Stringify.valueAlloc(arena, id_val, .{});
+    return jsonrpc_err_raw_id(arena, id_json, code, msg);
 }

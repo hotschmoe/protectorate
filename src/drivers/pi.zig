@@ -165,6 +165,11 @@ pub const Pi = struct {
             if (json_util.value_str(msg, "errorMessage")) |err_m| {
                 try out.notice("compaction", err_m);
             }
+            try out.emit(.{ .compaction = .{
+                .trigger = json_util.value_str(msg, "reason"),
+                .tokens_before = null,
+                .tokens_after = null,
+            } });
         } else if (std.mem.eql(u8, kind, "auto_retry_start")) {
             try out.notice("retry", json_util.value_str(msg, "errorMessage") orelse "retrying");
         } else if (std.mem.eql(u8, kind, "auto_retry_end")) {
@@ -250,7 +255,14 @@ pub const Pi = struct {
             },
             .abort => {},
             .compact => {
-                if (!ok) try out.notice("compaction", err_msg);
+                if (!ok) {
+                    try out.notice("compaction", err_msg);
+                    try out.emit(.{ .compaction = .{
+                        .trigger = "manual",
+                        .tokens_before = null,
+                        .tokens_after = null,
+                    } });
+                }
             },
         }
     }
@@ -353,10 +365,10 @@ pub const Pi = struct {
         if (!self.ready) return error.NotReady;
         if (steer) |expected| {
             const t = self.turn orelse return error.TurnEnded;
-            if (!std.mem.eql(u8, t.native_id, expected)) return error.TurnEnded;
+            if (expected.len > 0 and !std.mem.eql(u8, t.native_id, expected)) return error.TurnEnded;
             try self.command("steer", .{ .message = text }, .{ .steer = .{
                 .req_id = try out.alloc.dupe(u8, request_id),
-                .native_id = try out.alloc.dupe(u8, expected),
+                .native_id = t.native_id,
             } }, request_id, out);
             return;
         }

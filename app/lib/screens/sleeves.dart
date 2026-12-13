@@ -164,15 +164,16 @@ class _SpawnSleeveDialogState extends State<_SpawnSleeveDialog> {
       _error = null;
     });
     try {
+      final autoSelect = !isEnvoy && _harness == null;
       final req = SpawnSleeveRequest(
         name: name,
         harness: _harness ?? Harness.claude,
-        autoSelect: !isEnvoy && _harness == null,
-        model: _selection.model,
-        provider: _selection.provider,
-        effort: _selection.effort,
-        path: _parentId == null && !_newDir && path.isNotEmpty ? path : null,
-        newPath: _parentId == null && _newDir && path.isNotEmpty ? path : null,
+        autoSelect: autoSelect,
+        model: autoSelect ? null : _selection.model,
+        provider: autoSelect ? null : _selection.provider,
+        effort: autoSelect ? null : _selection.effort,
+        path: _parentId == null && !isEnvoy && !_newDir && path.isNotEmpty ? path : null,
+        newPath: _parentId == null && !isEnvoy && _newDir && path.isNotEmpty ? path : null,
         parentId: _parentId,
         message: msg.isEmpty ? null : msg,
       );
@@ -232,32 +233,32 @@ class _SpawnSleeveDialogState extends State<_SpawnSleeveDialog> {
                               onTap: _busy ? null : () => setState(() => _parentId = r.id)),
                       ]),
                     ],
-                    if (_parentId == null) ...[
-                      const SizedBox(height: 12),
-                      const Label('Directory path on hub'),
-                      const SizedBox(height: 4),
-                      Field(controller: _path, mono: true,
-                          hint: '~/github/my-project (blank for envoy default)',
-                          onSubmit: (_) => unawaited(_submit())),
-                      const SizedBox(height: 6),
-                      Buttons([
-                        Btn('Existing path', dense: true, active: !_newDir,
-                            onTap: _busy ? null : () => setState(() => _newDir = false)),
-                        Btn('Create directory', dense: true, active: _newDir,
-                            onTap: _busy ? null : () => setState(() => _newDir = true)),
-                      ]),
-                    ],
-                    const SizedBox(height: 12),
-                    const Label('Harness'),
-                    const SizedBox(height: 6),
                     ValueListenableBuilder(
                       valueListenable: _name,
                       builder: (context, name, _) {
                         final isEnvoy = _parentId == null && name.text.trim() == 'envoy';
-                        final activeHarness = isEnvoy ? _harness ?? Harness.claude : _harness;
+                        final activeHarness = isEnvoy ? (_harness ?? Harness.claude) : _harness;
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
+                            if (_parentId == null && !isEnvoy) ...[
+                              const SizedBox(height: 12),
+                              const Label('Directory path on hub'),
+                              const SizedBox(height: 4),
+                              Field(controller: _path, mono: true,
+                                  hint: '~/github/my-project',
+                                  onSubmit: (_) => unawaited(_submit())),
+                              const SizedBox(height: 6),
+                              Buttons([
+                                Btn('Existing path', dense: true, active: !_newDir,
+                                    onTap: _busy ? null : () => setState(() => _newDir = false)),
+                                Btn('Create directory', dense: true, active: _newDir,
+                                    onTap: _busy ? null : () => setState(() => _newDir = true)),
+                              ]),
+                            ],
+                            const SizedBox(height: 12),
+                            const Label('Harness'),
+                            const SizedBox(height: 6),
                             Buttons([
                               if (!isEnvoy)
                                 Btn('Auto', dense: true, active: _harness == null,
@@ -268,11 +269,13 @@ class _SpawnSleeveDialogState extends State<_SpawnSleeveDialog> {
                             ]),
                             if (activeHarness != null) ...[
                               const SizedBox(height: 12),
-                              ModelSelectionFields(key: ValueKey(activeHarness), hub: widget.app.hub,
-                                  harness: activeHarness, enabled: !_busy, onChanged: (value) {
-                                _selection = value;
-                                if (_harness == null) setState(() => _harness = activeHarness);
-                              }),
+                              ModelSelectionFields(
+                                key: ValueKey(activeHarness),
+                                hub: widget.app.hub,
+                                harness: activeHarness,
+                                enabled: !_busy,
+                                onChanged: (value) => _selection = value,
+                              ),
                             ],
                           ],
                         );
@@ -305,12 +308,93 @@ class _SpawnSleeveDialogState extends State<_SpawnSleeveDialog> {
   }
 }
 
+bool _canRemoveSleeve(Sleeve s) =>
+    s.lifecycle == Lifecycle.stopped || s.lifecycle == Lifecycle.parked;
+
+Future<void> confirmRemoveSleeveDialog(BuildContext context, AppScope app, Sleeve s) async {
+  final look = Look.of(context);
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => Look(
+      p: look.p,
+      phone: look.phone,
+      child: Center(
+        child: Material(
+          color: Colors.transparent,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Panel(
+                title: 'Remove ${s.name}?',
+                accent: look.p.alarm,
+                trailing: IconBtn(
+                  Glyph.close,
+                  tooltip: 'Close',
+                  onTap: () => Navigator.of(ctx).pop(false),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    T(
+                      'Remove ${s.name} (${s.lifecycle.wire})?${s.parentId != null ? ' Its git worktree will be removed.' : ''}',
+                      color: look.p.dim,
+                      maxLines: 3,
+                    ),
+                    const SizedBox(height: 16),
+                    Buttons([
+                      Btn(
+                        'Remove',
+                        kind: BtnKind.danger,
+                        glyph: Glyph.close,
+                        onTap: () => Navigator.of(ctx).pop(true),
+                      ),
+                      Btn(
+                        'Cancel',
+                        kind: BtnKind.ghost,
+                        onTap: () => Navigator.of(ctx).pop(false),
+                      ),
+                    ]),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  if (confirmed == true) {
+    await app.act(() => app.hub.removeSleeve(s.id), done: 'Removed ${s.name}');
+  }
+}
+
 /// Rows of the workspaces > sleeves > children tree, in display order.
 List<(Workspace, Sleeve?, bool last)> treeRows(HubState s) {
+  final knownIds = {for (final w in s.workspaces) w.id};
+  final extraWorkspaces = <Workspace>[];
+  final seenExtra = <String>{};
+  for (final x in s.sleeves) {
+    if (knownIds.contains(x.workspaceId) || !seenExtra.add(x.workspaceId)) continue;
+    final root = s.sleeves
+        .where((y) => y.workspaceId == x.workspaceId && y.parentId == null)
+        .firstOrNull;
+    final rep = root ?? x;
+    extraWorkspaces.add(Workspace(
+      id: x.workspaceId,
+      name: rep.name.isNotEmpty ? rep.name : x.workspaceId,
+      path: rep.path,
+    ));
+  }
+  final allWorkspaces = [...s.workspaces, ...extraWorkspaces];
+  final sleeveIds = {for (final x in s.sleeves) x.id};
   final rows = <(Workspace, Sleeve?, bool)>[];
-  for (final w in s.workspaces) {
+  for (final w in allWorkspaces) {
     rows.add((w, null, false));
-    final roots = s.sleeves.where((x) => x.workspaceId == w.id && x.parentId == null);
+    final roots = s.sleeves.where(
+      (x) => x.workspaceId == w.id && (x.parentId == null || !sleeveIds.contains(x.parentId)),
+    );
     for (final r in roots) {
       rows.add((w, r, false));
       final kids = s.sleeves.where((x) => x.parentId == r.id).toList();
@@ -442,6 +526,16 @@ class _SleeveRow extends StatelessWidget {
             T(harnessName(s.incarnation?.harness ?? Harness.unknown), color: p.faint, size: kSmall, mono: true),
             const SizedBox(width: 10),
             StatusPill(st),
+            if (_canRemoveSleeve(s)) ...[
+              const SizedBox(width: 6),
+              IconBtn(
+                Glyph.close,
+                tooltip: 'Remove ${s.name}',
+                color: p.alarm,
+                size: 28,
+                onTap: () => unawaited(confirmRemoveSleeveDialog(context, AppScope.of(context), s)),
+              ),
+            ],
           ],
         ]),
       ),
@@ -469,7 +563,7 @@ class SleevesTable extends StatelessWidget {
       );
     }
     return Wide(
-      min: 1000,
+      min: 1090,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Column(
@@ -486,6 +580,7 @@ class SleevesTable extends StatelessWidget {
               headCell('Activity', 130),
               headCell('Since', 76, right: true),
               headCell('Context', 76, right: true),
+              const SizedBox(width: 88),
             ]),
             Expanded(
               child: Tick(builder: (c, now) => ListView.builder(
@@ -519,6 +614,18 @@ class SleevesTable extends StatelessWidget {
                       Cell(130, child: Align(alignment: Alignment.centerLeft, child: StatusPill(st))),
                       Cell(76, right: true, child: T(act == null ? '-' : span(now.difference(act.since)), color: p.dim)),
                       Cell(76, right: true, child: T(inc == null ? '-' : tokens(inc.contextTokens), color: p.dim)),
+                      Cell(
+                        88,
+                        right: true,
+                        child: _canRemoveSleeve(x)
+                            ? Btn(
+                                'Remove',
+                                dense: true,
+                                kind: BtnKind.danger,
+                                onTap: () => unawaited(confirmRemoveSleeveDialog(context, app, x)),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
                     ],
                   );
                 },

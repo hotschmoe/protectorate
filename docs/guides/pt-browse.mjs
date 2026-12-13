@@ -54,33 +54,100 @@ function findChrome() {
   return 'google-chrome';
 }
 
-async function waitForWsUrl(port, deadline) {
+function remainingMs(deadline) {
+  return Math.max(0, deadline - Date.now());
+}
+
+function attachStderrMonitor(chrome, deadline) {
+  let stderrTail = '';
+  let resolved = false;
+  let settled = false;
+  let resolveFn;
+  let rejectFn;
+  let timer = null;
+
+  const readyPromise = new Promise((resolve, reject) => {
+    resolveFn = resolve;
+    rejectFn = reject;
+  });
+
+  const finish = (err, wsUrl) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    if (err) rejectFn(err);
+    else {
+      resolved = true;
+      resolveFn(wsUrl);
+    }
+  };
+
+  timer = setTimeout(() => {
+    finish(new Error(`Timed out waiting for Chrome DevTools endpoint (stderr: ${stderrTail.slice(-400).trim()})`));
+  }, Math.max(500, remainingMs(deadline)));
+
+  if (chrome.stderr) {
+    chrome.stderr.setEncoding('utf8');
+    chrome.stderr.on('data', (chunk) => {
+      stderrTail = (stderrTail + chunk).slice(-8192);
+      if (!resolved) {
+        const m = stderrTail.match(/DevTools listening on (ws:\/\/\S+)/);
+        if (m) finish(null, m[1]);
+      }
+    });
+  }
+
+  chrome.on('error', (err) => {
+    finish(new Error(`Failed to launch Chrome: ${err.message}`));
+  });
+  chrome.on('exit', (code, signal) => {
+    finish(new Error(`Chrome exited before DevTools ready (code=${code}, signal=${signal}; stderr: ${stderrTail.slice(-400).trim()})`));
+  });
+
+  return readyPromise;
+}
+
+async function waitForPageWsUrl(browserWsUrl, deadline) {
+  const port = new URL(browserWsUrl).port;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.timeout(Math.max(500, remainingMs(deadline))),
+      });
       if (res.ok) {
         const list = await res.json();
         const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
         if (page) return page.webSocketDebuggerUrl;
       }
     } catch {}
-    await delay(100);
+    await delay(Math.min(100, Math.max(10, remainingMs(deadline))));
   }
-  throw new Error('Timed out waiting for Chrome DevTools endpoint');
+  throw new Error('Timed out waiting for Chrome page target');
 }
 
 class CdpClient {
-  constructor(ws) {
+  constructor(ws, deadline) {
     this.ws = ws;
+    this.deadline = deadline;
     this.nextId = 1;
     this.pending = new Map();
     this.handlers = new Map();
+    const failAll = (err) => {
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(err);
+      }
+      this.pending.clear();
+    };
+    ws.addEventListener('close', () => failAll(new Error('WebSocket closed')));
+    ws.addEventListener('error', () => failAll(new Error('WebSocket error')));
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id) {
         const p = this.pending.get(msg.id);
         if (p) {
           this.pending.delete(msg.id);
+          clearTimeout(p.timer);
           if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
           else p.resolve(msg.result);
         }
@@ -95,10 +162,25 @@ class CdpClient {
     this.handlers.get(method).push(fn);
   }
   send(method, params = {}) {
+    const left = remainingMs(this.deadline);
+    if (left <= 0) {
+      return Promise.reject(new Error(`Timed out before CDP request ${method}`));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`CDP request ${method} timed out`));
+        }
+      }, left);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 }
@@ -112,7 +194,6 @@ async function main() {
 
   const baseTmp = process.env.TMPDIR || tmpdir();
   const profileDir = mkdtempSync(join(baseTmp, 'pt-browse-'));
-  const port = 9223 + Math.floor(Math.random() * 600);
   const chromeBin = findChrome();
 
   const chrome = spawn(chromeBin, [
@@ -126,9 +207,10 @@ async function main() {
     '--enable-unsafe-swiftshader',
     `--window-size=${opts.width},${opts.height}`,
     `--user-data-dir=${profileDir}`,
-    `--remote-debugging-port=${port}`,
+    '--remote-debugging-port=0',
     'about:blank',
   ], {
+    detached: true,
     stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, XDG_CONFIG_HOME: profileDir, XDG_CACHE_HOME: profileDir },
   });
@@ -137,17 +219,41 @@ async function main() {
   const errors = [];
   const failedRequests = [];
   const deadline = Date.now() + opts.timeoutMs;
+  const browserWsPromise = attachStderrMonitor(chrome, Math.min(deadline, Date.now() + 8000));
   let ws = null;
 
   try {
-    const wsUrl = await waitForWsUrl(port, Math.min(deadline, Date.now() + 8000));
+    const browserWsUrl = await browserWsPromise;
+    const wsUrl = await waitForPageWsUrl(browserWsUrl, Math.min(deadline, Date.now() + 8000));
     ws = new WebSocket(wsUrl);
     await new Promise((resolve, reject) => {
-      ws.addEventListener('open', resolve, { once: true });
-      ws.addEventListener('error', () => reject(new Error('WebSocket connect failed')), { once: true });
+      const left = remainingMs(deadline);
+      if (left <= 0) {
+        reject(new Error('Timed out before WebSocket connect'));
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { ws.close(); } catch {}
+        reject(new Error('WebSocket connect timed out'));
+      }, left);
+      ws.addEventListener('open', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+      ws.addEventListener('error', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('WebSocket connect failed'));
+      }, { once: true });
     });
 
-    const cdp = new CdpClient(ws);
+    const cdp = new CdpClient(ws, deadline);
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
@@ -179,8 +285,10 @@ async function main() {
 
     const loaded = new Promise((resolve) => cdp.on('Page.loadEventFired', resolve));
     await cdp.send('Page.navigate', { url: opts.url });
-    await Promise.race([loaded, delay(Math.max(500, deadline - Date.now()))]);
-    if (opts.waitMs > 0) await delay(opts.waitMs);
+    await Promise.race([loaded, delay(Math.max(500, remainingMs(deadline)))]);
+    if (opts.waitMs > 0 && remainingMs(deadline) > 0) {
+      await delay(Math.min(opts.waitMs, remainingMs(deadline)));
+    }
 
     for (const act of opts.actions) {
       if (act.type === 'click') {
@@ -225,7 +333,13 @@ async function main() {
     }, null, 2));
   } finally {
     if (ws) try { ws.close(); } catch {}
-    try { chrome.kill('SIGKILL'); } catch {}
+    if (chrome.pid) {
+      try {
+        process.kill(-chrome.pid, 'SIGKILL');
+      } catch {
+        try { chrome.kill('SIGKILL'); } catch {}
+      }
+    }
     try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
   }
 }

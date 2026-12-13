@@ -3,6 +3,19 @@ import 'api/api.g.dart';
 /// This build's version: the git tag, passed by the Makefile as `--dart-define`.
 const kVersion = String.fromEnvironment('PROTECTORATE_VERSION', defaultValue: 'dev');
 
+/// Transcript entries along with load/error status for UI rendering and retry.
+class TranscriptSnapshot {
+  const TranscriptSnapshot({
+    required this.transcript,
+    this.loading = false,
+    this.error,
+  });
+
+  final Transcript transcript;
+  final bool loading;
+  final String? error;
+}
+
 /// What the app needs from a hub: state as streams, actions as futures. Each action maps onto one
 /// hub API method (`POST /api/<Method>`); the streams onto `GET /api/events`.
 abstract class HubClient {
@@ -12,6 +25,9 @@ abstract class HubClient {
   /// False while a real hub is unreachable.
   bool get connected;
 
+  /// The last connection or RPC error reported by the client, if any.
+  String? get lastError;
+
   HubState get state;
   Stream<HubState> get states;
 
@@ -19,15 +35,28 @@ abstract class HubClient {
   Transcript transcript(String sleeveId);
   Stream<Transcript> transcripts(String sleeveId);
 
-  Future<void> send(String sleeveId, String text);
+  /// The transcript with loading/error metadata; [transcriptSnapshots] brings each change.
+  TranscriptSnapshot transcriptSnapshot(String sleeveId);
+  Stream<TranscriptSnapshot> transcriptSnapshots(String sleeveId);
+  void retryTranscript(String sleeveId);
+
+  Future<void> send(
+    String sleeveId,
+    String text, {
+    Delivery delivery = Delivery.queue,
+    bool supersede = false,
+  });
   Future<Sleeve> spawnSleeve(SpawnSleeveRequest req);
   Future<ModelCatalog> listModels(Harness harness);
   Future<void> start(String sleeveId, {Harness? target});
   Future<void> interrupt(String sleeveId);
   Future<void> stop(String sleeveId);
+  Future<void> removeSleeve(String sleeveId);
   Future<void> resleeve(ResleeveRequest req);
   Future<void> decide(String approvalId, Decision decision);
   Future<void> removeNode(String nodeId);
+  Future<JobLog> getJobLog(String jobId, {int offset = 0, int? limit});
+  Future<Job> cancelJob(String jobId);
   Future<PreviewList> refreshPreviews();
   Future<Preview> startPreview(StartPreviewRequest req);
   Future<Preview> registerPreview(RegisterPreviewRequest req);

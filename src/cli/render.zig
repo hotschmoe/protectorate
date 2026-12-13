@@ -126,7 +126,56 @@ pub fn print_status(arena: std.mem.Allocator, io: std.Io, body: []const u8) !voi
     }
     if (st.jobs.len > 0) {
         try print_out(io, "\n", .{});
-        render_jobs(io, st.jobs) catch {};
+        render_status_jobs(arena, io, st.jobs) catch {};
+    }
+}
+
+fn is_terminal_job(state: schema.JobState) bool {
+    return switch (state) {
+        .succeeded, .failed, .interrupted, .lost, .cancelled, .abandoned => true,
+        else => false,
+    };
+}
+
+fn job_sort_ts(j: schema.Job) i64 {
+    if (j.ended_at_ms) |e| return e.ms;
+    if (j.started_at_ms) |s| return s.ms;
+    return j.queued_at_ms.ms;
+}
+
+fn job_more_recent(_: void, a: schema.Job, b: schema.Job) bool {
+    const ta = job_sort_ts(a);
+    const tb = job_sort_ts(b);
+    if (ta != tb) return ta > tb;
+    if (a.queued_at_ms.ms != b.queued_at_ms.ms) return a.queued_at_ms.ms > b.queued_at_ms.ms;
+    return std.mem.order(u8, a.id, b.id) == .gt;
+}
+
+fn render_status_jobs(arena: std.mem.Allocator, io: std.Io, jobs: []const schema.Job) !void {
+    var inflight: std.ArrayList(schema.Job) = .empty;
+    var terminal: std.ArrayList(schema.Job) = .empty;
+    for (jobs) |j| {
+        if (is_terminal_job(j.state)) {
+            try terminal.append(arena, j);
+        } else {
+            try inflight.append(arena, j);
+        }
+    }
+    std.mem.sort(schema.Job, inflight.items, {}, job_more_recent);
+    std.mem.sort(schema.Job, terminal.items, {}, job_more_recent);
+
+    const max_terminal: usize = 10;
+    const shown_terminal = terminal.items[0..@min(terminal.items.len, max_terminal)];
+
+    var shown: std.ArrayList(schema.Job) = .empty;
+    try shown.appendSlice(arena, inflight.items);
+    try shown.appendSlice(arena, shown_terminal);
+    if (shown.items.len > 0) {
+        try render_jobs(io, shown.items);
+    }
+    if (terminal.items.len > max_terminal) {
+        const omitted = terminal.items.len - max_terminal;
+        try print_out(io, "... ({d} older jobs omitted; use 'protectorate job list')\n", .{omitted});
     }
 }
 
@@ -645,8 +694,12 @@ pub fn print_preview_list(arena: std.mem.Allocator, io: std.Io, body: []const u8
         try print_out(io, "DISCOVERED LISTENING PORTS\n", .{});
         try print_out(io, "{s:<16} {s:<7} {s:<14} {s}\n", .{ "HOST", "PORT", "PROCESS", "URL" });
         for (pl.discovered) |d| {
+            const host_label = if (d.node_id == null)
+                try std.fmt.allocPrint(arena, "{s} (hub)", .{d.node_name})
+            else
+                d.node_name;
             try print_out(io, "{s:<16} {d:<7} {s:<14} {s}\n", .{
-                d.node_name,
+                host_label,
                 d.port,
                 if (d.process.len > 0) d.process else "-",
                 d.url,
