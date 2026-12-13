@@ -301,6 +301,14 @@ fn apply_event(
                 try intents.append(gpa, .{ .interrupt_incarnation = .{ .sleeve_id = sl.id, .g = inc.g } });
             }
         },
+        .incarnation_activity => |e| {
+            const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
+            if (sl.lifecycle != .running) return false;
+            const inc = &(sl.inc orelse return false);
+            if (inc.g != e.g or inc.activity != .working) return false;
+            if (now <= inc.last_event_ms) return false;
+            inc.last_event_ms = now;
+        },
         .compacted => |e| {
             const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
             const inc = &(sl.inc orelse return false);
