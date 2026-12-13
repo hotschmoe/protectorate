@@ -10,6 +10,7 @@ const state = @import("../core/state.zig");
 const apply = @import("../core/apply.zig");
 const store = @import("../journal/store.zig");
 const h_index = @import("../history/index.zig");
+const h_seg = @import("../history/segment.zig");
 const q_readers = @import("../quota/readers.zig");
 const q_select = @import("../quota/select.zig");
 const s_spec = @import("../sandbox/spec.zig");
@@ -35,7 +36,8 @@ const listening_ports = @import("../listening_ports.zig");
 const guides_assets = @import("guides_assets");
 const gauge = @import("../net/gauge.zig");
 
-const log_mirror_max: u64 = 1024 * 1024;
+const log_mirror_max: u64 = 16 << 20;
+const log_mirror_poll_budget: u64 = 1024 * 1024;
 const status_failures_max: u8 = 5;
 const no_driver_exit = std.math.maxInt(u8);
 const envoy_md = @embedFile("envoy.md");
@@ -700,7 +702,9 @@ pub const Runtime = struct {
 
         self.state_mu.lockUncancelable(self.io);
         if (self.restore_error == null and self.journal.events_since_checkpoint > 0) {
-            self.journal.checkpoint(&self.core_state) catch {};
+            self.journal.checkpoint(&self.core_state) catch |err| {
+                std.log.warn("journal checkpoint failed on shutdown: {s}", .{@errorName(err)});
+            };
         }
         self.journal.close();
         self.core_state.deinit();
@@ -1164,7 +1168,9 @@ pub const Runtime = struct {
                 std.debug.panic("journal append failed at seq {d}: {s}", .{ seq, @errorName(err) });
             };
             if (self.journal.should_checkpoint()) {
-                self.journal.checkpoint(&self.core_state) catch {};
+                self.journal.checkpoint(&self.core_state) catch |err| {
+                    std.log.warn("journal checkpoint failed at seq {d}: {s}", .{ seq, @errorName(err) });
+                };
             }
         }
 
@@ -1876,7 +1882,7 @@ pub const Runtime = struct {
         const pname_dup: ?[]const u8 = if (parent_name) |pn| try self.gpa.dupe(u8, pn) else null;
         errdefer if (pname_dup) |pn| self.gpa.free(pn);
 
-        const raw_brief: ?[]const u8 = if (li.g > 1 and !is_envoy)
+        const raw_brief: ?[]const u8 = if (li.g > 1 and !is_envoy and li.resume_id == null)
             brief.read_brief(a, self.io, self.hub_home.briefs_path, li.sleeve_id)
         else
             null;
@@ -2578,14 +2584,23 @@ pub const Runtime = struct {
         t.detach();
     }
 
-    /// Pulls up to log_mirror_max bytes of a node job log from offset 0, one piece per call.
-    fn fetch_log_mirror(self: *Runtime, arena: std.mem.Allocator, node_id: []const u8, job_id: []const u8) !struct { data: []const u8, next_offset: u64 } {
+    /// Pulls up to `budget` bytes of a node job log from `start_off` (capped at `log_mirror_max`).
+    fn fetch_log_mirror(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        node_id: []const u8,
+        job_id: []const u8,
+        start_off: u64,
+        budget: u64,
+    ) !struct { data: []const u8, next_offset: u64 } {
         var data: std.ArrayList(u8) = .empty;
-        var off: u64 = 0;
-        while (off < log_mirror_max) {
-            const want: usize = @intCast(@min(@as(u64, limits.piece_max), log_mirror_max - off));
+        var off: u64 = start_off;
+        const limit: u64 = @min(log_mirror_max, start_off +| budget);
+        while (off < limit) {
+            const want: usize = @intCast(@min(@as(u64, limits.piece_max), limit - off));
             const res = try self.fleet_srv.fetch_log(arena, node_id, job_id, off, want);
             try data.appendSlice(arena, res.data);
+            if (res.next_offset <= off) break;
             off = res.next_offset;
             if (res.data.len < want or res.eof) break;
         }
@@ -2629,22 +2644,44 @@ pub const Runtime = struct {
                 }
                 self.meta_mu.unlock(self.io);
             }
-            if (info.log_bytes > 0) {
-                if (self.fetch_log_mirror(a, pr.node_id, pr.id)) |lres| {
-                    var lp_opt: ?[]const u8 = null;
-                    self.meta_mu.lockUncancelable(self.io);
-                    if (self.job_meta.getPtr(pr.id)) |jm| {
-                        lp_opt = a.dupe(u8, jm.log_path) catch null;
-                        jm.log_bytes = lres.next_offset;
-                    }
-                    self.meta_mu.unlock(self.io);
+            const is_terminal = info.state == .succeeded or info.state == .failed or info.state == .cancelled or info.state == .interrupted or info.state == .lost;
+            var cur_off: u64 = 0;
+            var lp_opt: ?[]const u8 = null;
+            {
+                self.meta_mu.lockUncancelable(self.io);
+                if (self.job_meta.getPtr(pr.id)) |jm| {
+                    if (info.log_bytes < jm.log_bytes) jm.log_bytes = 0;
+                    cur_off = jm.log_bytes;
+                    lp_opt = a.dupe(u8, jm.log_path) catch null;
+                }
+                self.meta_mu.unlock(self.io);
+            }
+            if (info.log_bytes > cur_off and cur_off < log_mirror_max) {
+                const budget: u64 = if (is_terminal) (log_mirror_max - cur_off) else log_mirror_poll_budget;
+                if (self.fetch_log_mirror(a, pr.node_id, pr.id, cur_off, budget)) |lres| {
                     if (lp_opt) |lp| {
-                        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = lp, .data = lres.data }) catch {};
+                        if (cur_off == 0 or lres.data.len > 0) {
+                            var wrote_ok = false;
+                            if (std.Io.Dir.cwd().createFile(self.io, lp, .{ .truncate = (cur_off == 0) })) |f_val| {
+                                var f = f_val;
+                                defer f.close(self.io);
+                                if (f.writePositionalAll(self.io, lres.data, cur_off)) |_| {
+                                    wrote_ok = true;
+                                } else |_| {}
+                            } else |_| {}
+                            if (wrote_ok) {
+                                self.meta_mu.lockUncancelable(self.io);
+                                if (self.job_meta.getPtr(pr.id)) |jm| {
+                                    jm.log_bytes = lres.next_offset;
+                                }
+                                self.meta_mu.unlock(self.io);
+                            }
+                        }
                     }
                 } else |_| {}
             }
 
-            if (info.state == .succeeded or info.state == .failed or info.state == .cancelled or info.state == .interrupted or info.state == .lost) {
+            if (is_terminal) {
                 var arts_list: std.ArrayList(schema.JobArtifact) = .empty;
                 var collection_ok = true;
                 var collection_err: ?[]const u8 = null;
@@ -3626,6 +3663,35 @@ pub const Runtime = struct {
         }
     }
 
+    fn brief_history_query(arena: std.mem.Allocator, seed_text: ?[]const u8) []const u8 {
+        const fallback = "error blocked decision todo";
+        const src = seed_text orelse return fallback;
+        var out: std.ArrayList(u8) = .empty;
+        var seen: [8][]const u8 = undefined;
+        var n_seen: usize = 0;
+        var i: usize = 0;
+        while (i < src.len and n_seen < seen.len) {
+            while (i < src.len and !std.ascii.isAlphanumeric(src[i])) : (i += 1) {}
+            const start = i;
+            while (i < src.len and std.ascii.isAlphanumeric(src[i])) : (i += 1) {}
+            const tok = src[start..i];
+            if (tok.len < 4) continue;
+            var dup = false;
+            for (seen[0..n_seen]) |prev| {
+                if (std.ascii.eqlIgnoreCase(prev, tok)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            seen[n_seen] = tok;
+            n_seen += 1;
+            if (out.items.len > 0) out.append(arena, ' ') catch break;
+            out.appendSlice(arena, tok) catch break;
+        }
+        return if (out.items.len > 0) out.items else fallback;
+    }
+
     fn write_sleeve_brief(
         self: *Runtime,
         arena: std.mem.Allocator,
@@ -3637,14 +3703,65 @@ pub const Runtime = struct {
         var sl_name: ?[]const u8 = null;
         var sl_path: ?[]const u8 = null;
         var sl_branch: ?[]const u8 = null;
+        var retiring_harness: ?[]const u8 = null;
+        var retiring_model: ?[]const u8 = null;
+        var turn: u64 = 0;
+        var context_tokens: u64 = 0;
+        var context_window: u64 = 0;
+        var last_status: ?[]const u8 = null;
+        var budget_used: u64 = 0;
+        var budget_limit: ?u64 = null;
+        var mail_buf: std.ArrayList(u8) = .empty;
+        var child_buf: std.ArrayList(u8) = .empty;
         {
             self.state_mu.lockUncancelable(self.io);
+            defer self.state_mu.unlock(self.io);
             if (self.core_state.sleeves.get(sleeve_id)) |sl| {
                 sl_name = arena.dupe(u8, sl.name) catch null;
                 sl_path = arena.dupe(u8, sl.path) catch null;
                 if (sl.branch) |b| sl_branch = arena.dupe(u8, b) catch null;
+                if (sl.last_status) |ls| last_status = @tagName(ls);
+                budget_used = sl.budget_used;
+                budget_limit = sl.budget_limit;
+                if (sl.inc) |inc| {
+                    retiring_harness = @tagName(inc.harness);
+                    const raw_m = if (inc.model_name.len > 0) inc.model_name else (sl.preferred_model orelse "");
+                    if (raw_m.len > 0) retiring_model = arena.dupe(u8, raw_m) catch null;
+                    turn = inc.turn;
+                    context_tokens = inc.context_tokens;
+                    context_window = inc.context_window;
+                } else {
+                    if (sl.target_len > 0) retiring_harness = @tagName(sl.targets[0]);
+                    if (sl.preferred_model) |pm| if (pm.len > 0) {
+                        retiring_model = arena.dupe(u8, pm) catch null;
+                    };
+                }
+                const max_mail = @min(sl.queued.items.len, 6);
+                for (sl.queued.items[0..max_mail]) |mi| {
+                    const msg_txt = clip_utf8(std.mem.trim(u8, mi.text, " \t\r\n"), 200);
+                    if (std.fmt.allocPrint(arena, "- [from={s} mode={s}] {s}\n", .{ mi.from, @tagName(mi.mode), msg_txt })) |line| {
+                        mail_buf.appendSlice(arena, line) catch {};
+                    } else |_| {}
+                }
+                if (sl.queued.items.len > max_mail) {
+                    if (std.fmt.allocPrint(arena, "- ... ({d} more queued)\n", .{sl.queued.items.len - max_mail})) |line| {
+                        mail_buf.appendSlice(arena, line) catch {};
+                    } else |_| {}
+                }
+                var child_count: usize = 0;
+                var cit = self.core_state.sleeves.iterator();
+                while (cit.next()) |ce| {
+                    if (child_count >= 12) break;
+                    const child = ce.value_ptr.*;
+                    const pid = child.parent_id orelse continue;
+                    if (!std.mem.eql(u8, pid, sleeve_id) or child.lifecycle == .removed) continue;
+                    const st_str = if (child.last_status) |cls| @tagName(cls) else "none";
+                    if (std.fmt.allocPrint(arena, "- {s} ({s}, status={s})\n", .{ child.name, @tagName(child.lifecycle), st_str })) |line| {
+                        child_buf.appendSlice(arena, line) catch {};
+                        child_count += 1;
+                    } else |_| {}
+                }
             }
-            self.state_mu.unlock(self.io);
         }
         var commits: ?[]const u8 = null;
         var status_txt: ?[]const u8 = null;
@@ -3662,10 +3779,39 @@ pub const Runtime = struct {
             const trimmed = std.mem.trim(u8, raw_rep, " \t\r\n");
             if (trimmed.len > 0) last_reply = clip_utf8(trimmed, 1500);
         }
+        var hist_buf: std.ArrayList(u8) = .empty;
+        const hq = brief_history_query(arena, last_reply);
+        if (self.history.search(
+            arena,
+            hq,
+            h_seg.QueryMode.any,
+            h_seg.Filters{ .sleeves = &.{sleeve_id} },
+            4,
+        )) |hres| {
+            for (hres.hits) |hit| {
+                const snip = clip_utf8(std.mem.trim(u8, hit.snippet, " \t\r\n"), 240);
+                if (snip.len == 0) continue;
+                if (std.fmt.allocPrint(arena, "- [turn={d} role={s}] {s}\n", .{ hit.turn, @tagName(hit.role), snip })) |line| {
+                    if (hist_buf.items.len + line.len > 1200) break;
+                    hist_buf.appendSlice(arena, line) catch {};
+                } else |_| {}
+            }
+        } else |_| {}
         brief.write_handoff(self.gpa, self.io, self.hub_home.briefs_path, sleeve_id, g, cause, summary, .{
             .sleeve_name = sl_name,
             .workspace = sl_path,
             .branch = sl_branch,
+            .retiring_harness = retiring_harness,
+            .retiring_model = retiring_model,
+            .turn = turn,
+            .context_tokens = context_tokens,
+            .context_window = context_window,
+            .last_status = last_status,
+            .budget_used = budget_used,
+            .budget_limit = budget_limit,
+            .pending_mail = if (mail_buf.items.len > 0) mail_buf.items else null,
+            .active_children = if (child_buf.items.len > 0) child_buf.items else null,
+            .history_hits = if (hist_buf.items.len > 0) hist_buf.items else null,
             .recent_commits = commits,
             .git_status = status_txt,
             .last_reply = last_reply,

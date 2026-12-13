@@ -30,7 +30,8 @@ pub const transfer_count = 16;
 pub const gunzip_count = 4;
 pub const regular_workers = 6;
 pub const regular_queue = 32;
-pub const long_workers = 8;
+pub const long_workers = 24;
+pub const long_queue = 16;
 pub const io_workers = 2;
 pub const completions_max = 128;
 
@@ -319,7 +320,7 @@ pub const HttpServer = struct {
     loop_thread: ?std.Thread = null,
 
     regular: Pool(regular_workers, regular_queue) = .{},
-    long: Pool(long_workers, 1) = .{ .strict = true },
+    long: Pool(long_workers, long_queue) = .{},
     reader: Pool(io_workers, transfer_count) = .{},
 
     cmu: std.Io.Mutex = .init,

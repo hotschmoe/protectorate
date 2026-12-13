@@ -257,6 +257,7 @@ pub const JournalStore = struct {
             st.* = decoded;
             return;
         }
+        return error.JournalCorrupted;
     }
 
     fn rotate_segment(self: *JournalStore) !void {

@@ -256,6 +256,11 @@ for generation, effort in [(1, "low"), (2, "high")]:
                and row["entry"]["model"] == "hotschmoe-dd"
                and row["entry"]["provider"] == "hotschmoe-local" for row in sessions), sessions
 '
+BRIEF2="$HUB2/briefs/${SLV2}.md"
+test -f "$BRIEF2"
+grep -q 'Workspace:' "$BRIEF2"
+grep -q '## Last assistant reply' "$BRIEF2"
+grep -q 'E2E_PI_MARKER_7391' "$BRIEF2"
 
 # Test SIGKILL + Journal Crash Replay
 kill -9 "$PID2" >/dev/null 2>&1 || true
@@ -295,6 +300,33 @@ assert "E2E_PI_MARKER_7391" in h["hits"][0]["snippet"], h["hits"][0]
 kill "$PID2B" >/dev/null 2>&1 || true
 wait "$PID2B" >/dev/null 2>&1 || true
 check_crashes "$LOG2B"
+
+SNAP_CNT="$(find "$HUB2/journal" -maxdepth 1 -name 'snapshot-*' | wc -l)"
+if [[ "$SNAP_CNT" -lt 1 ]]; then
+  echo "expected journal snapshot after clean hub shutdown under $HUB2/journal" >&2
+  exit 1
+fi
+
+LOG2C="$TMP_ROOT/hub2c.log"
+"$PT" serve --home "$HUB2" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0 >"$LOG2C" 2>&1 &
+PID2C=$!
+PIDS+=("$PID2C")
+wait_for_listen "$LOG2C"
+LINE2C="$(grep 'protectorate listening ' "$LOG2C" | head -n1)"
+HTTP2C="$(extract_port "$LINE2C" http)"
+STATE2C="$(rpc_post "$HTTP2C" "$TOK2" GetState '{}')"
+python3 -c '
+import json, sys
+slv_id = sys.argv[1]
+st = json.load(sys.stdin)
+assert st["hub"]["restore_error"] is None, st["hub"]
+found = [s for s in st["sleeves"] if s["id"] == slv_id]
+assert len(found) == 1, st["sleeves"]
+assert found[0]["lifecycle"] == "stopped", found[0]
+' "$SLV2" <<<"$STATE2C"
+kill "$PID2C" >/dev/null 2>&1 || true
+wait "$PID2C" >/dev/null 2>&1 || true
+check_crashes "$LOG2C"
 echo "E2E 4 PASSED"
 fi
 
@@ -447,6 +479,29 @@ BAD_ART_ID="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: a
 test "$BAD_ART_ID" = "400"
 BAD_ART_PATH="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${TOK3}" -d "{\"job_id\":\"${JID1}\",\"path\":\"../secret\"}" "http://127.0.0.1:${HTTP3}/api/GetJobArtifact")"
 test "$BAD_ART_PATH" = "400"
+
+JOB_BIG_REQ="{\"target\":{\"type\":\"node\",\"node_id\":\"${AUTH_ID}\"},\"argv\":[\"python3\",\"-c\",\"import sys; sys.stdout.write('A'*1200000 + chr(10) + 'TAIL_PAST_1MIB_OK' + chr(10))\"]}"
+JOB_BIG_RESP="$(rpc_post "$HTTP3" "$TOK3" RunJob "$JOB_BIG_REQ")"
+JID_BIG="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$JOB_BIG_RESP")"
+BIG_DONE=0
+for _ in $(seq 1 60); do
+  JB_ST="$(rpc_post "$HTTP3" "$TOK3" GetJob "{\"job_id\":\"${JID_BIG}\"}")"
+  if grep -q '"state":"succeeded"' <<<"$JB_ST"; then
+    BIG_DONE=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$BIG_DONE" -ne 1 ]]; then
+  echo "big log job did not succeed" >&2
+  exit 1
+fi
+BIG_TAIL="$(rpc_post "$HTTP3" "$TOK3" GetJobLog "{\"job_id\":\"${JID_BIG}\",\"offset\":1199900}")"
+python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert "TAIL_PAST_1MIB_OK" in d["text"], d
+' <<<"$BIG_TAIL"
 
 # CancelJob
 JOB2_RESP="$(rpc_post "$HTTP3" "$TOK3" RunJob "{\"target\":{\"type\":\"node\",\"node_id\":\"${AUTH_ID}\"},\"argv\":[\"sleep\",\"30\"]}")"

@@ -6,10 +6,42 @@ pub const HandoffContext = struct {
     sleeve_name: ?[]const u8 = null,
     workspace: ?[]const u8 = null,
     branch: ?[]const u8 = null,
+    retiring_harness: ?[]const u8 = null,
+    retiring_model: ?[]const u8 = null,
+    turn: u64 = 0,
+    context_tokens: u64 = 0,
+    context_window: u64 = 0,
+    last_status: ?[]const u8 = null,
+    budget_used: u64 = 0,
+    budget_limit: ?u64 = null,
+    pending_mail: ?[]const u8 = null,
+    active_children: ?[]const u8 = null,
+    history_hits: ?[]const u8 = null,
     recent_commits: ?[]const u8 = null,
     git_status: ?[]const u8 = null,
     last_reply: ?[]const u8 = null,
 };
+
+fn append_fmt(gpa: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) !void {
+    const s = try std.fmt.allocPrint(gpa, fmt, args);
+    defer gpa.free(s);
+    try out.appendSlice(gpa, s);
+}
+
+fn append_section(gpa: std.mem.Allocator, out: *std.ArrayList(u8), title: []const u8, body_opt: ?[]const u8, fenced: bool) !void {
+    const raw = body_opt orelse return;
+    const body = std.mem.trim(u8, raw, "\r\n");
+    if (body.len == 0) return;
+    try append_fmt(gpa, out, "\n## {s}\n\n", .{title});
+    if (fenced) {
+        try out.appendSlice(gpa, "```\n");
+        try out.appendSlice(gpa, body);
+        try out.appendSlice(gpa, "\n```\n");
+    } else {
+        try out.appendSlice(gpa, body);
+        try out.appendSlice(gpa, "\n");
+    }
+}
 
 pub fn write_handoff(
     gpa: std.mem.Allocator,
@@ -31,48 +63,46 @@ pub fn write_handoff(
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const hdr = try std.fmt.allocPrint(
+    try append_fmt(
         gpa,
+        &out,
         "# Sleeve Handoff Brief ({s})\n\nGeneration: {d}\nCause: {s}\n",
         .{ ctx.sleeve_name orelse sleeve_id, g, @tagName(cause) },
     );
-    defer gpa.free(hdr);
-    try out.appendSlice(gpa, hdr);
-    if (ctx.workspace) |ws| {
-        const line = try std.fmt.allocPrint(gpa, "Workspace: {s}\n", .{ws});
-        defer gpa.free(line);
-        try out.appendSlice(gpa, line);
+    if (ctx.workspace) |ws| try append_fmt(gpa, &out, "Workspace: {s}\n", .{ws});
+    if (ctx.branch) |br| try append_fmt(gpa, &out, "Branch: {s}\n", .{br});
+    if (ctx.retiring_harness != null or ctx.retiring_model != null) {
+        try append_fmt(gpa, &out, "Retiring incarnation: {s}{s}{s}\n", .{
+            ctx.retiring_harness orelse "unknown",
+            if (ctx.retiring_model != null) "/" else "",
+            ctx.retiring_model orelse "",
+        });
     }
-    if (ctx.branch) |br| {
-        const line = try std.fmt.allocPrint(gpa, "Branch: {s}\n", .{br});
-        defer gpa.free(line);
-        try out.appendSlice(gpa, line);
+    if (ctx.turn > 0) try append_fmt(gpa, &out, "Turn: {d}\n", .{ctx.turn});
+    if (ctx.context_tokens > 0 or ctx.context_window > 0) {
+        if (ctx.context_window > 0) {
+            try append_fmt(gpa, &out, "Context: {d}/{d} tokens\n", .{ ctx.context_tokens, ctx.context_window });
+        } else {
+            try append_fmt(gpa, &out, "Context: {d} tokens\n", .{ctx.context_tokens});
+        }
     }
+    if (ctx.budget_limit) |lim| {
+        try append_fmt(gpa, &out, "Budget: {d}/{d}\n", .{ ctx.budget_used, lim });
+    } else if (ctx.budget_used > 0) {
+        try append_fmt(gpa, &out, "Budget: {d}\n", .{ctx.budget_used});
+    }
+    if (ctx.last_status) |st| try append_fmt(gpa, &out, "Last status: {s}\n", .{st});
+
     try out.appendSlice(gpa, "\n");
     try out.appendSlice(gpa, summary);
     try out.appendSlice(gpa, "\n");
 
-    if (ctx.recent_commits) |commits| {
-        if (commits.len > 0) {
-            try out.appendSlice(gpa, "\n## Recent commits\n\n```\n");
-            try out.appendSlice(gpa, commits);
-            try out.appendSlice(gpa, "\n```\n");
-        }
-    }
-    if (ctx.git_status) |st| {
-        if (st.len > 0) {
-            try out.appendSlice(gpa, "\n## Working tree status\n\n```\n");
-            try out.appendSlice(gpa, st);
-            try out.appendSlice(gpa, "\n```\n");
-        }
-    }
-    if (ctx.last_reply) |rep| {
-        if (rep.len > 0) {
-            try out.appendSlice(gpa, "\n## Last assistant reply\n\n");
-            try out.appendSlice(gpa, rep);
-            try out.appendSlice(gpa, "\n");
-        }
-    }
+    try append_section(gpa, &out, "Pending inbox", ctx.pending_mail, false);
+    try append_section(gpa, &out, "Active children", ctx.active_children, false);
+    try append_section(gpa, &out, "Recent commits", ctx.recent_commits, true);
+    try append_section(gpa, &out, "Working tree status", ctx.git_status, true);
+    try append_section(gpa, &out, "Relevant history", ctx.history_hits, false);
+    try append_section(gpa, &out, "Last assistant reply", ctx.last_reply, false);
 
     try dir.writeFile(io, .{ .sub_path = tmp_name, .data = out.items });
     try std.Io.Dir.rename(dir, tmp_name, dir, fname, io);
