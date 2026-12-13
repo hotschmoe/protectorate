@@ -275,6 +275,10 @@ pub const Event = union(enum) {
         g: model.Gen,
         cause: model.ExitCause,
     },
+    incarnation_activity: struct {
+        sleeve_id: []const u8,
+        g: model.Gen,
+    },
 };
 
 pub const StampedEvent = struct {

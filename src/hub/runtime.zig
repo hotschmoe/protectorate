@@ -39,6 +39,7 @@ const gauge = @import("../net/gauge.zig");
 const log_mirror_max: u64 = 16 << 20;
 const log_mirror_poll_budget: u64 = 1024 * 1024;
 const status_failures_max: u8 = 5;
+const activity_heartbeat_ms: i64 = 60_000;
 const no_driver_exit = std.math.maxInt(u8);
 const envoy_md = @embedFile("envoy.md");
 const envoy_stamp_prefix = "<!-- protectorate-envoy-version: ";
@@ -259,6 +260,7 @@ const DriverHandle = struct {
     pending_exit: std.atomic.Value(u8) = .init(no_driver_exit),
     quota_exit_cause: std.atomic.Value(u8) = .init(no_driver_exit),
     handoff_pending: std.atomic.Value(bool) = .init(false),
+    last_heartbeat_ms: std.atomic.Value(i64) = .init(0),
     users: usize = 0,
 
     fn driver_exit(self: *const DriverHandle) ?DriverExit {
@@ -2048,6 +2050,7 @@ pub const Runtime = struct {
                     .g = dh.g,
                     .request_id = ts.request_id,
                 } }) catch {};
+                dh.last_heartbeat_ms.store(ev.time_ms, .release);
                 const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
                     .turn_started = .{ .request_id = ts.request_id },
                 }) catch null;
@@ -2118,6 +2121,7 @@ pub const Runtime = struct {
                     .g = dh.g,
                     .tool_sig = tc.signature orelse unknown_sig,
                 } }) catch {};
+                dh.last_heartbeat_ms.store(ev.time_ms, .release);
                 const ce = self.transcripts.append(dh.sleeve_id, dh.g, dh.turn_id, ev.time_ms, .{
                     .tool_call = .{
                         .id = tc.id,
@@ -2173,6 +2177,7 @@ pub const Runtime = struct {
                 } else null;
                 const declared_status = dh.turn_status;
                 dh.turn_status = null;
+                dh.last_heartbeat_ms.store(ev.time_ms, .release);
                 const turn_status_schema: ?schema.TurnStatus = if (declared_status) |ds| .{
                     .turn = dh.turn_id,
                     .state = switch (ds) {
@@ -2741,6 +2746,49 @@ pub const Runtime = struct {
         }
     }
 
+    fn send_active_heartbeats(self: *Runtime) void {
+        const Candidate = struct {
+            sleeve_id: []const u8,
+            g: u64,
+            io_ms: i64,
+        };
+        var arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_st.deinit();
+        const a = arena_st.allocator();
+
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        var cands: std.ArrayList(Candidate) = .empty;
+        {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            var it = self.sessions.valueIterator();
+            while (it.next()) |entry| {
+                const dh = entry.*;
+                if (dh.driver_exit() != null) continue;
+                const io_ms = dh.sess.last_io_ms.load(.acquire);
+                const hb_ms = dh.last_heartbeat_ms.load(.acquire);
+                if (io_ms <= hb_ms or now_ms - hb_ms < activity_heartbeat_ms) continue;
+                const sid = a.dupe(u8, dh.sleeve_id) catch continue;
+                cands.append(a, .{ .sleeve_id = sid, .g = dh.g, .io_ms = io_ms }) catch continue;
+            }
+        }
+
+        for (cands.items) |cand| {
+            const committed = self.commit_with_handoff_generation(.{ .incarnation_activity = .{
+                .sleeve_id = cand.sleeve_id,
+                .g = cand.g,
+            } }, null) catch false;
+            self.meta_mu.lockUncancelable(self.io);
+            if (self.sessions.get(cand.sleeve_id)) |dh| {
+                if (dh.g == cand.g) {
+                    const next_hb = if (committed) @max(now_ms, cand.io_ms) else cand.io_ms;
+                    dh.last_heartbeat_ms.store(next_hb, .release);
+                }
+            }
+            self.meta_mu.unlock(self.io);
+        }
+    }
+
     fn tick_loop(self: *Runtime) void {
         var ticks: u64 = 0;
         while (!self.stopping.load(.acquire)) {
@@ -2754,6 +2802,7 @@ pub const Runtime = struct {
                 self.poll_sleeve_devices();
             }
             if (ticks % 10 == 0) {
+                self.send_active_heartbeats();
                 self.commit(.{ .tick = .{} }) catch {};
             }
         }

@@ -57,6 +57,7 @@ pub const Session = struct {
     impl: DriverImpl,
     child: std.process.Child,
     stopping: std.atomic.Value(bool) = .init(false),
+    last_io_ms: std.atomic.Value(i64) = .init(0),
 
     stderr_mu: std.Io.Mutex = .init,
     stderr_buf: [16 * 1024]u8 = undefined,
@@ -466,7 +467,9 @@ pub const Session = struct {
     fn process_line(self: *Session, line_arena: std.mem.Allocator, line: []const u8) ![]proto.DriverEvent {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        self.out.now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.out.now_ms = now_ms;
+        self.last_io_ms.store(now_ms, .release);
         self.out.event_alloc = line_arena;
         defer self.out.event_alloc = self.driver_arena.allocator();
         switch (self.impl) {

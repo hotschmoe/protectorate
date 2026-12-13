@@ -362,16 +362,24 @@ const CoreWorld = struct {
                 }
             },
             5 => {
-                // Loop detection exercise (G6).
+                // Loop detection exercise (G6) and streaming heartbeat exercise.
                 if (self.sleeve_ids.items.len == 0) return;
                 const sid = self.sleeve_ids.items[self.rng.uintLessThan(usize, self.sleeve_ids.items.len)];
                 if (self.st.sleeves.get(sid)) |sl| {
                     if (sl.inc) |inc| {
-                        _ = try self.apply_checked(.{ .tool_activity = .{
-                            .sleeve_id = sid,
-                            .g = inc.g,
-                            .tool_sig = "bash:repeat_same",
-                        } }, &intents);
+                        if (self.rng.boolean()) {
+                            if (self.rng.uintLessThan(u8, 4) != 0) self.now_ms += 60_000;
+                            _ = try self.apply_checked(.{ .incarnation_activity = .{
+                                .sleeve_id = sid,
+                                .g = inc.g,
+                            } }, &intents);
+                        } else {
+                            _ = try self.apply_checked(.{ .tool_activity = .{
+                                .sleeve_id = sid,
+                                .g = inc.g,
+                                .tool_sig = "bash:repeat_same",
+                            } }, &intents);
+                        }
                     }
                 }
             },
@@ -2143,6 +2151,268 @@ fn run_transition_gating_and_bounds_oracle(gpa: std.mem.Allocator) !void {
     tiger.assert(try sl_st.state_hash(gpa) == try sl_dec.state_hash(gpa));
 }
 
+fn run_incarnation_activity_oracle(gpa: std.mem.Allocator) !void {
+    // Codec roundtrip for incarnation_activity.
+    var blob: std.ArrayList(u8) = .empty;
+    defer blob.deinit(gpa);
+    try ccodec.encode_stamped(gpa, .{
+        .seq = 42,
+        .ts_ms = 123_456,
+        .event = .{ .incarnation_activity = .{ .sleeve_id = "sl-act", .g = 7 } },
+    }, &blob);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const dec = try ccodec.decode_stamped(arena.allocator(), blob.items);
+    tiger.assert(dec.seq == 42 and dec.ts_ms == 123_456);
+    tiger.assert(dec.event == .incarnation_activity);
+    tiger.assert(std.mem.eql(u8, dec.event.incarnation_activity.sleeve_id, "sl-act"));
+    tiger.assert(dec.event.incarnation_activity.g == 7);
+
+    var st = state.State.init(gpa);
+    defer st.deinit();
+    var intents: std.ArrayList(intent.Intent) = .empty;
+    defer intents.deinit(gpa);
+    var seq: u64 = 1;
+    var ts: i64 = 1_000_000;
+
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .sleeve_created = .{
+        .sleeve_id = "sl-act",
+        .name = "act",
+        .role = .root,
+        .path = "/tmp/sl-act",
+        .workspace_id = "ws-act",
+        .layout = .worktree,
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .provisioned = .{
+        .sleeve_id = "sl-act",
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .launched = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .harness = .pi_local,
+        .mode = .headless,
+        .model_name = "m",
+        .provider = "p",
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .session_bound = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .native_id = "n-act-1",
+    } } }, &intents));
+    seq += 1;
+
+    // No-op gating: .idle rejects incarnation_activity.
+    ts += 10_000;
+    tiger.assert(sl_activity(&st, "sl-act") == .idle);
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+
+    // No-op gating: .delivering rejects incarnation_activity.
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-act",
+        .request_id = "req-act-1",
+        .from = "owner",
+        .kind = .prompt,
+        .mode = .queue,
+        .text = "stream",
+    } } }, &intents));
+    seq += 1;
+    ts += 10_000;
+    tiger.assert(sl_activity(&st, "sl-act") == .delivering);
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+
+    // Start working turn; verify wrong generation and non-monotonic timestamps are rejected.
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .turn_started = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .request_id = "req-act-1",
+    } } }, &intents));
+    seq += 1;
+    const turn1_start = ts;
+    tiger.assert(sl_activity(&st, "sl-act") == .working);
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts + 10_000, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 99,
+    } } }, &intents));
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts - 1, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+
+    // Streaming liveness prevents false g5_silence_timeout past model.silent_ms (15m).
+    ts = turn1_start + 10 * 60_000;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+    seq += 1;
+    ts = turn1_start + 16 * 60_000;
+    intents.clearRetainingCapacity();
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tick = .{} } }, &intents));
+    for (intents.items) |it| {
+        tiger.assert(it != .interrupt_incarnation);
+        if (it == .emit_notice) tiger.assert(!std.mem.eql(u8, it.emit_notice.code, "g5_silence_timeout"));
+    }
+    tiger.assert(sl_activity(&st, "sl-act") == .working);
+
+    ts = turn1_start + 20 * 60_000;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+    seq += 1;
+    ts = turn1_start + 25 * 60_000;
+    intents.clearRetainingCapacity();
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tick = .{} } }, &intents));
+    tiger.assert(intents.items.len == 0);
+    tiger.assert(sl_activity(&st, "sl-act") == .working);
+
+    // g6_loop_detection stays intact across interleaved incarnation_activity heartbeats.
+    for (0..model.loop_repeats - 1) |_| {
+        ts += 1_000;
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tool_activity = .{
+            .sleeve_id = "sl-act",
+            .g = 1,
+            .tool_sig = "bash:loop",
+        } } }, &intents));
+        seq += 1;
+        ts += 1_000;
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+            .sleeve_id = "sl-act",
+            .g = 1,
+        } } }, &intents));
+        seq += 1;
+    }
+    tiger.assert(st.sleeves.get("sl-act").?.inc.?.tool_repeat_count == model.loop_repeats - 1);
+    tiger.assert(sl_activity(&st, "sl-act") == .working);
+
+    ts += 1_000;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tool_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .tool_sig = "bash:loop",
+    } } }, &intents));
+    seq += 1;
+    var saw_g6_notice = false;
+    var saw_g6_interrupt = false;
+    for (intents.items) |it| {
+        if (it == .emit_notice and std.mem.eql(u8, it.emit_notice.code, "g6_loop_detection")) saw_g6_notice = true;
+        if (it == .interrupt_incarnation) saw_g6_interrupt = true;
+    }
+    tiger.assert(saw_g6_notice and saw_g6_interrupt);
+    tiger.assert(sl_activity(&st, "sl-act") == .interrupting);
+
+    // Non-working .interrupting rejects incarnation_activity.
+    ts += 1_000;
+    tiger.assert(!try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+
+    // g7_wallclock_timeout (90m) still fires despite continuous incarnation_activity heartbeats.
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .turn_end = .cancelled,
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-act",
+        .request_id = "req-act-wall",
+        .from = "owner",
+        .kind = .prompt,
+        .mode = .queue,
+        .text = "wallclock",
+    } } }, &intents));
+    seq += 1;
+    ts += 1_000;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .turn_started = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .request_id = "req-act-wall",
+    } } }, &intents));
+    seq += 1;
+    for (0..9) |_| {
+        ts += 10 * 60_000;
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+            .sleeve_id = "sl-act",
+            .g = 1,
+        } } }, &intents));
+        seq += 1;
+    }
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tick = .{} } }, &intents));
+    seq += 1;
+    var saw_g7_notice = false;
+    var saw_g7_interrupt = false;
+    for (intents.items) |it| {
+        if (it == .emit_notice and std.mem.eql(u8, it.emit_notice.code, "g7_wallclock_timeout")) saw_g7_notice = true;
+        if (it == .interrupt_incarnation) saw_g7_interrupt = true;
+    }
+    tiger.assert(saw_g7_notice and saw_g7_interrupt);
+    tiger.assert(sl_activity(&st, "sl-act") == .interrupting);
+
+    // Genuine silence still triggers g5_silence_timeout after heartbeat stops.
+    ts += 1_000;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .turn_settled = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .turn_end = .cancelled,
+    } } }, &intents));
+    seq += 1;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .prompt_enqueued = .{
+        .sleeve_id = "sl-act",
+        .request_id = "req-act-silence",
+        .from = "owner",
+        .kind = .prompt,
+        .mode = .queue,
+        .text = "silence",
+    } } }, &intents));
+    seq += 1;
+    ts += 1_000;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .turn_started = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+        .request_id = "req-act-silence",
+    } } }, &intents));
+    seq += 1;
+    ts += 5 * 60_000;
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .incarnation_activity = .{
+        .sleeve_id = "sl-act",
+        .g = 1,
+    } } }, &intents));
+    seq += 1;
+    ts += model.silent_ms;
+    intents.clearRetainingCapacity();
+    tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .tick = .{} } }, &intents));
+    seq += 1;
+    var saw_g5_notice = false;
+    var saw_g5_interrupt = false;
+    for (intents.items) |it| {
+        if (it == .emit_notice and std.mem.eql(u8, it.emit_notice.code, "g5_silence_timeout")) saw_g5_notice = true;
+        if (it == .interrupt_incarnation) saw_g5_interrupt = true;
+    }
+    tiger.assert(saw_g5_notice and saw_g5_interrupt);
+    tiger.assert(sl_activity(&st, "sl-act") == .interrupting);
+}
+
+fn sl_activity(st: *const state.State, sleeve_id: []const u8) model.Activity {
+    return st.sleeves.get(sleeve_id).?.inc.?.activity;
+}
+
 pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     var world = CoreWorld.init(gpa, prng.random());
@@ -2158,5 +2428,6 @@ pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     if (seed == 0 or (seed % 7) == 0) {
         try run_misc_oracle(gpa);
         try run_transition_gating_and_bounds_oracle(gpa);
+        try run_incarnation_activity_oracle(gpa);
     }
 }
