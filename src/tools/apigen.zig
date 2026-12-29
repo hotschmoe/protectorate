@@ -117,6 +117,29 @@ fn dart_type_name(comptime T: type, gpa: std.mem.Allocator) ![]const u8 {
     }
 }
 
+fn write_dart_string_literal(w: *std.Io.Writer, s: []const u8) !void {
+    const hex = "0123456789abcdef";
+    try w.writeByte('\'');
+    for (s) |c| {
+        switch (c) {
+            '\\' => try w.writeAll("\\\\"),
+            '\'' => try w.writeAll("\\'"),
+            '$' => try w.writeAll("\\$"),
+            '\r' => try w.writeAll("\\r"),
+            '\n' => try w.writeAll("\\n"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20 or c == 0x7f) {
+                    try w.writeAll(&.{ '\\', 'x', hex[c >> 4], hex[c & 0x0f] });
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('\'');
+}
+
 fn has_non_null_default(comptime T: type, comptime attrs: anytype) bool {
     if (attrs.defaultValue(T)) |d| {
         if (@typeInfo(T) == .optional) {
@@ -161,6 +184,10 @@ fn write_parse_expr(
 
     switch (@typeInfo(T)) {
         .optional => |opt| {
+            if (opt.child == schema.JsonValue) {
+                try w.writeAll(expr);
+                return;
+            }
             if (opt.child == schema.TimeMs or
                 opt.child == []const u8 or
                 opt.child == bool or
@@ -383,7 +410,10 @@ fn write_record(
                 const defv = fattr.defaultValue(bool).?;
                 try w.print("    this.{s} = {s},\n", .{ dart_field, if (defv) "true" else "false" });
             } else if (ftype == []const u8) {
-                try w.print("    this.{s} = '',\n", .{dart_field});
+                const defv = fattr.defaultValue([]const u8).?;
+                try w.print("    this.{s} = ", .{dart_field});
+                try write_dart_string_literal(w, defv);
+                try w.writeAll(",\n");
             } else if (@typeInfo(ftype) == .pointer) {
                 const elem_dart = try dart_type_name(@typeInfo(ftype).pointer.child, gpa);
                 try w.print("    this.{s} = const <{s}>[],\n", .{ dart_field, elem_dart });
@@ -429,7 +459,10 @@ fn write_record(
                 const defv = fattr.defaultValue(bool).?;
                 try w.print("_or({s}, {s}, (e0) => _bool(e0, '{s}')),\n", .{ key_expr, if (defv) "true" else "false", ctx });
             } else if (ftype == []const u8) {
-                try w.print("_or({s}, '', (e0) => _string(e0, '{s}')),\n", .{ key_expr, ctx });
+                const defv = fattr.defaultValue([]const u8).?;
+                try w.print("_or({s}, ", .{key_expr});
+                try write_dart_string_literal(w, defv);
+                try w.print(", (e0) => _string(e0, '{s}')),\n", .{ctx});
             } else if (@typeInfo(ftype) == .pointer) {
                 const elem_dart = try dart_type_name(@typeInfo(ftype).pointer.child, gpa);
                 try w.print("_or({s}, const <{s}>[], (e0) => ", .{ key_expr, elem_dart });

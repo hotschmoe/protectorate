@@ -262,6 +262,7 @@ pub fn render_sleeves(io: std.Io, sleeves: []const schema.Sleeve) !void {
 pub fn print_sleeve_detail(io: std.Io, sv: schema.Sleeve) !void {
     try render_sleeves(io, &.{sv});
     if (sv.parent_id) |pid| try print_out(io, "parent={s}\n", .{pid});
+    try print_out(io, "inbox_mode={s}\n", .{@tagName(sv.inbox_mode)});
     if (sv.d9 or sv.d9_spawns_used > 0) {
         try print_out(io, "d9_spawns={d}/{d}\n", .{ sv.d9_spawns_used, sv.d9_spawn_limit });
     }
@@ -283,6 +284,11 @@ pub fn print_sleeve_detail(io: std.Io, sv: schema.Sleeve) !void {
     }
 }
 
+pub fn print_sleeve_single(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const sv = try schema.decode_arena(schema.Sleeve, arena, body);
+    try print_sleeve_detail(io, sv);
+}
+
 pub fn print_inbox(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
     const ib = try schema.decode_arena(schema.Inbox, arena, body);
     if (ib.messages.len == 0) {
@@ -290,6 +296,30 @@ pub fn print_inbox(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void
         return;
     }
     for (ib.messages, 0..) |m, i| {
+        try print_out(io, "[{d}] from={s} at={d}: {s}\n", .{ i, m.sender, m.queued_at_ms.ms, m.text });
+    }
+}
+
+pub fn print_dropped_messages(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const dm = try schema.decode_arena(schema.DroppedMessages, arena, body);
+    if (dm.messages.len == 0) {
+        try print_out(io, "no messages dropped\n", .{});
+        return;
+    }
+    try print_out(io, "dropped {d} message(s)\n", .{dm.messages.len});
+    for (dm.messages, 0..) |m, i| {
+        try print_out(io, "[{d}] from={s} at={d}: {s}\n", .{ i, m.sender, m.queued_at_ms.ms, m.text });
+    }
+}
+
+pub fn print_interrupt_result(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const ir = try schema.decode_arena(schema.InterruptResult, arena, body);
+    if (ir.withdrawn.len == 0) {
+        try print_out(io, "interrupted\n", .{});
+        return;
+    }
+    try print_out(io, "interrupted; withdrew {d} prompt(s)\n", .{ir.withdrawn.len});
+    for (ir.withdrawn, 0..) |m, i| {
         try print_out(io, "[{d}] from={s} at={d}: {s}\n", .{ i, m.sender, m.queued_at_ms.ms, m.text });
     }
 }
@@ -695,6 +725,8 @@ pub fn print_preview(arena: std.mem.Allocator, io: std.Io, body: []const u8) !vo
         p.url,
     });
     if (p.coop) try print_out(io, "  coop", .{});
+    if (p.app) try print_out(io, "  app", .{});
+    if (p.csp) |csp| try print_out(io, "  csp={s}", .{csp});
     if (p.sleeve_id) |s| try print_out(io, "  sleeve={s}", .{s});
     if (p.note.len > 0) try print_out(io, "  note={s}", .{p.note});
     try print_out(io, "\n", .{});
@@ -814,5 +846,65 @@ pub fn print_preview_health(arena: std.mem.Allocator, io: std.Io, body: []const 
             c.url,
             c.err orelse "",
         });
+    }
+}
+
+pub fn print_extension_list(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const el = try schema.decode_arena(schema.ExtensionList, arena, body);
+    if (el.extensions.len == 0) {
+        try print_out(io, "no extensions\n", .{});
+        return;
+    }
+    try print_out(io, "{s:<16} {s:<10} {s:<8} {s:<7} {s:<14} {s:<64} {s}\n", .{
+        "NAME", "VERSION", "TIMEOUT", "MEM", "UI", "SHA256", "DESCRIPTION",
+    });
+    for (el.extensions) |e| {
+        const mem_mib = e.memory_max_bytes / (1024 * 1024);
+        const ui_s: []const u8 = e.preview_name orelse (e.ui_dir orelse "-");
+        try print_out(io, "{s:<16} {s:<10} {d:<6}ms {d:<4}MiB {s:<14} {s:<64} {s}\n", .{
+            e.name,
+            e.version,
+            e.timeout_ms,
+            mem_mib,
+            ui_s,
+            e.sha256,
+            e.description,
+        });
+    }
+}
+
+pub fn print_extension_info(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const e = try schema.decode_arena(schema.ExtensionInfo, arena, body);
+    try print_out(io, "name={s}  version={s}  sha256={s}  timeout_ms={d}  memory_max_bytes={d}  allow_sleeves={}", .{
+        e.name,
+        e.version,
+        e.sha256,
+        e.timeout_ms,
+        e.memory_max_bytes,
+        e.allow_sleeves,
+    });
+    if (e.ui_dir) |ud| try print_out(io, "  ui_dir={s}", .{ud});
+    if (e.preview_name) |pn| try print_out(io, "  preview={s}", .{pn});
+    try print_out(io, "\n", .{});
+    if (e.description.len > 0) try print_out(io, "  {s}\n", .{e.description});
+}
+
+pub fn print_extension_run(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const rr = try schema.decode_arena(schema.RunExtensionResult, arena, body);
+    try print_out(io, "ok={}  exit_code={d}  timed_out={}  duration_ms={d}\n", .{
+        rr.ok,
+        rr.exit_code,
+        rr.timed_out,
+        rr.duration_ms,
+    });
+    if (rr.output) |out_val| {
+        const j = try std.json.Stringify.valueAlloc(arena, out_val.val, .{});
+        try print_out(io, "{s}\n", .{j});
+    } else if (rr.raw_stdout.len > 0) {
+        try print_out(io, "{s}\n", .{rr.raw_stdout});
+    }
+    if (rr.stderr.len > 0) {
+        try print_out(io, "stderr:\n{s}", .{rr.stderr});
+        if (rr.stderr[rr.stderr.len - 1] != '\n') try print_out(io, "\n", .{});
     }
 }

@@ -83,6 +83,7 @@ const long_methods = [_][]const u8{
     "Wait",            "EnvoyWait",     "AcquireLease", "UpdateNodes", "UpdateHub",
     "UpdateHarnesses", "SpawnSleeve",   "RemoveSleeve", "GitPush",     "RunJob",
     "PushNodeFile",    "HubPrune",      "GetSleeveDiff", "CheckPreviews",
+    "InstallExtension", "RemoveExtension", "RunExtension",
 };
 
 fn is_long_method(name: []const u8) bool {

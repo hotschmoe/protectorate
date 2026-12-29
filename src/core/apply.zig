@@ -704,6 +704,43 @@ fn apply_event(
             if (sl.queued.items.len == 0) return false;
             sl.queued.clearRetainingCapacity();
         },
+        .withdraw_prompts => |e| {
+            const sl = st.sleeves.getPtr(e.sleeve_id) orelse return error.NotFound;
+            var write_idx: usize = 0;
+            var withdrew_until_done = false;
+            var withdrew_owner_prompt = false;
+            for (sl.queued.items) |item| {
+                if (item.kind == .prompt) {
+                    if (item.until_done != null) withdrew_until_done = true;
+                    if (std.mem.eql(u8, item.from, "owner")) withdrew_owner_prompt = true;
+                    continue;
+                }
+                sl.queued.items[write_idx] = item;
+                write_idx += 1;
+            }
+            if (write_idx == sl.queued.items.len) return false;
+            sl.queued.shrinkRetainingCapacity(write_idx);
+            const no_active_turn = sl.inc == null or sl.inc.?.delivered_request_id == null;
+            if (no_active_turn) {
+                var next_until_done: u64 = 0;
+                var next_report_to_envoy = false;
+                var next_report_d9 = false;
+                for (sl.queued.items) |item| {
+                    if (item.until_done) |ud| next_until_done = ud;
+                    if (sl.role == .root and std.mem.eql(u8, item.from, "envoy")) {
+                        next_report_to_envoy = true;
+                        next_report_d9 = if (find_envoy(st)) |env| env.d9 else false;
+                    }
+                }
+                if (withdrew_until_done) {
+                    sl.until_done_left = next_until_done;
+                }
+                if (sl.role == .root and withdrew_owner_prompt) {
+                    sl.report_to_envoy = next_report_to_envoy;
+                    sl.report_d9 = next_report_d9;
+                }
+            }
+        },
         .approval_requested => |e| {
             if (st.approvals.contains(e.approval_id)) return error.DuplicateId;
             const aid = try st.dupe_str(e.approval_id);

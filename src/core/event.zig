@@ -279,6 +279,9 @@ pub const Event = union(enum) {
         sleeve_id: []const u8,
         g: model.Gen,
     },
+    withdraw_prompts: struct {
+        sleeve_id: []const u8,
+    },
 };
 
 pub const StampedEvent = struct {

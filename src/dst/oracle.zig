@@ -19,6 +19,8 @@ const upd_ver = @import("../update/version.zig");
 const qr = @import("../qr.zig");
 const schema = @import("../api/schema.zig");
 const admission = @import("../core/admission.zig");
+const inbox_policy = @import("../core/inbox_policy.zig");
+const byte_ring = @import("../net/byte_ring.zig");
 const q_select = @import("../quota/select.zig");
 const lports = @import("../listening_ports.zig");
 
@@ -259,7 +261,7 @@ const CoreWorld = struct {
         defer intents.deinit(self.gpa);
 
         self.now_ms += 100 + @as(i64, self.rng.uintLessThan(u32, 40_000));
-        const op = self.rng.uintLessThan(u8, 16);
+        const op = self.rng.uintLessThan(u8, 17);
 
         switch (op) {
             0, 1 => {
@@ -554,6 +556,39 @@ const CoreWorld = struct {
                         try self.rollout_ids.append(self.gpa, rid);
                     } else {
                         self.gpa.free(rid);
+                    }
+                }
+            },
+            15 => {
+                // Seeded withdraw_prompts check against independent reference list of non-prompt queue items.
+                if (self.sleeve_ids.items.len == 0) return;
+                const sid = self.sleeve_ids.items[self.rng.uintLessThan(usize, self.sleeve_ids.items.len)];
+                var ref_ids: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (ref_ids.items) |rid| self.gpa.free(rid);
+                    ref_ids.deinit(self.gpa);
+                }
+                var ref_kinds: std.ArrayList(model.MsgKind) = .empty;
+                defer ref_kinds.deinit(self.gpa);
+                var had_prompt = false;
+                if (self.st.sleeves.get(sid)) |sl| {
+                    for (sl.queued.items) |item| {
+                        if (item.kind == .prompt) {
+                            had_prompt = true;
+                        } else {
+                            try ref_ids.append(self.gpa, try self.gpa.dupe(u8, item.request_id));
+                            try ref_kinds.append(self.gpa, item.kind);
+                        }
+                    }
+                }
+                const changed = try self.apply_checked(.{ .withdraw_prompts = .{ .sleeve_id = sid } }, &intents);
+                tiger.assert(changed == had_prompt);
+                if (self.st.sleeves.get(sid)) |sl_after| {
+                    tiger.assert(sl_after.queued.items.len == ref_ids.items.len);
+                    for (sl_after.queued.items, ref_ids.items, ref_kinds.items) |got, want_id, want_kind| {
+                        tiger.assert(std.mem.eql(u8, got.request_id, want_id));
+                        tiger.assert(got.kind == want_kind);
+                        tiger.assert(got.kind != .prompt);
                     }
                 }
             },
@@ -894,6 +929,137 @@ fn run_drivers_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         }
         tiger.assert(settled_count == 1);
         tiger.assert(saw_cancelled);
+
+        // 3b. Pi extra_args allowlist validation.
+        tiger.assert(drv_pi.Pi.validate_extra_args(&.{}));
+        tiger.assert(drv_pi.Pi.validate_extra_args(&.{ "--tools", "+codemode", "--skill", "/tmp/s/SKILL.md" }));
+        tiger.assert(!drv_pi.Pi.validate_extra_args(&.{ "--session", "x" }));
+        tiger.assert(!drv_pi.Pi.validate_extra_args(&.{ "--mode", "cli" }));
+        tiger.assert(!drv_pi.Pi.validate_extra_args(&.{ "--eval", "1" }));
+        tiger.assert(!drv_pi.Pi.validate_extra_args(&.{"--tools"}));
+        tiger.assert(!drv_pi.Pi.validate_extra_args(&.{ "--tools", "a\x00b" }));
+        tiger.assert(!drv_pi.Pi.validate_extra_args(&.{ "--skill", "/tmp/a\nb" }));
+        tiger.assert(!drv_pi.Pi.validate_extra_args(&.{ "--skill", "/tmp/a\rb" }));
+
+        // 3c. agent_end with willRetry:false MUST NOT settle while waiting for agent_settled.
+        const ev_wr_false = out.events.items.len;
+        try pi.send_user("pr-wrf", "wait settled", null, &out);
+        try pi.on_line(a, "{\"type\":\"response\",\"id\":\"pi-6\",\"success\":true}", &out);
+        try pi.on_line(a, "{\"type\":\"agent_start\"}", &out);
+        try pi.on_line(a, "{\"type\":\"agent_end\",\"willRetry\":false}", &out);
+        tiger.assert(pi.turn != null);
+        for (out.events.items[ev_wr_false..]) |ev| {
+            tiger.assert(ev.entry != .turn_settled);
+        }
+        try pi.on_line(a, "{\"type\":\"agent_settled\",\"aborted\":false}", &out);
+        tiger.assert(pi.turn == null);
+        var wrf_settled: usize = 0;
+        for (out.events.items[ev_wr_false..]) |ev| {
+            if (ev.entry == .turn_settled) wrf_settled += 1;
+        }
+        tiger.assert(wrf_settled == 1);
+
+        // 3d. auto_retry_start + agent_end (even without willRetry) MUST NOT settle until auto_retry_end + agent_settled.
+        var pi_retry = drv_pi.Pi{ .harness = .pi_local, .session_id = "pi-retry" };
+        var out_r = drv_proto.Out.init(a, 31);
+        try pi_retry.start(&out_r);
+        try pi_retry.on_line(a, "{\"type\":\"response\",\"id\":\"pi-1\",\"success\":true,\"data\":{\"sessionId\":\"pi-retry-s\"}}", &out_r);
+        try pi_retry.send_user("rr-1", "retry turn", null, &out_r);
+        try pi_retry.on_line(a, "{\"type\":\"response\",\"id\":\"pi-2\",\"success\":true}", &out_r);
+        try pi_retry.on_line(a, "{\"type\":\"agent_start\"}", &out_r);
+        try pi_retry.on_line(a, "{\"type\":\"auto_retry_start\",\"errorMessage\":\"transient\"}", &out_r);
+        try pi_retry.on_line(a, "{\"type\":\"agent_end\"}", &out_r);
+        tiger.assert(pi_retry.turn != null);
+        try pi_retry.on_line(a, "{\"type\":\"auto_retry_end\",\"success\":true}", &out_r);
+        tiger.assert(pi_retry.turn != null);
+        try pi_retry.on_line(a, "{\"type\":\"agent_settled\",\"aborted\":false}", &out_r);
+        tiger.assert(pi_retry.turn == null);
+        var retry_settled: usize = 0;
+        for (out_r.events.items) |ev| {
+            if (ev.entry == .turn_settled) retry_settled += 1;
+        }
+        tiger.assert(retry_settled == 1);
+
+        // 3d-bis. H6 regression: failed attempt -> auto_retry_start -> auto_retry_end{success:true} -> agent_settled
+        // must settle as .end_turn, NOT .@"error".
+        var pi_h6 = drv_pi.Pi{ .harness = .pi_local, .session_id = "pi-h6" };
+        var out_h6 = drv_proto.Out.init(a, 32);
+        try pi_h6.start(&out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"response\",\"id\":\"pi-1\",\"success\":true,\"data\":{\"sessionId\":\"pi-h6-s\"}}", &out_h6);
+        try pi_h6.send_user("rr-h6", "recover after transient error", null, &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"response\",\"id\":\"pi-2\",\"success\":true}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"agent_start\"}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"transient 503\",\"usage\":{\"input\":1,\"output\":0,\"totalTokens\":1}}}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"agent_end\",\"willRetry\":true,\"messages\":[{\"role\":\"assistant\",\"stopReason\":\"error\"}]}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"auto_retry_start\",\"errorMessage\":\"transient 503\"}", &out_h6);
+        tiger.assert(pi_h6.turn != null);
+        try pi_h6.on_line(a, "{\"type\":\"auto_retry_end\",\"success\":true}", &out_h6);
+        tiger.assert(pi_h6.turn != null);
+        try pi_h6.on_line(a, "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{\"input\":2,\"output\":4,\"totalTokens\":6}}}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"agent_end\",\"willRetry\":false,\"messages\":[{\"role\":\"assistant\",\"stopReason\":\"stop\"}]}", &out_h6);
+        try pi_h6.on_line(a, "{\"type\":\"agent_settled\",\"aborted\":false}", &out_h6);
+        tiger.assert(pi_h6.turn == null);
+        var h6_settled: usize = 0;
+        for (out_h6.events.items) |ev| {
+            if (ev.entry == .turn_settled) {
+                h6_settled += 1;
+                tiger.assert(ev.entry.turn_settled.stop == .end_turn);
+            }
+        }
+        tiger.assert(h6_settled == 1);
+
+        // 3e. compaction_start + compaction_end forwards result.summary and truncates >16 KiB on UTF-8 boundary.
+        const ev_csum = out_r.events.items.len;
+        try pi_retry.on_line(a, "{\"type\":\"compaction_start\"}", &out_r);
+        try pi_retry.on_line(a, "{\"type\":\"compaction_end\",\"reason\":\"auto\",\"result\":{\"summary\":\"kept key facts\",\"tokensBefore\":9000,\"estimatedTokensAfter\":1200}}", &out_r);
+        var saw_short_sum = false;
+        for (out_r.events.items[ev_csum..]) |ev| {
+            if (ev.entry == .compaction) {
+                if (ev.entry.compaction.summary) |sum| {
+                    if (std.mem.eql(u8, sum, "kept key facts")) saw_short_sum = true;
+                }
+            }
+        }
+        tiger.assert(saw_short_sum);
+
+        const prefix_len = drv_proto.max_compaction_summary - 1;
+        const big_sum = try a.alloc(u8, prefix_len + 6);
+        @memset(big_sum[0..prefix_len], 'a');
+        // 3-byte UTF-8 sequence '€' (0xE2 0x82 0xAC) straddling the 16 KiB boundary.
+        @memcpy(big_sum[prefix_len .. prefix_len + 3], "\xe2\x82\xac");
+        @memcpy(big_sum[prefix_len + 3 .. prefix_len + 6], "\xe2\x82\xac");
+        const big_cmp_line = try std.fmt.allocPrint(
+            a,
+            "{{\"type\":\"compaction_end\",\"reason\":\"auto\",\"result\":{{\"summary\":\"{s}\",\"tokensBefore\":20000,\"estimatedTokensAfter\":2000}}}}",
+            .{big_sum},
+        );
+        const ev_cbig = out_r.events.items.len;
+        try pi_retry.on_line(a, big_cmp_line, &out_r);
+        var saw_trunc_sum = false;
+        for (out_r.events.items[ev_cbig..]) |ev| {
+            if (ev.entry == .compaction) {
+                if (ev.entry.compaction.summary) |sum| {
+                    tiger.assert(sum.len == prefix_len);
+                    tiger.assert(sum.len <= drv_proto.max_compaction_summary);
+                    tiger.assert(std.unicode.utf8ValidateSlice(sum));
+                    saw_trunc_sum = true;
+                }
+            }
+        }
+        tiger.assert(saw_trunc_sum);
+
+        // 3f. prompt response with data.disposition == "handled" settles cleanly.
+        const ev_disp = out_r.events.items.len;
+        try pi_retry.send_user("rr-disp", "/help", null, &out_r);
+        try pi_retry.on_line(a, "{\"type\":\"response\",\"id\":\"pi-3\",\"success\":true,\"data\":{\"disposition\":\"handled\"}}", &out_r);
+        tiger.assert(pi_retry.turn == null);
+        var disp_settled: usize = 0;
+        for (out_r.events.items[ev_disp..]) |ev| {
+            if (ev.entry == .turn_settled) disp_settled += 1;
+        }
+        tiger.assert(disp_settled == 1);
     }
 
     // 4. Grok ACP + arbitrary corrupted lines across all 4 drivers.
@@ -2441,6 +2607,216 @@ fn sl_activity(st: *const state.State, sleeve_id: []const u8) model.Activity {
     return st.sleeves.get(sleeve_id).?.inc.?.activity;
 }
 
+fn run_byte_ring_oracle(gpa: std.mem.Allocator, seed: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed ^ 0xB7E1_2196);
+    const rng = prng.random();
+
+    const cap: usize = 1 + rng.uintLessThan(usize, 64);
+    var ring = try byte_ring.ByteRing.init(gpa, cap);
+    defer ring.deinit(gpa);
+
+    var ref: std.ArrayList(u8) = .empty;
+    defer ref.deinit(gpa);
+
+    var write_buf: [160]u8 = undefined;
+    var read_buf: [160]u8 = undefined;
+
+    for (0..256) |_| {
+        if (rng.boolean()) {
+            const n = rng.uintLessThan(usize, write_buf.len + 1);
+            rng.bytes(write_buf[0..n]);
+            ring.write(write_buf[0..n]);
+            try ref.appendSlice(gpa, write_buf[0..n]);
+
+            const tail: u64 = ref.items.len;
+            const head: u64 = tail -| @as(u64, cap);
+            tiger.assert(ring.tail_offset() == tail);
+            tiger.assert(ring.head_offset() == head);
+            tiger.assert(ring.len() == @as(usize, @intCast(@min(tail, @as(u64, cap)))));
+        } else {
+            const tail: u64 = ref.items.len;
+            const head: u64 = tail -| @as(u64, cap);
+            const offset: u64 = switch (rng.uintLessThan(u8, 4)) {
+                0 => 0,
+                1 => if (head > 0) rng.uintLessThan(u64, head) else 0,
+                2 => if (tail > head) head + rng.uintLessThan(u64, tail - head) else tail,
+                else => tail + rng.uintLessThan(u64, 16),
+            };
+            const dst_len = rng.uintLessThan(usize, read_buf.len + 1);
+            const got = ring.read_from(offset, read_buf[0..dst_len]);
+
+            var expected_dropped: u64 = 0;
+            var start = offset;
+            if (start < head) {
+                expected_dropped = head - start;
+                start = head;
+            }
+            if (start >= tail) {
+                tiger.assert(got.dropped == expected_dropped);
+                tiger.assert(got.data.len == 0);
+                tiger.assert(got.next_offset == tail);
+            } else {
+                const avail: usize = @intCast(tail - start);
+                const to_read = @min(avail, dst_len);
+                const s_idx: usize = @intCast(start);
+                tiger.assert(got.dropped == expected_dropped);
+                tiger.assert(got.next_offset == start + @as(u64, to_read));
+                tiger.assert(std.mem.eql(u8, got.data, ref.items[s_idx .. s_idx + to_read]));
+            }
+        }
+    }
+}
+
+fn run_inbox_policy_oracle(gpa: std.mem.Allocator, seed: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed ^ 0x1B0C_9011);
+    const rng = prng.random();
+
+    const names = [_][]const u8{ "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7" };
+    var pol: inbox_policy.PolicyTable = .{};
+    defer pol.deinit(gpa);
+
+    const RefGrant = struct { from: []u8, to: []u8 };
+    var ref_modes: [names.len]inbox_policy.Mode = @splat(.open);
+    var ref_grants: std.ArrayList(RefGrant) = .empty;
+    defer {
+        for (ref_grants.items) |g| {
+            gpa.free(g.from);
+            gpa.free(g.to);
+        }
+        ref_grants.deinit(gpa);
+    }
+
+    const find_ref_grant = struct {
+        fn find(list: []const RefGrant, from: []const u8, to: []const u8) ?usize {
+            for (list, 0..) |g, gi| {
+                if (std.mem.eql(u8, g.from, from) and std.mem.eql(u8, g.to, to)) return gi;
+            }
+            return null;
+        }
+    }.find;
+
+    for (0..320) |_| {
+        const op = rng.uintLessThan(u8, 10);
+        switch (op) {
+            0, 1 => {
+                const idx = rng.uintLessThan(usize, names.len);
+                const mode: inbox_policy.Mode = if (rng.boolean()) .replies else .open;
+                try pol.set_mode(gpa, names[idx], mode);
+                ref_modes[idx] = mode;
+                tiger.assert(pol.get_mode(names[idx]) == mode);
+            },
+            2, 3, 4, 5, 6 => {
+                const from_idx = rng.uintLessThan(usize, names.len);
+                const to_idx = rng.uintLessThan(usize, names.len);
+                const from = names[from_idx];
+                const to = names[to_idx];
+                const got_ok = try pol.check_and_record_send(gpa, from, to);
+
+                var want_ok = false;
+                switch (ref_modes[to_idx]) {
+                    .open => {
+                        want_ok = true;
+                        if (find_ref_grant(ref_grants.items, to, from)) |fi| {
+                            const item = ref_grants.orderedRemove(fi);
+                            try ref_grants.append(gpa, item);
+                        } else {
+                            if (ref_grants.items.len == inbox_policy.max_grants) {
+                                const evicted = ref_grants.orderedRemove(0);
+                                gpa.free(evicted.from);
+                                gpa.free(evicted.to);
+                            }
+                            const f_dup = try gpa.dupe(u8, to);
+                            errdefer gpa.free(f_dup);
+                            const t_dup = try gpa.dupe(u8, from);
+                            try ref_grants.append(gpa, .{ .from = f_dup, .to = t_dup });
+                        }
+                    },
+                    .replies => {
+                        if (find_ref_grant(ref_grants.items, from, to)) |fi| {
+                            want_ok = true;
+                            const consumed = ref_grants.orderedRemove(fi);
+                            if (find_ref_grant(ref_grants.items, to, from)) |rfi| {
+                                gpa.free(consumed.from);
+                                gpa.free(consumed.to);
+                                const rev = ref_grants.orderedRemove(rfi);
+                                try ref_grants.append(gpa, rev);
+                            } else {
+                                try ref_grants.append(gpa, .{ .from = consumed.to, .to = consumed.from });
+                            }
+                        }
+                    },
+                }
+                tiger.assert(got_ok == want_ok);
+                tiger.assert(pol.grants.items.len == ref_grants.items.len);
+                for (pol.grants.items, ref_grants.items) |gg, rg| {
+                    tiger.assert(std.mem.eql(u8, gg.from, rg.from));
+                    tiger.assert(std.mem.eql(u8, gg.to, rg.to));
+                }
+            },
+            7 => {
+                const idx = rng.uintLessThan(usize, names.len);
+                const target = names[idx];
+                pol.remove_sleeve(gpa, target);
+                ref_modes[idx] = .open;
+                var w: usize = 0;
+                for (ref_grants.items) |g| {
+                    if (std.mem.eql(u8, g.from, target) or std.mem.eql(u8, g.to, target)) {
+                        gpa.free(g.from);
+                        gpa.free(g.to);
+                    } else {
+                        ref_grants.items[w] = g;
+                        w += 1;
+                    }
+                }
+                ref_grants.items.len = w;
+                tiger.assert(pol.get_mode(target) == .open);
+                tiger.assert(pol.grants.items.len == ref_grants.items.len);
+            },
+            8 => {
+                var enc_arena = std.heap.ArenaAllocator.init(gpa);
+                defer enc_arena.deinit();
+                const encoded = try pol.encode_modes_json(enc_arena.allocator());
+                var pol_copy: inbox_policy.PolicyTable = .{};
+                defer pol_copy.deinit(gpa);
+                try pol_copy.load_modes_json(gpa, encoded);
+                for (names, ref_modes) |nm, rm| {
+                    tiger.assert(pol_copy.get_mode(nm) == rm);
+                }
+            },
+            else => {
+                // Force grant table eviction pressure against the same reference model.
+                const to_idx = rng.uintLessThan(usize, names.len);
+                const to = names[to_idx];
+                if (ref_modes[to_idx] != .open) continue;
+                var synth_buf: [24]u8 = undefined;
+                const synth = std.fmt.bufPrint(&synth_buf, "ephem-{d}", .{rng.uintLessThan(u16, 400)}) catch "ephem-0";
+                const got_ok = try pol.check_and_record_send(gpa, synth, to);
+                tiger.assert(got_ok);
+                if (find_ref_grant(ref_grants.items, to, synth)) |fi| {
+                    const item = ref_grants.orderedRemove(fi);
+                    try ref_grants.append(gpa, item);
+                } else {
+                    if (ref_grants.items.len == inbox_policy.max_grants) {
+                        const evicted = ref_grants.orderedRemove(0);
+                        gpa.free(evicted.from);
+                        gpa.free(evicted.to);
+                    }
+                    const f_dup = try gpa.dupe(u8, to);
+                    errdefer gpa.free(f_dup);
+                    const t_dup = try gpa.dupe(u8, synth);
+                    try ref_grants.append(gpa, .{ .from = f_dup, .to = t_dup });
+                }
+                tiger.assert(pol.grants.items.len == ref_grants.items.len);
+                tiger.assert(pol.grants.items.len <= inbox_policy.max_grants);
+                for (pol.grants.items, ref_grants.items) |gg, rg| {
+                    tiger.assert(std.mem.eql(u8, gg.from, rg.from));
+                    tiger.assert(std.mem.eql(u8, gg.to, rg.to));
+                }
+            },
+        }
+    }
+}
+
 pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     var world = CoreWorld.init(gpa, prng.random());
@@ -2453,6 +2829,8 @@ pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
 
     try run_drivers_oracle(gpa, seed);
     try run_admission_oracle(gpa, seed);
+    try run_byte_ring_oracle(gpa, seed);
+    try run_inbox_policy_oracle(gpa, seed);
     if (seed == 0 or (seed % 7) == 0) {
         try run_misc_oracle(gpa);
         try run_transition_gating_and_bounds_oracle(gpa);

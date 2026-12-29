@@ -1416,8 +1416,172 @@ wait "$NPID8" "$PID8" >/dev/null 2>&1 || true
 check_crashes "$LOG8" "$TMP_ROOT/node8.log"
 echo "E2E 8 PASSED"
 
-if [[ "${SKIP_PI_E2E:-0}" == "1" ]]; then
-  echo "ZIG E2E SCENARIOS 1, 3, 5, 6, 7, 8 PASSED (E2E 2 & 4 skipped via SKIP_PI_E2E=1)"
+echo "=== E2E 9: Extensions, Preview UI Apps, Inbox Policy & Withdraw ==="
+HUB9="$TMP_ROOT/hub9"
+APP9_DIR="$TMP_ROOT/app9"
+EXT9_DIR="$TMP_ROOT/ext9"
+REPO9="$TMP_ROOT/repo9"
+MOCK_BIN9="$TMP_ROOT/mock-bin9"
+LOG9="$TMP_ROOT/hub9.log"
+mkdir -p "$APP9_DIR" "$EXT9_DIR/ui" "$REPO9" "$MOCK_BIN9"
+
+printf '<h1>APP9_OK</h1>\n' > "$APP9_DIR/index.html"
+cat > "$EXT9_DIR/manifest.json" <<'JSON'
+{
+  "name": "echo9",
+  "version": "0.1.0",
+  "description": "e2e echo extension",
+  "entry": ["run.py"],
+  "ui_dir": "ui"
+}
+JSON
+cat > "$EXT9_DIR/run.py" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+line = sys.stdin.readline()
+req = json.loads(line) if line.strip() else {}
+x = req.get("x", 0)
+has_token = "PROTECTORATE_TOKEN" in os.environ
+auth_readable = False
+auth_path = req.get("auth_path", "")
+if auth_path:
+    try:
+        with open(auth_path, "rb") as f:
+            f.read(1)
+        auth_readable = True
+    except OSError:
+        auth_readable = False
+sys.stdout.write(json.dumps({"y": x + 1, "has_token": has_token, "auth_readable": auth_readable}) + "\n")
+sys.stdout.flush()
+PY
+chmod +x "$EXT9_DIR/run.py"
+printf '<h1>EXT9_UI</h1>\n' > "$EXT9_DIR/ui/index.html"
+
+cat > "$MOCK_BIN9/pi" <<'SH'
+#!/usr/bin/env bash
+exec sleep 30
+SH
+chmod +x "$MOCK_BIN9/pi"
+git -C "$REPO9" init -b main >/dev/null
+git -C "$REPO9" config user.email "e2e@protectorate.local"
+git -C "$REPO9" config user.name "Protectorate E2E"
+printf 'e2e9\n' > "$REPO9/README.md"
+git -C "$REPO9" add README.md
+git -C "$REPO9" commit -m init >/dev/null
+
+BWRAP9_OK=0
+HUB9_ARGS=(--home "$HUB9" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0)
+if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc -- true >/dev/null 2>&1; then
+  BWRAP9_OK=1
 else
-  echo "ALL 8 ZIG E2E SCENARIOS PASSED"
+  HUB9_ARGS+=(--no-sandbox)
+fi
+PATH="$MOCK_BIN9:$PATH" "$PT" serve "${HUB9_ARGS[@]}" >"$LOG9" 2>&1 &
+PID9=$!
+PIDS+=("$PID9")
+wait_for_listen "$LOG9"
+LINE9="$(grep 'protectorate listening ' "$LOG9" | head -n1)"
+HTTP9="$(extract_port "$LINE9" http)"
+TOK9="$("$PT" token --home "$HUB9" | sed -n 's/^owner=//p')"
+U9="--url http://127.0.0.1:${HTTP9} --token ${TOK9}"
+
+# Managed Preview UI App (--app) headers and health check.
+APP9_JSON="$("$PT" $U9 --json preview start app9 --dir "$APP9_DIR" --app)"
+APP9_PORT="$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["name"]=="app9" and d["app"] is True and d["alive"], d; print(d["port"])' <<<"$APP9_JSON")"
+APP9_HDR="$(curl -sI "http://127.0.0.1:${APP9_PORT}/")"
+grep -qi '^content-security-policy:' <<<"$APP9_HDR"
+grep -qi '^x-content-type-options: *nosniff' <<<"$APP9_HDR"
+grep -qi '^referrer-policy: *no-referrer' <<<"$APP9_HDR"
+"$PT" $U9 --json preview check app9 | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["checks"])==1 and d["checks"][0]["alive"] and d["checks"][0]["http_status"]==200, d'
+
+# Dynamic extension install, auto-started UI preview, sandboxed run, tamper 409, and rm.
+"$PT" $U9 --json ext install echo9 --dir "$EXT9_DIR" | python3 -c 'import json,re,sys; d=json.load(sys.stdin); assert d["name"]=="echo9" and re.fullmatch(r"[0-9a-f]{64}", d["sha256"]), d'
+"$PT" $U9 --json ext list | python3 -c 'import json,re,sys; xs=json.load(sys.stdin)["extensions"]; m=[x for x in xs if x["name"]=="echo9"]; assert len(m)==1 and re.fullmatch(r"[0-9a-f]{64}", m[0]["sha256"]), xs'
+"$PT" $U9 --json preview list | python3 -c 'import json,sys; ps=json.load(sys.stdin)["previews"]; m=[p for p in ps if p["name"]=="ext-echo9" and p.get("app") is True]; assert len(m)==1, ps'
+
+RUN9_INPUT="{\"x\":41,\"auth_path\":\"${HUB9}/auth.json\"}"
+RUN9_OUT="$("$PT" $U9 --json ext run echo9 --input "$RUN9_INPUT")"
+python3 -c '
+import json, sys
+bwrap_ok = sys.argv[1] == "1"
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+out = d["output"]
+assert out["y"] == 42, d
+assert out["has_token"] is False, d
+if bwrap_ok:
+    assert out["auth_readable"] is False, d
+' "$BWRAP9_OK" <<<"$RUN9_OUT"
+
+# Reinstalling with --no-ui must stop and remove the prior ext-echo9 preview (H5).
+"$PT" $U9 --json ext install echo9 --dir "$EXT9_DIR" --no-ui | python3 -c 'import json,re,sys; d=json.load(sys.stdin); assert d["name"]=="echo9" and re.fullmatch(r"[0-9a-f]{64}", d["sha256"]), d'
+"$PT" $U9 --json preview list | python3 -c 'import json,sys; ps=json.load(sys.stdin)["previews"]; assert not any(p["name"]=="ext-echo9" for p in ps), ps'
+
+RUN_PY9="$(find "$HUB9/extensions/echo9" -name run.py -type f | head -n1)"
+test -n "$RUN_PY9"
+printf '# tampered\n' >> "$RUN_PY9"
+TAMPER_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${TOK9}" \
+  -d "{\"name\":\"echo9\",\"input\":{\"x\":1}}" \
+  "http://127.0.0.1:${HTTP9}/api/RunExtension")"
+if [[ "$TAMPER_CODE" != "409" ]]; then
+  echo "expected 409 on tampered extension, got $TAMPER_CODE" >&2
+  exit 1
+fi
+
+"$PT" $U9 ext rm echo9 >/dev/null
+"$PT" $U9 --json ext list | python3 -c 'import json,sys; xs=json.load(sys.stdin)["extensions"]; assert not any(x["name"]=="echo9" for x in xs), xs'
+"$PT" $U9 --json preview list | python3 -c 'import json,sys; ps=json.load(sys.stdin)["previews"]; assert not any(p["name"]=="ext-echo9" for p in ps), ps'
+
+# Sleeve inbox-mode, selective interrupt --withdraw (prompts only), and inbox --drop (remaining mail).
+"$PT" $U9 --json sleeve spawn s9 --path "$REPO9" --harness pi_local | python3 -c 'import json,sys; assert json.load(sys.stdin)["name"]=="s9"'
+"$PT" $U9 --json sleeve inbox-mode s9 replies | python3 -c 'import json,sys; assert json.load(sys.stdin)["inbox_mode"]=="replies"'
+"$PT" $U9 --json sleeve show s9 | python3 -c 'import json,sys; assert json.load(sys.stdin)["inbox_mode"]=="replies"'
+ETOK9="$("$PT" $U9 envoy token)"
+UE9="--url http://127.0.0.1:${HTTP9} --token ${ETOK9}"
+"$PT" $U9 sleeve send s9 "p-one" >/dev/null
+"$PT" $UE9 sleeve send s9 "m-keep" >/dev/null
+"$PT" $U9 sleeve send s9 "p-two" >/dev/null
+"$PT" $U9 --json sleeve inbox s9 | python3 -c '
+import json, sys
+msgs = json.load(sys.stdin)["messages"]
+texts = [m["text"] for m in msgs]
+assert texts == ["p-one", "m-keep", "p-two"], msgs
+'
+"$PT" $U9 --json sleeve interrupt s9 --withdraw | python3 -c '
+import json, sys
+w = json.load(sys.stdin)["withdrawn"]
+texts = [m["text"] for m in w]
+assert texts == ["p-one", "p-two"], w
+'
+"$PT" $U9 --json sleeve inbox s9 | python3 -c '
+import json, sys
+msgs = json.load(sys.stdin)["messages"]
+texts = [m["text"] for m in msgs]
+assert texts == ["m-keep"], msgs
+'
+"$PT" $U9 --json sleeve inbox s9 --drop | python3 -c '
+import json, sys
+msgs = json.load(sys.stdin)["messages"]
+texts = [m["text"] for m in msgs]
+assert texts == ["m-keep"], msgs
+'
+"$PT" $U9 --json sleeve inbox s9 | python3 -c '
+import json, sys
+msgs = json.load(sys.stdin)["messages"]
+assert msgs == [], msgs
+'
+"$PT" $U9 sleeve rm s9 >/dev/null
+"$PT" $U9 preview stop app9 >/dev/null
+
+kill "$PID9" >/dev/null 2>&1 || true
+wait "$PID9" >/dev/null 2>&1 || true
+check_crashes "$LOG9"
+echo "E2E 9 PASSED"
+
+if [[ "${SKIP_PI_E2E:-0}" == "1" ]]; then
+  echo "ZIG E2E SCENARIOS 1, 3, 5, 6, 7, 8, 9 PASSED (E2E 2 & 4 skipped via SKIP_PI_E2E=1)"
+else
+  echo "ALL 9 ZIG E2E SCENARIOS PASSED"
 fi

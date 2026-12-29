@@ -32,6 +32,8 @@ const git = @import("git.zig");
 const fleet = @import("fleet.zig");
 const model_catalog = @import("model_catalog.zig");
 const previews_mod = @import("previews.zig");
+const extensions_mod = @import("extensions.zig");
+const inbox_policy = @import("../core/inbox_policy.zig");
 const listening_ports = @import("../listening_ports.zig");
 const guides_assets = @import("guides_assets");
 const gauge = @import("../net/gauge.zig");
@@ -315,6 +317,7 @@ pub const Runtime = struct {
     core_state: state.State,
 
     meta_mu: std.Io.Mutex = .init,
+    ext_lifecycle_mu: std.Io.Mutex = .init,
     job_meta_save_mu: std.Io.Mutex = .init,
     driver_launch_mu: std.Io.Mutex = .init,
     driver_users_cond: std.Io.Condition = .init,
@@ -327,6 +330,8 @@ pub const Runtime = struct {
     job_meta: std.StringHashMapUnmanaged(JobMeta) = .empty,
     hub_events: std.ArrayList(schema.HubEvent) = .empty,
     next_hub_event_seq: u64 = 1,
+    inbox_policy: inbox_policy.PolicyTable = .{},
+    sleeve_extra_args: std.StringHashMapUnmanaged([][]u8) = .empty,
     d9_turn_g: model.Gen = 0,
     d9_turn_id: u64 = 0,
     d9_turn_spawns: u32 = 0,
@@ -357,6 +362,7 @@ pub const Runtime = struct {
     history: h_index.HistoryIndex,
     stream_hub: stream.StreamHub,
     previews: previews_mod.PreviewManager,
+    extensions: extensions_mod.ExtensionManager,
     fleet_srv: fleet.FleetServer,
     pool_source_lock: std.atomic.Mutex = .unlocked,
     pool_source_context: ?*const anyopaque = null,
@@ -467,6 +473,16 @@ pub const Runtime = struct {
         );
         errdefer preview_mgr.deinit();
 
+        var ext_mgr = try extensions_mod.ExtensionManager.init(
+            gpa,
+            io,
+            hh.extensions_path,
+            hh.root_path,
+            env.get("HOME"),
+            opts.no_sandbox or hh.config.no_sandbox,
+        );
+        errdefer ext_mgr.deinit();
+
         const rt = try gpa.create(Runtime);
         errdefer gpa.destroy(rt);
 
@@ -491,6 +507,7 @@ pub const Runtime = struct {
             .history = h_idx,
             .stream_hub = hub_stream,
             .previews = preview_mgr,
+            .extensions = ext_mgr,
             .fleet_srv = undefined,
             .http_listen = http_listen,
             .proxy_listen = proxy_listen,
@@ -500,11 +517,13 @@ pub const Runtime = struct {
 
         errdefer rt.journal.close();
         errdefer rt.core_state.deinit();
+        errdefer rt.inbox_policy.deinit(rt.gpa);
 
         rt.journal.replay_into(&rt.core_state, rt, replay_quota_events) catch |err| {
             rt.restore_error = @errorName(err);
         };
         rt.load_job_meta();
+        rt.load_inbox_policy();
 
         rt.fleet_srv = try fleet.FleetServer.init(gpa, io, hh.hub_keypair, fleet_listen, .{
             .ctx = rt,
@@ -536,6 +555,9 @@ pub const Runtime = struct {
         if (env.get("PROTECTORATE_NO_HOST_HISTORY") == null) {
             rt.history_thread = std.Thread.spawn(.{}, history_bg_loop, .{rt}) catch null;
         }
+        // Restore persisted static app previews after journal replay, metadata load,
+        // inbox policy load, and extension manager initialization complete.
+        rt.previews.restore_static_apps(env);
         return rt;
     }
 
@@ -664,6 +686,7 @@ pub const Runtime = struct {
         sessions.deinit(self.gpa);
 
         self.model_catalog.deinit(self.gpa);
+        self.extensions.deinit();
         self.previews.deinit();
         self.stream_hub.deinit();
         self.history.deinit();
@@ -709,6 +732,13 @@ pub const Runtime = struct {
                 self.gpa.free(ev.text);
             }
             self.hub_events.deinit(self.gpa);
+            self.inbox_policy.deinit(self.gpa);
+            var eait = self.sleeve_extra_args.iterator();
+            while (eait.next()) |e| {
+                self.gpa.free(e.key_ptr.*);
+                free_string_slice(self.gpa, e.value_ptr.*);
+            }
+            self.sleeve_extra_args.deinit(self.gpa);
             self.cached_quotas_arena.deinit();
             var ma = self.meta_arena.promote(self.gpa);
             ma.deinit();
@@ -1671,53 +1701,54 @@ pub const Runtime = struct {
         _ = try self.commit_with_handoff_generation(ev, null);
     }
 
-    fn commit_with_handoff_generation(self: *Runtime, ev: event.Event, handoff_g: ?model.Gen) !bool {
-        var intent_arena_st = std.heap.ArenaAllocator.init(self.gpa);
-        defer intent_arena_st.deinit();
-        const ia = intent_arena_st.allocator();
-
-        var intents: std.ArrayList(intent.Intent) = .empty;
-        defer intents.deinit(self.gpa);
-
-        const now_ms: i64 = std.Io.Clock.real.now(self.io).toMilliseconds();
-
-        var changed = false;
-        {
-            self.state_mu.lockUncancelable(self.io);
-            defer self.state_mu.unlock(self.io);
-
-            if (handoff_g) |g| {
-                const sl = self.core_state.sleeves.get(ev.resleeve_requested.sleeve_id) orelse return false;
-                const inc = sl.inc orelse return false;
-                if (sl.lifecycle != .running or inc.g != g or inc.classified_exit != null) return false;
-            }
-            if (ev == .launched) {
-                const sl = self.core_state.sleeves.get(ev.launched.sleeve_id) orelse return error.NotFound;
-                switch (sl.lifecycle) {
-                    .launching, .recovering, .resleeving => {},
-                    else => return error.InvalidState,
-                }
-            }
-            const seq = self.core_state.event_seq + 1;
-            const se: event.StampedEvent = .{
-                .seq = seq,
-                .ts_ms = now_ms,
-                .event = ev,
-            };
-
-            changed = try apply.apply(self.gpa, &self.core_state, se, &intents);
-            if (!changed) return false;
-            self.journal.append(se) catch |err| {
-                std.debug.panic("journal append failed at seq {d}: {s}", .{ seq, @errorName(err) });
-            };
-            if (self.journal.should_checkpoint()) {
-                self.journal.checkpoint(&self.core_state) catch |err| {
-                    std.log.warn("journal checkpoint failed at seq {d}: {s}", .{ seq, @errorName(err) });
-                };
+    /// Requires caller to hold `self.state_mu`.
+    fn commit_locked(
+        self: *Runtime,
+        ev: event.Event,
+        handoff_g: ?model.Gen,
+        now_ms: i64,
+        intents: *std.ArrayList(intent.Intent),
+    ) !bool {
+        if (handoff_g) |g| {
+            const sl = self.core_state.sleeves.get(ev.resleeve_requested.sleeve_id) orelse return false;
+            const inc = sl.inc orelse return false;
+            if (sl.lifecycle != .running or inc.g != g or inc.classified_exit != null) return false;
+        }
+        if (ev == .launched) {
+            const sl = self.core_state.sleeves.get(ev.launched.sleeve_id) orelse return error.NotFound;
+            switch (sl.lifecycle) {
+                .launching, .recovering, .resleeving => {},
+                else => return error.InvalidState,
             }
         }
+        const seq = self.core_state.event_seq + 1;
+        const se: event.StampedEvent = .{
+            .seq = seq,
+            .ts_ms = now_ms,
+            .event = ev,
+        };
 
-        for (intents.items) |it| {
+        const changed = try apply.apply(self.gpa, &self.core_state, se, intents);
+        if (!changed) return false;
+        self.journal.append(se) catch |err| {
+            std.debug.panic("journal append failed at seq {d}: {s}", .{ seq, @errorName(err) });
+        };
+        if (self.journal.should_checkpoint()) {
+            self.journal.checkpoint(&self.core_state) catch |err| {
+                std.log.warn("journal checkpoint failed at seq {d}: {s}", .{ seq, @errorName(err) });
+            };
+        }
+        return true;
+    }
+
+    fn finish_commit(
+        self: *Runtime,
+        ia: std.mem.Allocator,
+        ev: event.Event,
+        now_ms: i64,
+        intents: []const intent.Intent,
+    ) void {
+        for (intents) |it| {
             if (it == .record_quota_selection) {
                 self.record_target_selection(it.record_quota_selection, now_ms, true);
             } else {
@@ -1730,11 +1761,461 @@ pub const Runtime = struct {
             .removed => |r| {
                 self.hub_home.revoke_sleeve_token(r.sleeve_id);
                 self.hub_home.cleanup_sleeve_run_dir(r.sleeve_id);
+                self.remove_sleeve_meta(r.sleeve_id);
             },
             else => {},
         }
         self.publish_event_updates(ia, ev);
+    }
+
+    fn commit_with_handoff_generation(self: *Runtime, ev: event.Event, handoff_g: ?model.Gen) !bool {
+        var intent_arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer intent_arena_st.deinit();
+        const ia = intent_arena_st.allocator();
+
+        var intents: std.ArrayList(intent.Intent) = .empty;
+        defer intents.deinit(self.gpa);
+
+        const now_ms: i64 = std.Io.Clock.real.now(self.io).toMilliseconds();
+
+        const changed = blk: {
+            self.state_mu.lockUncancelable(self.io);
+            defer self.state_mu.unlock(self.io);
+            break :blk try self.commit_locked(ev, handoff_g, now_ms, &intents);
+        };
+        if (!changed) return false;
+
+        self.finish_commit(ia, ev, now_ms, intents.items);
         return true;
+    }
+
+    pub fn withdraw_queued(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        sleeve_id: []const u8,
+        prompts_only: bool,
+    ) ![]schema.QueuedMessage {
+        var intent_arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer intent_arena_st.deinit();
+        const ia = intent_arena_st.allocator();
+
+        var intents: std.ArrayList(intent.Intent) = .empty;
+        defer intents.deinit(self.gpa);
+
+        const now_ms: i64 = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const ev: event.Event = if (prompts_only)
+            .{ .withdraw_prompts = .{ .sleeve_id = sleeve_id } }
+        else
+            .{ .drop_queued = .{ .sleeve_id = sleeve_id } };
+
+        var withdrawn: std.ArrayList(schema.QueuedMessage) = .empty;
+        const changed = blk: {
+            self.state_mu.lockUncancelable(self.io);
+            defer self.state_mu.unlock(self.io);
+            const sl = self.core_state.sleeves.get(sleeve_id) orelse return error.NotFound;
+            for (sl.queued.items) |m| {
+                if (prompts_only and m.kind != .prompt) continue;
+                try withdrawn.append(arena, .{
+                    .sender = try arena.dupe(u8, m.from),
+                    .queued_at_ms = .{ .ms = m.queued_at_ms },
+                    .text = try arena.dupe(u8, m.text),
+                });
+            }
+            if (withdrawn.items.len == 0) break :blk false;
+            break :blk try self.commit_locked(ev, null, now_ms, &intents);
+        };
+        if (!changed) return &.{};
+
+        self.finish_commit(ia, ev, now_ms, intents.items);
+        return withdrawn.items;
+    }
+
+    pub fn interrupt_and_withdraw(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        sleeve_id: []const u8,
+        withdraw_prompts: bool,
+    ) !schema.InterruptResult {
+        var intent_arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer intent_arena_st.deinit();
+        const ia = intent_arena_st.allocator();
+
+        var withdraw_intents: std.ArrayList(intent.Intent) = .empty;
+        defer withdraw_intents.deinit(self.gpa);
+        var interrupt_intents: std.ArrayList(intent.Intent) = .empty;
+        defer interrupt_intents.deinit(self.gpa);
+
+        const now_ms: i64 = std.Io.Clock.real.now(self.io).toMilliseconds();
+        var withdrawn: std.ArrayList(schema.QueuedMessage) = .empty;
+        var withdraw_ev: ?event.Event = null;
+        var interrupt_ev: ?event.Event = null;
+        var withdraw_changed = false;
+        var interrupt_changed = false;
+
+        {
+            self.state_mu.lockUncancelable(self.io);
+            defer self.state_mu.unlock(self.io);
+
+            const sl = self.core_state.sleeves.get(sleeve_id) orelse return error.NotFound;
+            const inc_g: ?model.Gen = if (sl.inc) |inc|
+                if (inc.activity == .working or inc.activity == .delivering) inc.g else null
+            else
+                null;
+
+            if (withdraw_prompts) {
+                for (sl.queued.items) |m| {
+                    if (m.kind != .prompt) continue;
+                    try withdrawn.append(arena, .{
+                        .sender = try arena.dupe(u8, m.from),
+                        .queued_at_ms = .{ .ms = m.queued_at_ms },
+                        .text = try arena.dupe(u8, m.text),
+                    });
+                }
+                if (withdrawn.items.len > 0) {
+                    const wev: event.Event = .{ .withdraw_prompts = .{ .sleeve_id = sleeve_id } };
+                    withdraw_changed = try self.commit_locked(wev, null, now_ms, &withdraw_intents);
+                    if (withdraw_changed) withdraw_ev = wev;
+                }
+            }
+
+            if (inc_g) |g| {
+                const iev: event.Event = .{ .interrupted = .{ .sleeve_id = sleeve_id, .g = g, .by = .owner } };
+                interrupt_changed = try self.commit_locked(iev, null, now_ms, &interrupt_intents);
+                if (interrupt_changed) interrupt_ev = iev;
+            }
+        }
+
+        if (withdraw_changed) {
+            self.finish_commit(ia, withdraw_ev.?, now_ms, withdraw_intents.items);
+        }
+        if (interrupt_changed) {
+            self.finish_commit(ia, interrupt_ev.?, now_ms, interrupt_intents.items);
+        }
+        return .{ .withdrawn = if (withdraw_changed) withdrawn.items else &.{} };
+    }
+
+    /// Commits a sleeve-originated `.prompt_enqueued` event atomically with
+    /// inbox reply-grant checks and mutations under `state_mu` -> `meta_mu`.
+    pub fn send_sleeve_mail(
+        self: *Runtime,
+        caller_sleeve_id: ?[]const u8,
+        target_sleeve_id: []const u8,
+        ev: event.Event,
+        is_spawn_message: bool,
+    ) !void {
+        tiger.assert(ev == .prompt_enqueued);
+        tiger.assert(std.mem.eql(u8, ev.prompt_enqueued.sleeve_id, target_sleeve_id));
+
+        var intent_arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer intent_arena_st.deinit();
+        const ia = intent_arena_st.allocator();
+
+        var intents: std.ArrayList(intent.Intent) = .empty;
+        defer intents.deinit(self.gpa);
+
+        const now_ms: i64 = std.Io.Clock.real.now(self.io).toMilliseconds();
+
+        var grant_from: ?[]u8 = null;
+        var grant_to: ?[]u8 = null;
+        defer {
+            if (grant_from) |f| self.gpa.free(f);
+            if (grant_to) |t| self.gpa.free(t);
+        }
+
+        const changed = blk: {
+            self.state_mu.lockUncancelable(self.io);
+            defer self.state_mu.unlock(self.io);
+
+            const sl = self.core_state.sleeves.get(target_sleeve_id) orelse return error.NotFound;
+            if (sl.lifecycle == .removed or sl.lifecycle == .parked) return error.InvalidState;
+
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+
+            const enforce_grant = if (caller_sleeve_id) |csid|
+                !std.mem.eql(u8, csid, target_sleeve_id) and sl.role != .envoy and !std.mem.eql(u8, target_sleeve_id, "envoy")
+            else
+                false;
+
+            var record_open_grant = false;
+            var consume_reply_grant = false;
+            if (enforce_grant) {
+                const caller_id = caller_sleeve_id.?;
+                const mode = self.inbox_policy.get_mode(target_sleeve_id);
+                if (!is_spawn_message and mode == .replies) {
+                    var has_grant = false;
+                    for (self.inbox_policy.grants.items) |g| {
+                        if (std.mem.eql(u8, g.from, caller_id) and std.mem.eql(u8, g.to, target_sleeve_id)) {
+                            has_grant = true;
+                            break;
+                        }
+                    }
+                    if (!has_grant) return error.ReplyGrantRequired;
+                    consume_reply_grant = true;
+                } else {
+                    grant_from = try self.gpa.dupe(u8, target_sleeve_id);
+                    grant_to = try self.gpa.dupe(u8, caller_id);
+                    if (self.inbox_policy.grants.items.len < inbox_policy.max_grants) {
+                        try self.inbox_policy.grants.ensureUnusedCapacity(self.gpa, 1);
+                    }
+                    record_open_grant = true;
+                }
+            }
+
+            const applied = try self.commit_locked(ev, null, now_ms, &intents);
+            if (!applied) break :blk false;
+
+            if (consume_reply_grant) {
+                const ok = self.inbox_policy.check_and_record_send(self.gpa, caller_sleeve_id.?, target_sleeve_id) catch unreachable;
+                tiger.assert(ok);
+            } else if (record_open_grant) {
+                const caller_id = caller_sleeve_id.?;
+                var existing_idx: ?usize = null;
+                for (self.inbox_policy.grants.items, 0..) |g, i| {
+                    if (std.mem.eql(u8, g.from, target_sleeve_id) and std.mem.eql(u8, g.to, caller_id)) {
+                        existing_idx = i;
+                        break;
+                    }
+                }
+                if (existing_idx) |idx| {
+                    const g = self.inbox_policy.grants.items[idx];
+                    var i = idx;
+                    while (i + 1 < self.inbox_policy.grants.items.len) : (i += 1) {
+                        self.inbox_policy.grants.items[i] = self.inbox_policy.grants.items[i + 1];
+                    }
+                    self.inbox_policy.grants.items[self.inbox_policy.grants.items.len - 1] = g;
+                } else {
+                    if (self.inbox_policy.grants.items.len >= inbox_policy.max_grants) {
+                        const oldest = self.inbox_policy.grants.orderedRemove(0);
+                        self.gpa.free(oldest.from);
+                        self.gpa.free(oldest.to);
+                    }
+                    self.inbox_policy.grants.appendAssumeCapacity(.{ .from = grant_from.?, .to = grant_to.? });
+                    grant_from = null;
+                    grant_to = null;
+                }
+                tiger.assert(self.inbox_policy.grants.items.len <= inbox_policy.max_grants);
+            }
+            break :blk true;
+        };
+        if (!changed) return;
+
+        self.finish_commit(ia, ev, now_ms, intents.items);
+    }
+
+    /// Commits `start_requested`, updating `sleeve_extra_args` only after the event
+    /// is accepted and journaled, and before `finish_commit` spawns the driver.
+    pub fn commit_start_with_extra_args(
+        self: *Runtime,
+        sleeve_id: []const u8,
+        ev: event.Event,
+        extra_args: []const []const u8,
+    ) !bool {
+        tiger.assert(ev == .start_requested);
+        if (extra_args.len == 0) {
+            return try self.commit_with_handoff_generation(ev, null);
+        }
+
+        const copy = try self.gpa.alloc([]u8, extra_args.len);
+        var filled: usize = 0;
+        var copy_owned = true;
+        errdefer if (copy_owned) {
+            for (copy[0..filled]) |s| self.gpa.free(s);
+            self.gpa.free(copy);
+        };
+        for (extra_args, 0..) |arg, i| {
+            copy[i] = try self.gpa.dupe(u8, arg);
+            filled += 1;
+        }
+        const key_dup = try self.gpa.dupe(u8, sleeve_id);
+        var key_owned = true;
+        errdefer if (key_owned) self.gpa.free(key_dup);
+
+        var intent_arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer intent_arena_st.deinit();
+        const ia = intent_arena_st.allocator();
+
+        var intents: std.ArrayList(intent.Intent) = .empty;
+        defer intents.deinit(self.gpa);
+
+        const now_ms: i64 = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const changed = blk: {
+            self.state_mu.lockUncancelable(self.io);
+            defer self.state_mu.unlock(self.io);
+
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+
+            if (!self.sleeve_extra_args.contains(sleeve_id)) {
+                try self.sleeve_extra_args.ensureUnusedCapacity(self.gpa, 1);
+            }
+            const applied = try self.commit_locked(ev, null, now_ms, &intents);
+            if (!applied) break :blk false;
+
+            if (self.sleeve_extra_args.getPtr(sleeve_id)) |ptr| {
+                free_string_slice(self.gpa, ptr.*);
+                ptr.* = copy;
+                copy_owned = false;
+            } else {
+                self.sleeve_extra_args.putAssumeCapacityNoClobber(key_dup, copy);
+                key_owned = false;
+                copy_owned = false;
+            }
+            break :blk true;
+        };
+        if (copy_owned) {
+            for (copy[0..filled]) |s| self.gpa.free(s);
+            self.gpa.free(copy);
+            copy_owned = false;
+        }
+        if (key_owned) {
+            self.gpa.free(key_dup);
+            key_owned = false;
+        }
+        if (!changed) return false;
+
+        self.finish_commit(ia, ev, now_ms, intents.items);
+        return true;
+    }
+
+    pub fn set_sleeve_extra_args(self: *Runtime, sleeve_id: []const u8, args: []const []const u8) !void {
+        self.meta_mu.lockUncancelable(self.io);
+        defer self.meta_mu.unlock(self.io);
+        if (args.len == 0) {
+            if (self.sleeve_extra_args.fetchRemove(sleeve_id)) |kv| {
+                self.gpa.free(kv.key);
+                free_string_slice(self.gpa, kv.value);
+            }
+            return;
+        }
+        const copy = try self.gpa.alloc([]u8, args.len);
+        var filled: usize = 0;
+        errdefer {
+            for (copy[0..filled]) |s| self.gpa.free(s);
+            self.gpa.free(copy);
+        }
+        for (args, 0..) |arg, i| {
+            copy[i] = try self.gpa.dupe(u8, arg);
+            filled += 1;
+        }
+        if (self.sleeve_extra_args.getPtr(sleeve_id)) |ptr| {
+            free_string_slice(self.gpa, ptr.*);
+            ptr.* = copy;
+            return;
+        }
+        const key_dup = try self.gpa.dupe(u8, sleeve_id);
+        errdefer self.gpa.free(key_dup);
+        try self.sleeve_extra_args.put(self.gpa, key_dup, copy);
+    }
+
+    pub fn check_inbox_send(self: *Runtime, from_sleeve_id: []const u8, to_sleeve_id: []const u8) !bool {
+        self.meta_mu.lockUncancelable(self.io);
+        defer self.meta_mu.unlock(self.io);
+        return self.inbox_policy.check_and_record_send(self.gpa, from_sleeve_id, to_sleeve_id);
+    }
+
+    pub fn set_inbox_mode(self: *Runtime, sleeve_id: []const u8, mode: inbox_policy.Mode) !void {
+        self.meta_mu.lockUncancelable(self.io);
+        defer self.meta_mu.unlock(self.io);
+        const had_prev = self.inbox_policy.modes.contains(sleeve_id);
+        const prev_mode = self.inbox_policy.get_mode(sleeve_id);
+        try self.inbox_policy.set_mode(self.gpa, sleeve_id, mode);
+        self.save_inbox_policy_locked() catch |err| {
+            if (had_prev) {
+                self.inbox_policy.set_mode(self.gpa, sleeve_id, prev_mode) catch {};
+            } else if (self.inbox_policy.modes.fetchRemove(sleeve_id)) |kv| {
+                self.gpa.free(kv.key);
+            }
+            return err;
+        };
+    }
+
+    pub fn get_inbox_mode(self: *Runtime, sleeve_id: []const u8) schema.InboxMode {
+        self.meta_mu.lockUncancelable(self.io);
+        defer self.meta_mu.unlock(self.io);
+        return inbox_mode_to_schema(self.inbox_policy.get_mode(sleeve_id));
+    }
+
+    fn load_inbox_policy(self: *Runtime) void {
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, self.hub_home.inbox_policy_path, self.gpa, .limited(1 << 20)) catch |err| {
+            if (err != error.FileNotFound) {
+                std.log.warn("inbox-policy.json unreadable: {s}", .{@errorName(err)});
+            }
+            return;
+        };
+        defer self.gpa.free(raw);
+        self.inbox_policy.load_modes_json(self.gpa, raw) catch |err| {
+            std.log.warn("inbox-policy.json ignored: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn save_inbox_policy_locked(self: *Runtime) !void {
+        var arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_st.deinit();
+        const bytes = try self.inbox_policy.encode_modes_json(arena_st.allocator());
+        if (bytes.len > (1 << 20)) return error.PolicyTooLarge;
+        const dir_path = std.fs.path.dirname(self.hub_home.inbox_policy_path) orelse self.hub_home.root_path;
+        const final_name = std.fs.path.basename(self.hub_home.inbox_policy_path);
+        var tmp_buf: [128]u8 = undefined;
+        const tmp_name = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{final_name});
+        try std.Io.Dir.cwd().createDirPath(self.io, dir_path);
+        var dir = try std.Io.Dir.cwd().openDir(self.io, dir_path, .{ .iterate = true });
+        defer dir.close(self.io);
+        var f = try dir.createFile(self.io, tmp_name, .{ .read = true, .truncate = true });
+        var f_open = true;
+        errdefer {
+            if (f_open) f.close(self.io);
+            dir.deleteFile(self.io, tmp_name) catch {};
+        }
+        if (comptime builtin.os.tag != .windows) {
+            f.setPermissions(self.io, .fromMode(0o600)) catch {};
+        }
+        try f.writePositionalAll(self.io, bytes, 0);
+        try f.sync(self.io);
+        f.close(self.io);
+        f_open = false;
+        try std.Io.Dir.rename(dir, tmp_name, dir, final_name, self.io);
+        if (comptime builtin.os.tag != .windows) {
+            while (true) {
+                switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
+                    .SUCCESS => break,
+                    .INTR => continue,
+                    .INVAL, .ROFS, .OPNOTSUPP => break,
+                    .IO => return error.InputOutput,
+                    .NOSPC => return error.NoSpaceLeft,
+                    .DQUOT => return error.DiskQuota,
+                    else => return error.Unexpected,
+                }
+            }
+        }
+    }
+
+    fn remove_sleeve_meta(self: *Runtime, sleeve_id: []const u8) void {
+        self.meta_mu.lockUncancelable(self.io);
+        defer self.meta_mu.unlock(self.io);
+        const had_mode = self.inbox_policy.modes.contains(sleeve_id);
+        self.inbox_policy.remove_sleeve(self.gpa, sleeve_id);
+        if (self.sleeve_extra_args.fetchRemove(sleeve_id)) |kv| {
+            self.gpa.free(kv.key);
+            free_string_slice(self.gpa, kv.value);
+        }
+        if (had_mode) {
+            self.save_inbox_policy_locked() catch |err| {
+                std.log.warn("inbox-policy save failed: {s}", .{@errorName(err)});
+            };
+        }
+    }
+
+    fn free_string_slice(gpa: std.mem.Allocator, items: [][]u8) void {
+        for (items) |s| gpa.free(s);
+        if (items.len > 0) gpa.free(items);
+    }
+
+    fn inbox_mode_to_schema(mode: inbox_policy.Mode) schema.InboxMode {
+        return switch (mode) {
+            .open => .open,
+            .replies => .replies,
+        };
     }
 
     fn execute_intent(self: *Runtime, ia: std.mem.Allocator, it: intent.Intent) void {
@@ -2494,6 +2975,24 @@ pub const Runtime = struct {
         const sess_id = try std.fmt.allocPrint(a, "{s}-{d}", .{ li.sleeve_id, li.g });
         const mod_opt: ?[]const u8 = if (li.model_name.len > 0) li.model_name else null;
         const prov_opt: ?[]const u8 = if (li.provider.len > 0) li.provider else null;
+        const extra_args: []const []const u8 = if (li.harness == .pi_local or li.harness == .pi_vendor) blk_ea: {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            const stored = self.sleeve_extra_args.get(li.sleeve_id) orelse break :blk_ea &.{};
+            const duped = try a.alloc([]const u8, stored.len);
+            for (stored, 0..) |arg, idx| {
+                duped[idx] = try a.dupe(u8, arg);
+            }
+            break :blk_ea duped;
+        } else blk_ea: {
+            self.meta_mu.lockUncancelable(self.io);
+            if (self.sleeve_extra_args.fetchRemove(li.sleeve_id)) |kv| {
+                self.gpa.free(kv.key);
+                free_string_slice(self.gpa, kv.value);
+            }
+            self.meta_mu.unlock(self.io);
+            break :blk_ea &.{};
+        };
 
         dh.sess = try d_session.Session.spawn(self.gpa, self.io, .{
             .harness = p_harness,
@@ -2505,6 +3004,7 @@ pub const Runtime = struct {
             .effort = effort,
             .resume_id = li.resume_id,
             .session_id = sess_id,
+            .extra_args = extra_args,
             .sandbox_mode = guard_mode,
             .guard_exe = guard_exe,
             .sandbox = sb_spec,
@@ -2921,6 +3421,7 @@ pub const Runtime = struct {
                         .trigger = cp.trigger,
                         .tokens_before = cp.tokens_before,
                         .tokens_after = cp.tokens_after,
+                        .summary = cp.summary,
                     },
                 }) catch null;
                 if (ce) |c| self.stream_hub.publish_raw(.{ .entry = .{ .seq = 0, .sleeve_id = dh.sleeve_id, .entry = c } });
@@ -3939,7 +4440,7 @@ pub const Runtime = struct {
 
     fn publish_event_updates(self: *Runtime, arena: std.mem.Allocator, ev: event.Event) void {
         switch (ev) {
-            inline .sleeve_created, .provisioned, .provision_failed, .start_requested, .launched, .session_bound, .prompt_enqueued, .prompt_delivered, .turn_started, .turn_settled, .exit_classified, .stop_requested, .stopped, .resleeve_requested, .parked, .exited => |s| {
+            inline .sleeve_created, .provisioned, .provision_failed, .start_requested, .launched, .session_bound, .prompt_enqueued, .prompt_delivered, .turn_started, .turn_settled, .exit_classified, .stop_requested, .stopped, .resleeve_requested, .parked, .exited, .drop_queued, .withdraw_prompts => |s| {
                 if (self.view_sleeve(arena, s.sleeve_id) catch null) |sv| {
                     self.stream_hub.publish_raw(.{ .sleeve = .{ .seq = 0, .sleeve = sv } });
                 }
@@ -4199,14 +4700,15 @@ pub const Runtime = struct {
                 cur_turn = inc.turn;
             }
         }
-        if (is_envoy) {
-            sv.d9_spawn_limit = self.hub_home.config.d9_spawn_limit;
-            if (is_envoy_d9) {
-                self.meta_mu.lockUncancelable(self.io);
-                if (cur_g == self.d9_turn_g and cur_turn == self.d9_turn_id) {
+        {
+            self.meta_mu.lockUncancelable(self.io);
+            defer self.meta_mu.unlock(self.io);
+            sv.inbox_mode = inbox_mode_to_schema(self.inbox_policy.get_mode(sv.id));
+            if (is_envoy) {
+                sv.d9_spawn_limit = self.hub_home.config.d9_spawn_limit;
+                if (is_envoy_d9 and cur_g == self.d9_turn_g and cur_turn == self.d9_turn_id) {
                     sv.d9_spawns_used = self.d9_turn_spawns;
                 }
-                self.meta_mu.unlock(self.io);
             }
         }
         return sv;
@@ -4263,6 +4765,7 @@ pub const Runtime = struct {
             self.meta_mu.lockUncancelable(self.io);
             defer self.meta_mu.unlock(self.io);
             for (sleeves_list.items) |*sv| {
+                sv.inbox_mode = inbox_mode_to_schema(self.inbox_policy.get_mode(sv.id));
                 if (sv.role == .envoy) {
                     sv.d9_spawn_limit = self.hub_home.config.d9_spawn_limit;
                     if (sv.d9) {
@@ -4827,6 +5330,8 @@ pub const Runtime = struct {
         run_job,
         git_push,
         start_preview,
+        install_extension,
+        remove_extension,
     };
 
     pub fn gate_d9(
@@ -4875,6 +5380,8 @@ pub const Runtime = struct {
             .run_job => "Envoy run job (D9)",
             .git_push => "Envoy git push (D9)",
             .start_preview => "Envoy start command preview (D9)",
+            .install_extension => "Envoy install extension (D9)",
+            .remove_extension => "Envoy remove extension (D9)",
         };
         const wait_secs = std.math.clamp(self.hub_home.config.d9_approval_timeout_secs, 1, 600);
         try self.commit(.{ .approval_requested = .{

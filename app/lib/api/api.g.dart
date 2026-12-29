@@ -341,6 +341,25 @@ enum HistoryRole {
   String toJson() => wire;
 }
 
+enum InboxMode {
+  open('open'),
+  replies('replies'),
+  unknown('unknown');
+
+  const InboxMode(this.wire);
+
+  final String wire;
+
+  static InboxMode fromJson(Object? json) {
+    for (final v in values) {
+      if (v.wire == json) return v;
+    }
+    return unknown;
+  }
+
+  String toJson() => wire;
+}
+
 enum JobState {
   queued('queued'),
   submitting('submitting'),
@@ -1258,6 +1277,7 @@ final class EntryCompaction extends Entry {
     this.trigger,
     this.tokensBefore,
     this.tokensAfter,
+    this.summary,
   });
 
   factory EntryCompaction.fromJson(Object? json) => EntryCompaction._fromMap(_object(json, 'EntryCompaction'));
@@ -1266,6 +1286,7 @@ final class EntryCompaction extends Entry {
       trigger: _opt(j['trigger'], (e0) => _string(e0, 'EntryCompaction.trigger')),
       tokensBefore: _opt(j['tokens_before'], (e0) => _int(e0, 'EntryCompaction.tokens_before')),
       tokensAfter: _opt(j['tokens_after'], (e0) => _int(e0, 'EntryCompaction.tokens_after')),
+      summary: _opt(j['summary'], (e0) => _string(e0, 'EntryCompaction.summary')),
   );
 
   final String? trigger;
@@ -1274,12 +1295,15 @@ final class EntryCompaction extends Entry {
 
   final int? tokensAfter;
 
+  final String? summary;
+
   @override
   Map<String, Object?> toJson() => {
     'type': 'compaction',
     if (trigger case final v?) 'trigger': v,
     if (tokensBefore case final v?) 'tokens_before': v,
     if (tokensAfter case final v?) 'tokens_after': v,
+    if (summary case final v?) 'summary': v,
   };
 }
 
@@ -1879,7 +1903,7 @@ final class Accepted {
 final class AcquireLeaseRequest {
   const AcquireLeaseRequest({
     required this.nodeId,
-    this.holderId = '',
+    this.holderId = 'owner',
     this.exclusive = false,
     this.slots = 1,
     this.longSlots = 0,
@@ -1893,7 +1917,7 @@ final class AcquireLeaseRequest {
     final j = _object(json, 'AcquireLeaseRequest');
     return AcquireLeaseRequest(
       nodeId: _string(j['node_id'], 'AcquireLeaseRequest.node_id'),
-      holderId: _or(j['holder_id'], '', (e0) => _string(e0, 'AcquireLeaseRequest.holder_id')),
+      holderId: _or(j['holder_id'], 'owner', (e0) => _string(e0, 'AcquireLeaseRequest.holder_id')),
       exclusive: _or(j['exclusive'], false, (e0) => _bool(e0, 'AcquireLeaseRequest.exclusive')),
       slots: _or(j['slots'], 1, (e0) => _int(e0, 'AcquireLeaseRequest.slots')),
       longSlots: _or(j['long_slots'], 0, (e0) => _int(e0, 'AcquireLeaseRequest.long_slots')),
@@ -2596,6 +2620,25 @@ final class DoctorReport {
   };
 }
 
+final class DroppedMessages {
+  const DroppedMessages({
+    this.messages = const <QueuedMessage>[],
+  });
+
+  factory DroppedMessages.fromJson(Object? json) {
+    final j = _object(json, 'DroppedMessages');
+    return DroppedMessages(
+      messages: _or(j['messages'], const <QueuedMessage>[], (e0) => _list(e0, 'DroppedMessages.messages', QueuedMessage.fromJson)),
+    );
+  }
+
+  final List<QueuedMessage> messages;
+
+  Map<String, Object?> toJson() => {
+    'messages': [for (final e in messages) e.toJson()],
+  };
+}
+
 final class Empty {
   const Empty();
 
@@ -2816,6 +2859,113 @@ final class EventList {
 
   Map<String, Object?> toJson() => {
     'events': [for (final e in events) e.toJson()],
+  };
+}
+
+final class ExtensionInfo {
+  const ExtensionInfo({
+    required this.name,
+    required this.version,
+    this.description = '',
+    required this.sha256,
+    required this.timeoutMs,
+    required this.memoryMaxBytes,
+    this.allowSleeves = false,
+    this.uiDir,
+    this.previewName,
+    required this.installedAt,
+    this.installedBy = 'owner',
+  });
+
+  factory ExtensionInfo.fromJson(Object? json) {
+    final j = _object(json, 'ExtensionInfo');
+    return ExtensionInfo(
+      name: _string(j['name'], 'ExtensionInfo.name'),
+      version: _string(j['version'], 'ExtensionInfo.version'),
+      description: _or(j['description'], '', (e0) => _string(e0, 'ExtensionInfo.description')),
+      sha256: _string(j['sha256'], 'ExtensionInfo.sha256'),
+      timeoutMs: _int(j['timeout_ms'], 'ExtensionInfo.timeout_ms'),
+      memoryMaxBytes: _int(j['memory_max_bytes'], 'ExtensionInfo.memory_max_bytes'),
+      allowSleeves: _or(j['allow_sleeves'], false, (e0) => _bool(e0, 'ExtensionInfo.allow_sleeves')),
+      uiDir: _opt(j['ui_dir'], (e0) => _string(e0, 'ExtensionInfo.ui_dir')),
+      previewName: _opt(j['preview_name'], (e0) => _string(e0, 'ExtensionInfo.preview_name')),
+      installedAt: _time(j['installed_at_ms'], 'ExtensionInfo.installed_at_ms'),
+      installedBy: _or(j['installed_by'], 'owner', (e0) => _string(e0, 'ExtensionInfo.installed_by')),
+    );
+  }
+
+  final String name;
+
+  final String version;
+
+  final String description;
+
+  final String sha256;
+
+  final int timeoutMs;
+
+  final int memoryMaxBytes;
+
+  final bool allowSleeves;
+
+  final String? uiDir;
+
+  final String? previewName;
+
+  final DateTime installedAt;
+
+  final String installedBy;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'version': version,
+    'description': description,
+    'sha256': sha256,
+    'timeout_ms': timeoutMs,
+    'memory_max_bytes': memoryMaxBytes,
+    'allow_sleeves': allowSleeves,
+    if (uiDir case final v?) 'ui_dir': v,
+    if (previewName case final v?) 'preview_name': v,
+    'installed_at_ms': installedAt.millisecondsSinceEpoch,
+    'installed_by': installedBy,
+  };
+}
+
+final class ExtensionList {
+  const ExtensionList({
+    this.extensions = const <ExtensionInfo>[],
+  });
+
+  factory ExtensionList.fromJson(Object? json) {
+    final j = _object(json, 'ExtensionList');
+    return ExtensionList(
+      extensions: _or(j['extensions'], const <ExtensionInfo>[], (e0) => _list(e0, 'ExtensionList.extensions', ExtensionInfo.fromJson)),
+    );
+  }
+
+  final List<ExtensionInfo> extensions;
+
+  Map<String, Object?> toJson() => {
+    'extensions': [for (final e in extensions) e.toJson()],
+  };
+}
+
+final class ExtensionRef {
+  const ExtensionRef({
+    required this.name,
+  });
+
+  factory ExtensionRef.fromJson(Object? json) {
+    final j = _object(json, 'ExtensionRef');
+    return ExtensionRef(
+      name: _string(j['name'], 'ExtensionRef.name'),
+    );
+  }
+
+  final String name;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
   };
 }
 
@@ -3819,6 +3969,78 @@ final class Incarnation {
     'context_tokens': contextTokens,
     'context_window': contextWindow,
     if (cacheRatio case final v?) 'cache_ratio': v,
+  };
+}
+
+final class InstallExtensionRequest {
+  const InstallExtensionRequest({
+    required this.name,
+    required this.sourceDir,
+    this.startUi = true,
+  });
+
+  factory InstallExtensionRequest.fromJson(Object? json) {
+    final j = _object(json, 'InstallExtensionRequest');
+    return InstallExtensionRequest(
+      name: _string(j['name'], 'InstallExtensionRequest.name'),
+      sourceDir: _string(j['source_dir'], 'InstallExtensionRequest.source_dir'),
+      startUi: _or(j['start_ui'], true, (e0) => _bool(e0, 'InstallExtensionRequest.start_ui')),
+    );
+  }
+
+  final String name;
+
+  final String sourceDir;
+
+  final bool startUi;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'source_dir': sourceDir,
+    'start_ui': startUi,
+  };
+}
+
+final class InterruptRequest {
+  const InterruptRequest({
+    required this.sleeveId,
+    this.withdrawQueued = false,
+  });
+
+  factory InterruptRequest.fromJson(Object? json) {
+    final j = _object(json, 'InterruptRequest');
+    return InterruptRequest(
+      sleeveId: _string(j['sleeve_id'], 'InterruptRequest.sleeve_id'),
+      withdrawQueued: _or(j['withdraw_queued'], false, (e0) => _bool(e0, 'InterruptRequest.withdraw_queued')),
+    );
+  }
+
+  final String sleeveId;
+
+  final bool withdrawQueued;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'withdraw_queued': withdrawQueued,
+  };
+}
+
+final class InterruptResult {
+  const InterruptResult({
+    this.withdrawn = const <QueuedMessage>[],
+  });
+
+  factory InterruptResult.fromJson(Object? json) {
+    final j = _object(json, 'InterruptResult');
+    return InterruptResult(
+      withdrawn: _or(j['withdrawn'], const <QueuedMessage>[], (e0) => _list(e0, 'InterruptResult.withdrawn', QueuedMessage.fromJson)),
+    );
+  }
+
+  final List<QueuedMessage> withdrawn;
+
+  Map<String, Object?> toJson() => {
+    'withdrawn': [for (final e in withdrawn) e.toJson()],
   };
 }
 
@@ -4998,6 +5220,8 @@ final class Preview {
     required this.port,
     this.https = false,
     this.coop = false,
+    this.app = false,
+    this.csp,
     this.alive = true,
     this.sleeveId,
     this.nodeId,
@@ -5018,6 +5242,8 @@ final class Preview {
       port: _int(j['port'], 'Preview.port'),
       https: _or(j['https'], false, (e0) => _bool(e0, 'Preview.https')),
       coop: _or(j['coop'], false, (e0) => _bool(e0, 'Preview.coop')),
+      app: _or(j['app'], false, (e0) => _bool(e0, 'Preview.app')),
+      csp: _opt(j['csp'], (e0) => _string(e0, 'Preview.csp')),
       alive: _or(j['alive'], true, (e0) => _bool(e0, 'Preview.alive')),
       sleeveId: _opt(j['sleeve_id'], (e0) => _string(e0, 'Preview.sleeve_id')),
       nodeId: _opt(j['node_id'], (e0) => _string(e0, 'Preview.node_id')),
@@ -5044,6 +5270,10 @@ final class Preview {
 
   final bool coop;
 
+  final bool app;
+
+  final String? csp;
+
   final bool alive;
 
   final String? sleeveId;
@@ -5067,6 +5297,8 @@ final class Preview {
     'port': port,
     'https': https,
     'coop': coop,
+    'app': app,
+    if (csp case final v?) 'csp': v,
     'alive': alive,
     if (sleeveId case final v?) 'sleeve_id': v,
     if (nodeId case final v?) 'node_id': v,
@@ -5521,6 +5753,8 @@ final class RegisterPreviewRequest {
     this.host,
     this.port,
     this.https = false,
+    this.app = false,
+    this.csp,
     this.sleeveId,
     this.nodeId,
     this.note = '',
@@ -5534,6 +5768,8 @@ final class RegisterPreviewRequest {
       host: _opt(j['host'], (e0) => _string(e0, 'RegisterPreviewRequest.host')),
       port: _opt(j['port'], (e0) => _int(e0, 'RegisterPreviewRequest.port')),
       https: _or(j['https'], false, (e0) => _bool(e0, 'RegisterPreviewRequest.https')),
+      app: _or(j['app'], false, (e0) => _bool(e0, 'RegisterPreviewRequest.app')),
+      csp: _opt(j['csp'], (e0) => _string(e0, 'RegisterPreviewRequest.csp')),
       sleeveId: _opt(j['sleeve_id'], (e0) => _string(e0, 'RegisterPreviewRequest.sleeve_id')),
       nodeId: _opt(j['node_id'], (e0) => _string(e0, 'RegisterPreviewRequest.node_id')),
       note: _or(j['note'], '', (e0) => _string(e0, 'RegisterPreviewRequest.note')),
@@ -5550,6 +5786,10 @@ final class RegisterPreviewRequest {
 
   final bool https;
 
+  final bool app;
+
+  final String? csp;
+
   final String? sleeveId;
 
   final String? nodeId;
@@ -5562,6 +5802,8 @@ final class RegisterPreviewRequest {
     if (host case final v?) 'host': v,
     if (port case final v?) 'port': v,
     'https': https,
+    'app': app,
+    if (csp case final v?) 'csp': v,
     if (sleeveId case final v?) 'sleeve_id': v,
     if (nodeId case final v?) 'node_id': v,
     'note': note,
@@ -5807,6 +6049,79 @@ final class ResleeveRequest {
     if (model case final v?) 'model': v,
     if (provider case final v?) 'provider': v,
     if (effort case final v?) 'effort': v,
+  };
+}
+
+final class RunExtensionRequest {
+  const RunExtensionRequest({
+    required this.name,
+    this.input,
+  });
+
+  factory RunExtensionRequest.fromJson(Object? json) {
+    final j = _object(json, 'RunExtensionRequest');
+    return RunExtensionRequest(
+      name: _string(j['name'], 'RunExtensionRequest.name'),
+      input: j['input'],
+    );
+  }
+
+  final String name;
+
+  final Object? input;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    if (input case final v?) 'input': v,
+  };
+}
+
+final class RunExtensionResult {
+  const RunExtensionResult({
+    required this.ok,
+    this.exitCode = 0,
+    this.timedOut = false,
+    this.durationMs = 0,
+    this.output,
+    this.rawStdout = '',
+    this.stderr = '',
+  });
+
+  factory RunExtensionResult.fromJson(Object? json) {
+    final j = _object(json, 'RunExtensionResult');
+    return RunExtensionResult(
+      ok: _bool(j['ok'], 'RunExtensionResult.ok'),
+      exitCode: _or(j['exit_code'], 0, (e0) => _int(e0, 'RunExtensionResult.exit_code')),
+      timedOut: _or(j['timed_out'], false, (e0) => _bool(e0, 'RunExtensionResult.timed_out')),
+      durationMs: _or(j['duration_ms'], 0, (e0) => _int(e0, 'RunExtensionResult.duration_ms')),
+      output: j['output'],
+      rawStdout: _or(j['raw_stdout'], '', (e0) => _string(e0, 'RunExtensionResult.raw_stdout')),
+      stderr: _or(j['stderr'], '', (e0) => _string(e0, 'RunExtensionResult.stderr')),
+    );
+  }
+
+  final bool ok;
+
+  final int exitCode;
+
+  final bool timedOut;
+
+  final int durationMs;
+
+  final Object? output;
+
+  final String rawStdout;
+
+  final String stderr;
+
+  Map<String, Object?> toJson() => {
+    'ok': ok,
+    'exit_code': exitCode,
+    'timed_out': timedOut,
+    'duration_ms': durationMs,
+    if (output case final v?) 'output': v,
+    'raw_stdout': rawStdout,
+    'stderr': stderr,
   };
 }
 
@@ -6075,6 +6390,30 @@ final class Sent {
   };
 }
 
+final class SetInboxPolicyRequest {
+  const SetInboxPolicyRequest({
+    required this.sleeveId,
+    required this.mode,
+  });
+
+  factory SetInboxPolicyRequest.fromJson(Object? json) {
+    final j = _object(json, 'SetInboxPolicyRequest');
+    return SetInboxPolicyRequest(
+      sleeveId: _string(j['sleeve_id'], 'SetInboxPolicyRequest.sleeve_id'),
+      mode: InboxMode.fromJson(j['mode']),
+    );
+  }
+
+  final String sleeveId;
+
+  final InboxMode mode;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'mode': mode.toJson(),
+  };
+}
+
 final class SetNodeJobsRequest {
   const SetNodeJobsRequest({
     required this.nodeId,
@@ -6120,6 +6459,7 @@ final class Sleeve {
     this.incarnation,
     this.queued = 0,
     this.oldestQueuedAt,
+    this.inboxMode = InboxMode.open,
     this.budgetUsed,
     this.budgetLimit,
     this.d9 = false,
@@ -6146,6 +6486,7 @@ final class Sleeve {
       incarnation: _opt(j['incarnation'], Incarnation.fromJson),
       queued: _or(j['queued'], 0, (e0) => _int(e0, 'Sleeve.queued')),
       oldestQueuedAt: _opt(j['oldest_queued_at_ms'], (e0) => _time(e0, 'Sleeve.oldest_queued_at_ms')),
+      inboxMode: j['inbox_mode'] == null ? InboxMode.open : InboxMode.fromJson(j['inbox_mode']),
       budgetUsed: _opt(j['budget_used'], (e0) => _int(e0, 'Sleeve.budget_used')),
       budgetLimit: _opt(j['budget_limit'], (e0) => _int(e0, 'Sleeve.budget_limit')),
       d9: _or(j['d9'], false, (e0) => _bool(e0, 'Sleeve.d9')),
@@ -6184,6 +6525,8 @@ final class Sleeve {
 
   final DateTime? oldestQueuedAt;
 
+  final InboxMode inboxMode;
+
   final int? budgetUsed;
 
   final int? budgetLimit;
@@ -6213,6 +6556,7 @@ final class Sleeve {
     if (incarnation case final v?) 'incarnation': v.toJson(),
     'queued': queued,
     if (oldestQueuedAt case final v?) 'oldest_queued_at_ms': v.millisecondsSinceEpoch,
+    'inbox_mode': inboxMode.toJson(),
     if (budgetUsed case final v?) 'budget_used': v,
     if (budgetLimit case final v?) 'budget_limit': v,
     'd9': d9,
@@ -6362,6 +6706,7 @@ final class SpawnSleeveRequest {
     this.budget,
     this.untilDone,
     this.taskSize,
+    this.extraArgs = const <String>[],
   });
 
   factory SpawnSleeveRequest.fromJson(Object? json) {
@@ -6383,6 +6728,7 @@ final class SpawnSleeveRequest {
       budget: _opt(j['budget'], (e0) => _int(e0, 'SpawnSleeveRequest.budget')),
       untilDone: _opt(j['until_done'], (e0) => _int(e0, 'SpawnSleeveRequest.until_done')),
       taskSize: _opt(j['task_size'], TaskSize.fromJson),
+      extraArgs: _or(j['extra_args'], const <String>[], (e0) => _list(e0, 'SpawnSleeveRequest.extra_args', (e0) => _string(e0, 'SpawnSleeveRequest.extra_args'))),
     );
   }
 
@@ -6418,6 +6764,8 @@ final class SpawnSleeveRequest {
 
   final TaskSize? taskSize;
 
+  final List<String> extraArgs;
+
   Map<String, Object?> toJson() => {
     'name': name,
     'harness': harness.toJson(),
@@ -6435,6 +6783,7 @@ final class SpawnSleeveRequest {
     if (budget case final v?) 'budget': v,
     if (untilDone case final v?) 'until_done': v,
     if (taskSize case final v?) 'task_size': v.toJson(),
+    'extra_args': extraArgs,
   };
 }
 
@@ -6447,6 +6796,8 @@ final class StartPreviewRequest {
     this.port,
     this.https = false,
     this.coop = false,
+    this.app = false,
+    this.csp,
     this.sleeveId,
     this.note = '',
   });
@@ -6461,6 +6812,8 @@ final class StartPreviewRequest {
       port: _opt(j['port'], (e0) => _int(e0, 'StartPreviewRequest.port')),
       https: _or(j['https'], false, (e0) => _bool(e0, 'StartPreviewRequest.https')),
       coop: _or(j['coop'], false, (e0) => _bool(e0, 'StartPreviewRequest.coop')),
+      app: _or(j['app'], false, (e0) => _bool(e0, 'StartPreviewRequest.app')),
+      csp: _opt(j['csp'], (e0) => _string(e0, 'StartPreviewRequest.csp')),
       sleeveId: _opt(j['sleeve_id'], (e0) => _string(e0, 'StartPreviewRequest.sleeve_id')),
       note: _or(j['note'], '', (e0) => _string(e0, 'StartPreviewRequest.note')),
     );
@@ -6480,6 +6833,10 @@ final class StartPreviewRequest {
 
   final bool coop;
 
+  final bool app;
+
+  final String? csp;
+
   final String? sleeveId;
 
   final String note;
@@ -6492,6 +6849,8 @@ final class StartPreviewRequest {
     if (port case final v?) 'port': v,
     'https': https,
     'coop': coop,
+    'app': app,
+    if (csp case final v?) 'csp': v,
     if (sleeveId case final v?) 'sleeve_id': v,
     'note': note,
   };
@@ -6505,6 +6864,7 @@ final class StartSleeveRequest {
     this.provider,
     this.effort,
     this.untilDone,
+    this.extraArgs = const <String>[],
   });
 
   factory StartSleeveRequest.fromJson(Object? json) {
@@ -6516,6 +6876,7 @@ final class StartSleeveRequest {
       provider: _opt(j['provider'], (e0) => _string(e0, 'StartSleeveRequest.provider')),
       effort: _opt(j['effort'], (e0) => _string(e0, 'StartSleeveRequest.effort')),
       untilDone: _opt(j['until_done'], (e0) => _int(e0, 'StartSleeveRequest.until_done')),
+      extraArgs: _or(j['extra_args'], const <String>[], (e0) => _list(e0, 'StartSleeveRequest.extra_args', (e0) => _string(e0, 'StartSleeveRequest.extra_args'))),
     );
   }
 
@@ -6531,6 +6892,8 @@ final class StartSleeveRequest {
 
   final int? untilDone;
 
+  final List<String> extraArgs;
+
   Map<String, Object?> toJson() => {
     'sleeve_id': sleeveId,
     if (target case final v?) 'target': v.toJson(),
@@ -6538,6 +6901,7 @@ final class StartSleeveRequest {
     if (provider case final v?) 'provider': v,
     if (effort case final v?) 'effort': v,
     if (untilDone case final v?) 'until_done': v,
+    'extra_args': extraArgs,
   };
 }
 
@@ -7104,8 +7468,12 @@ final class HubApi {
       _call('GetInbox', request.toJson(), Inbox.fromJson);
 
   /// `POST /api/DropQueued`, scope `sleeve`.
-  Future<Empty> dropQueued(SleeveRef request) =>
-      _call('DropQueued', request.toJson(), Empty.fromJson);
+  Future<DroppedMessages> dropQueued(SleeveRef request) =>
+      _call('DropQueued', request.toJson(), DroppedMessages.fromJson);
+
+  /// `POST /api/SetInboxPolicy`, scope `sleeve`.
+  Future<Sleeve> setInboxPolicy(SetInboxPolicyRequest request) =>
+      _call('SetInboxPolicy', request.toJson(), Sleeve.fromJson);
 
   /// `POST /api/GetTranscript`, scope `sleeve`.
   Future<Transcript> getTranscript(GetTranscriptRequest request) =>
@@ -7120,8 +7488,8 @@ final class HubApi {
       _call('SendMessage', request.toJson(), Sent.fromJson);
 
   /// `POST /api/Interrupt`, scope `sleeve`.
-  Future<Empty> interrupt(SleeveRef request) =>
-      _call('Interrupt', request.toJson(), Empty.fromJson);
+  Future<InterruptResult> interrupt(InterruptRequest request) =>
+      _call('Interrupt', request.toJson(), InterruptResult.fromJson);
 
   /// `POST /api/StopSleeve`, scope `sleeve`.
   Future<Accepted> stopSleeve(SleeveRef request) =>
@@ -7342,5 +7710,21 @@ final class HubApi {
   /// `POST /api/PushNodeFile`, scope `sleeve`.
   Future<PushNodeFileResult> pushNodeFile(PushNodeFileRequest request) =>
       _call('PushNodeFile', request.toJson(), PushNodeFileResult.fromJson);
+
+  /// `POST /api/ListExtensions`, scope `sleeve`.
+  Future<ExtensionList> listExtensions([Empty request = const Empty()]) =>
+      _call('ListExtensions', request.toJson(), ExtensionList.fromJson);
+
+  /// `POST /api/InstallExtension`, scope `envoy_only`.
+  Future<ExtensionInfo> installExtension(InstallExtensionRequest request) =>
+      _call('InstallExtension', request.toJson(), ExtensionInfo.fromJson);
+
+  /// `POST /api/RemoveExtension`, scope `envoy_only`.
+  Future<Empty> removeExtension(ExtensionRef request) =>
+      _call('RemoveExtension', request.toJson(), Empty.fromJson);
+
+  /// `POST /api/RunExtension`, scope `sleeve`.
+  Future<RunExtensionResult> runExtension(RunExtensionRequest request) =>
+      _call('RunExtension', request.toJson(), RunExtensionResult.fromJson);
 
 }

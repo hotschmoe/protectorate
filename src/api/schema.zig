@@ -786,6 +786,7 @@ pub const EntryCompaction = struct {
     trigger: ?[]const u8 = null,
     tokens_before: ?u64 = null,
     tokens_after: ?u64 = null,
+    summary: ?[]const u8 = null,
 };
 
 pub const EntryNotice = struct {
@@ -1079,6 +1080,36 @@ pub const Incarnation = struct {
     cache_ratio: ?f64 = null,
 };
 
+pub const InboxMode = enum {
+    open,
+    replies,
+    unknown,
+
+    pub fn jsonParseFromValue(a: std.mem.Allocator, s: std.json.Value, o: std.json.ParseOptions) !InboxMode {
+        _ = a;
+        _ = o;
+        return wire_enum_parse(InboxMode, s);
+    }
+};
+
+pub const SetInboxPolicyRequest = struct {
+    sleeve_id: []const u8,
+    mode: InboxMode,
+};
+
+pub const DroppedMessages = struct {
+    messages: []const QueuedMessage = &.{},
+};
+
+pub const InterruptRequest = struct {
+    sleeve_id: []const u8,
+    withdraw_queued: bool = false,
+};
+
+pub const InterruptResult = struct {
+    withdrawn: []const QueuedMessage = &.{},
+};
+
 pub const Sleeve = struct {
     id: []const u8,
     name: []const u8,
@@ -1094,6 +1125,7 @@ pub const Sleeve = struct {
     incarnation: ?Incarnation = null,
     queued: u64 = 0,
     oldest_queued_at_ms: ?TimeMs = null,
+    inbox_mode: InboxMode = .open,
     budget_used: ?u64 = null,
     budget_limit: ?u64 = null,
     d9: bool = false,
@@ -1245,6 +1277,8 @@ pub const Preview = struct {
     port: u32,
     https: bool = false,
     coop: bool = false,
+    app: bool = false,
+    csp: ?[]const u8 = null,
     alive: bool = true,
     sleeve_id: ?[]const u8 = null,
     node_id: ?[]const u8 = null,
@@ -1278,6 +1312,8 @@ pub const StartPreviewRequest = struct {
     port: ?u32 = null,
     https: bool = false,
     coop: bool = false,
+    app: bool = false,
+    csp: ?[]const u8 = null,
     sleeve_id: ?[]const u8 = null,
     note: []const u8 = "",
 };
@@ -1288,9 +1324,54 @@ pub const RegisterPreviewRequest = struct {
     host: ?[]const u8 = null,
     port: ?u32 = null,
     https: bool = false,
+    app: bool = false,
+    csp: ?[]const u8 = null,
     sleeve_id: ?[]const u8 = null,
     node_id: ?[]const u8 = null,
     note: []const u8 = "",
+};
+
+pub const ExtensionInfo = struct {
+    name: []const u8,
+    version: []const u8,
+    description: []const u8 = "",
+    sha256: []const u8,
+    timeout_ms: u64,
+    memory_max_bytes: u64,
+    allow_sleeves: bool = false,
+    ui_dir: ?[]const u8 = null,
+    preview_name: ?[]const u8 = null,
+    installed_at_ms: TimeMs,
+    installed_by: []const u8 = "owner",
+};
+
+pub const ExtensionList = struct {
+    extensions: []const ExtensionInfo = &.{},
+};
+
+pub const InstallExtensionRequest = struct {
+    name: []const u8,
+    source_dir: []const u8,
+    start_ui: bool = true,
+};
+
+pub const ExtensionRef = struct {
+    name: []const u8,
+};
+
+pub const RunExtensionRequest = struct {
+    name: []const u8,
+    input: ?JsonValue = null,
+};
+
+pub const RunExtensionResult = struct {
+    ok: bool,
+    exit_code: i32 = 0,
+    timed_out: bool = false,
+    duration_ms: u64 = 0,
+    output: ?JsonValue = null,
+    raw_stdout: []const u8 = "",
+    stderr: []const u8 = "",
 };
 
 pub const PreviewRef = struct {
@@ -1620,6 +1701,7 @@ pub const SpawnSleeveRequest = struct {
     budget: ?u64 = null,
     until_done: ?u64 = null,
     task_size: ?TaskSize = null,
+    extra_args: []const []const u8 = &.{},
 };
 
 pub const StartSleeveRequest = struct {
@@ -1629,6 +1711,7 @@ pub const StartSleeveRequest = struct {
     provider: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     until_done: ?u64 = null,
+    extra_args: []const []const u8 = &.{},
 };
 
 pub const Transcript = struct {
@@ -1946,11 +2029,12 @@ pub const methods = [_]MethodSpec{
     .{ .name = "ListSleeves", .dart_name = "listSleeves", .scope = .sleeve, .Req = Empty, .Resp = SleeveList, .default_empty = true },
     .{ .name = "ListModels", .dart_name = "listModels", .scope = .sleeve, .Req = ModelCatalogRequest, .Resp = ModelCatalog, .default_empty = true },
     .{ .name = "GetInbox", .dart_name = "getInbox", .scope = .sleeve, .Req = InboxRequest, .Resp = Inbox },
-    .{ .name = "DropQueued", .dart_name = "dropQueued", .scope = .sleeve, .Req = SleeveRef, .Resp = Empty },
+    .{ .name = "DropQueued", .dart_name = "dropQueued", .scope = .sleeve, .Req = SleeveRef, .Resp = DroppedMessages },
+    .{ .name = "SetInboxPolicy", .dart_name = "setInboxPolicy", .scope = .sleeve, .Req = SetInboxPolicyRequest, .Resp = Sleeve },
     .{ .name = "GetTranscript", .dart_name = "getTranscript", .scope = .sleeve, .Req = GetTranscriptRequest, .Resp = Transcript },
     .{ .name = "SpawnSleeve", .dart_name = "spawnSleeve", .scope = .sleeve, .Req = SpawnSleeveRequest, .Resp = Sleeve },
     .{ .name = "SendMessage", .dart_name = "sendMessage", .scope = .sleeve, .Req = SendMessageRequest, .Resp = Sent },
-    .{ .name = "Interrupt", .dart_name = "interrupt", .scope = .sleeve, .Req = SleeveRef, .Resp = Empty },
+    .{ .name = "Interrupt", .dart_name = "interrupt", .scope = .sleeve, .Req = InterruptRequest, .Resp = InterruptResult },
     .{ .name = "StopSleeve", .dart_name = "stopSleeve", .scope = .sleeve, .Req = SleeveRef, .Resp = Accepted, .doc = "Stops the sleeve and, for a root, every child in the same step." },
     .{ .name = "RemoveSleeve", .dart_name = "removeSleeve", .scope = .sleeve, .Req = SleeveRef, .Resp = Accepted, .doc = "Needs the owner's approval when Envoy asks during a turn an agent message started (D9)." },
     .{ .name = "StartSleeve", .dart_name = "startSleeve", .scope = .sleeve, .Req = StartSleeveRequest, .Resp = Accepted },
@@ -2006,6 +2090,10 @@ pub const methods = [_]MethodSpec{
     .{ .name = "GetSleeveDiff", .dart_name = "getSleeveDiff", .scope = .sleeve, .Req = SleeveDiffRequest, .Resp = SleeveDiff },
     .{ .name = "HubPrune", .dart_name = "hubPrune", .scope = .owner, .Req = HubPruneRequest, .Resp = HubPruneResult, .default_empty = true },
     .{ .name = "PushNodeFile", .dart_name = "pushNodeFile", .scope = .sleeve, .Req = PushNodeFileRequest, .Resp = PushNodeFileResult },
+    .{ .name = "ListExtensions", .dart_name = "listExtensions", .scope = .sleeve, .Req = Empty, .Resp = ExtensionList, .default_empty = true },
+    .{ .name = "InstallExtension", .dart_name = "installExtension", .scope = .envoy_only, .Req = InstallExtensionRequest, .Resp = ExtensionInfo },
+    .{ .name = "RemoveExtension", .dart_name = "removeExtension", .scope = .envoy_only, .Req = ExtensionRef, .Resp = Empty },
+    .{ .name = "RunExtension", .dart_name = "runExtension", .scope = .sleeve, .Req = RunExtensionRequest, .Resp = RunExtensionResult },
 };
 
 pub const wire_enums = .{
@@ -2023,6 +2111,7 @@ pub const wire_enums = .{
     HarnessUpdateState,
     HistoryMode,
     HistoryRole,
+    InboxMode,
     JobState,
     LeaseMode,
     LeaseState,
@@ -2074,6 +2163,7 @@ pub const wire_records = .{
     Disk,
     DoctorHarness,
     DoctorReport,
+    DroppedMessages,
     Empty,
     Enrollment,
     EntryApprovalDecision,
@@ -2099,6 +2189,9 @@ pub const wire_records = .{
     EnvoyWaitRequest,
     ErrorBody,
     EventList,
+    ExtensionInfo,
+    ExtensionList,
+    ExtensionRef,
     FileDelta,
     GetDoctorRequest,
     GetJobArtifactRequest,
@@ -2141,6 +2234,9 @@ pub const wire_records = .{
     Inbox,
     InboxRequest,
     Incarnation,
+    InstallExtensionRequest,
+    InterruptRequest,
+    InterruptResult,
     Inventory,
     Job,
     JobArtifact,
@@ -2195,11 +2291,14 @@ pub const wire_records = .{
     RenamedNode,
     RenewLeaseRequest,
     ResleeveRequest,
+    RunExtensionRequest,
+    RunExtensionResult,
     RunJobRequest,
     Sample,
     SearchHistoryRequest,
     SendMessageRequest,
     Sent,
+    SetInboxPolicyRequest,
     SetNodeJobsRequest,
     Sleeve,
     SleeveDiff,

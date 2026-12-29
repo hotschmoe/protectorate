@@ -54,12 +54,14 @@ An agent that runs as the hub's user without the token is the owner, so always g
 
 ```
 sleeve list | sleeve show <sleeve> | sleeve inbox [<sleeve>] [--drop]
+sleeve inbox-mode <sleeve> <open|replies>
 sleeve spawn <name> (--path DIR | --new-path DIR | --parent SLEEVE [--readonly | --worktree])
       [--harness H] [--provider P] [--model M] [--effort E] [--resleeve-to H,H] [--budget N]
-      [--message TEXT | --message-file FILE] [--until-done N]
+      [--message TEXT | --message-file FILE] [--until-done N] [--pi-tools SPEC]... [--pi-skill PATH]...
 sleeve send <sleeve> <text...> [--steer | --supersede] [--until-done N] [--message-file FILE]
-sleeve interrupt|stop|rm|takeover|attach <sleeve>
-sleeve start <sleeve> [--harness H] [--provider P] [--model M] [--effort E] [--until-done N]
+sleeve interrupt <sleeve> [--withdraw]
+sleeve stop|rm|takeover|attach <sleeve>
+sleeve start <sleeve> [--harness H] [--provider P] [--model M] [--effort E] [--until-done N] [--pi-tools SPEC]... [--pi-skill PATH]...
 sleeve resleeve <sleeve> --harness H [--provider P] [--model M] [--effort E]
 sleeve transcript <sleeve> [--from SEQ] [--limit N]
 sleeve wait <sleeve>... [--all | --any] [--until idle|done|blocked|parked|ended|report] [--after-seq N] [--timeout SECS]
@@ -92,9 +94,18 @@ A sleeve is named by its id or its name.
   hub queues the fixed message "Continue until done, or report status blocked/done.", at most N
   times. Stop, a budget limit and a declared `done` end it; the hub does not yet read a `STATUS:` line
   from the final message.
-- **inbox** shows the messages queued for a sleeve (Envoy by default); `--drop` empties that queue.
-- **interrupt** stops the current turn; **stop** ends the incarnation; **rm** removes the sleeve
-  (and, for a worktree sleeve, its worktree).
+- **inbox** shows the messages queued for a sleeve (Envoy by default); `--drop` empties that queue and
+  returns the dropped messages (`{"messages":[...]}`).
+- **inbox-mode** sets a sleeve's inter-sleeve delivery policy (`open` or `replies`). Sleeves default
+  to `open`, which accepts unsolicited mail and records a 1-shot reply grant back to the sender.
+  In `replies` mode, mail is accepted only when a 1-shot reply grant from that sender exists,
+  consuming the grant and issuing a reciprocal grant.
+- **interrupt** stops the current turn; `--withdraw` also removes queued owner prompts (leaving
+  mail and agent mail in original order) and returns the withdrawn messages (`{"withdrawn":[...]}`).
+  **stop** ends the incarnation; **rm** removes the sleeve (and, for a worktree sleeve, its worktree).
+- **--pi-tools / --pi-skill** (repeatable on `spawn` and `start`) append allowlisted `--tools <spec>`
+  and `--skill <path>` pairs for Pi sleeves. Other flags (such as `--session`, `--mode`, `--eval`)
+  and NUL/CR/LF values are rejected by `drivers/pi.zig` `validate_extra_args`.
 - **start** starts a stopped or parked sleeve, optionally on another harness. **resleeve** moves a
   sleeve to another harness and writes a handoff brief to `<home>/briefs/<sleeve>.md`.
 - **takeover** stops the managed incarnation and writes the same handoff brief, so the owner can
@@ -255,14 +266,46 @@ Hub events: sleeve, job, node, approval, guardrail, harness and update news. The
 
 ```
 preview list
-preview start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--sleeve S] [--note T]
-preview register <name> (--url URL | --port N [--host H] [--https]) [--node N] [--sleeve S] [--note T]
+preview start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--app] [--csp POLICY] [--sleeve S] [--note T]
+preview register <name> (--url URL | --port N [--host H] [--https]) [--app] [--node N] [--sleeve S] [--note T]
 preview check [name]
 preview stop <name|id>
 ```
 
 `preview check` probes managed/registered previews (or a single named preview) over HTTP and reports
-alive state, HTTP status code, latency in ms, and any error.
+alive state, HTTP status code, latency in ms, and any error. Passing `--app` enables managed Preview
+UI App mode for separate-origin iframe embedding, emitting `Content-Security-Policy` (customizable
+with `--csp POLICY` on static and `--https` proxy previews only; rejected on plain command and
+external registered previews), `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+Pi RPC sleeves target Pi `>= 0.80.4` (`agent_settled` after `agent_end` with `willRetry`).
+
+## Extensions
+
+```
+ext list
+ext install <name> --dir DIR [--no-ui]
+ext rm <name>
+ext run <name> [--input JSON | --input-file PATH]
+```
+
+Dynamic extensions live under `<home>/extensions/<name>/` and are described by a strict
+`manifest.json` (max 16 KiB, unknown fields rejected):
+
+- `name` (required): 1..64 bytes, `[a-z0-9][a-z0-9_-]*`
+- `version` (required): 1..64 bytes, no control characters
+- `description` (optional): at most 512 bytes
+- `entry` (required): 1..32 argv strings; `entry[0]` must be a clean relative path
+- `timeout_ms` (optional, default `15000`): `100..60000`
+- `memory_max_bytes` (optional, default `256 MiB`): `16 MiB..1 GiB`
+- `allow_sleeves` (optional, default `false`)
+- `ui_dir` (optional): clean relative path to static UI assets; unless `--no-ui` is given, install
+  auto-starts a managed `--app` preview named `ext-<name>` (and `ext rm` stops it).
+
+Install and remove are `envoy_only` (owner/Envoy scope; D9 owner-approved in vendor-agent turns).
+On install, the hub records a deterministic length-prefixed SHA-256 digest across all extension
+files; before every `ext run`, the hub re-verifies the digest and returns HTTP 409 Conflict if any
+file was modified. Extension runs execute in the sandbox without `PROTECTORATE_TOKEN` and with
+credential paths (including `<home>/auth.json`) masked when bubblewrap is active.
 
 ## Doctor
 

@@ -78,9 +78,11 @@ pub const HubHome = struct {
     cache_path: []const u8,
     guides_path: []const u8,
     previews_path: []const u8,
+    extensions_path: []const u8,
     run_path: []const u8,
     auth_path: []const u8,
     jobs_meta_path: []const u8,
+    inbox_policy_path: []const u8,
 
     mu: std.Io.Mutex = .init,
     hub_keypair: noise.KeyPair,
@@ -136,12 +138,16 @@ pub const HubHome = struct {
         errdefer gpa.free(guides_path);
         const previews_path = try std.fs.path.join(gpa, &.{ root_path, "previews" });
         errdefer gpa.free(previews_path);
+        const extensions_path = try std.fs.path.join(gpa, &.{ root_path, "extensions" });
+        errdefer gpa.free(extensions_path);
         const run_path = try std.fs.path.join(gpa, &.{ root_path, "run" });
         errdefer gpa.free(run_path);
         const auth_path = try std.fs.path.join(gpa, &.{ root_path, "auth.json" });
         errdefer gpa.free(auth_path);
         const jobs_meta_path = try std.fs.path.join(gpa, &.{ root_path, "jobs-meta.json" });
         errdefer gpa.free(jobs_meta_path);
+        const inbox_policy_path = try std.fs.path.join(gpa, &.{ root_path, "inbox-policy.json" });
+        errdefer gpa.free(inbox_policy_path);
 
         for ([_][]const u8{
             "journal",
@@ -153,6 +159,7 @@ pub const HubHome = struct {
             "clients",
             "guides",
             "previews",
+            "extensions",
             "run",
             "cache/zig",
             "cache/cargo",
@@ -182,9 +189,11 @@ pub const HubHome = struct {
             .cache_path = cache_path,
             .guides_path = guides_path,
             .previews_path = previews_path,
+            .extensions_path = extensions_path,
             .run_path = run_path,
             .auth_path = auth_path,
             .jobs_meta_path = jobs_meta_path,
+            .inbox_policy_path = inbox_policy_path,
             .hub_keypair = undefined,
             .owner_token = "",
             .envoy_token = "",
@@ -208,9 +217,11 @@ pub const HubHome = struct {
         self.gpa.free(self.cache_path);
         self.gpa.free(self.guides_path);
         self.gpa.free(self.previews_path);
+        self.gpa.free(self.extensions_path);
         self.gpa.free(self.run_path);
         self.gpa.free(self.auth_path);
         self.gpa.free(self.jobs_meta_path);
+        self.gpa.free(self.inbox_policy_path);
         self.gpa.free(self.owner_token);
         self.gpa.free(self.envoy_token);
         self.gpa.free(self.hub_secret_hex);

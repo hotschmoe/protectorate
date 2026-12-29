@@ -114,10 +114,14 @@ pub const Client = struct {
     }
 
     fn timeout_secs_for(method: []const u8) i64 {
+        if (std.mem.eql(u8, method, "InstallExtension") or std.mem.eql(u8, method, "RemoveExtension")) {
+            return 330;
+        }
         const long_methods = [_][]const u8{
             "Wait",
             "EnvoyWait",
             "RunJob",
+            "RunExtension",
             "SpawnSleeve",
             "UpdateHub",
             "UpdateNodes",

@@ -71,6 +71,7 @@ class FakeHub implements HubClient {
   final List<Json> _discovered = [];
   int _previewSeq = 1;
   final Map<String, List<Json>> _tx = {};
+  final Map<String, List<_FakeQueued>> _queues = {};
 
   final List<_Step> _steps = [];
   final List<_Stream> _streams = [];
@@ -133,6 +134,46 @@ class FakeHub implements HubClient {
 
   // ---- actions -------------------------------------------------------------------------------
 
+  void _syncQueued(String sleeveId) {
+    final idx = _sleeves.indexWhere((s) => s['id'] == sleeveId);
+    if (idx >= 0) {
+      _sleeves[idx]['queued'] = _queues[sleeveId]?.length ?? 0;
+      _dirty = true;
+    }
+  }
+
+  void _enqueue(String sleeveId, String sender, String text, {required bool isPrompt}) {
+    _queues.putIfAbsent(sleeveId, () => []).add(_FakeQueued(
+      sender: sender,
+      queuedAtMs: _now,
+      text: text,
+      isPrompt: isPrompt,
+    ));
+    _syncQueued(sleeveId);
+  }
+
+  List<QueuedMessage> _withdrawPrompts(String sleeveId) {
+    final q = _queues[sleeveId];
+    if (q == null || q.isEmpty) return const <QueuedMessage>[];
+    final withdrawn = <QueuedMessage>[];
+    final kept = <_FakeQueued>[];
+    for (final item in q) {
+      if (item.isPrompt) {
+        withdrawn.add(item.toQueuedMessage());
+      } else {
+        kept.add(item);
+      }
+    }
+    if (withdrawn.isEmpty) return const <QueuedMessage>[];
+    if (kept.isEmpty) {
+      _queues.remove(sleeveId);
+    } else {
+      _queues[sleeveId] = kept;
+    }
+    _syncQueued(sleeveId);
+    return withdrawn;
+  }
+
   @override
   Future<void> send(
     String sleeveId,
@@ -145,12 +186,19 @@ class FakeHub implements HubClient {
     if (life != 'running') {
       throw StateError('${s['name']} is ${(life as String).toUpperCase()}; message not sent');
     }
+    final act = _activity(sleeveId);
+    final busy = act == 'working' || act == 'blocked' || act == 'delivering' || act == 'compacting';
     if (supersede) {
+      _queues.remove(sleeveId);
+      _syncQueued(sleeveId);
       _cancelTurn(sleeveId);
       for (final call in _openCalls(sleeveId)) {
         _finishTool(sleeveId, call, '(superseded)', status: 'cancelled');
       }
       _notice(sleeveId, 'superseded by owner', level: 'warn');
+    } else if (busy && delivery == Delivery.queue) {
+      _enqueue(sleeveId, 'owner', text, isPrompt: true);
+      return;
     }
     final rid = _user(sleeveId, 'owner', text, steer: delivery == Delivery.steer);
     if (s['role'] == 'envoy') {
@@ -234,10 +282,12 @@ class FakeHub implements HubClient {
   }
 
   @override
-  Future<void> interrupt(String sleeveId) async {
+  Future<List<QueuedMessage>> interrupt(String sleeveId, {bool withdrawQueued = false}) async {
     final s = _sleeve(sleeveId);
+    final withdrawn = withdrawQueued ? _withdrawPrompts(sleeveId) : const <QueuedMessage>[];
     final act = _activity(sleeveId);
     if (act == null || !['working', 'blocked', 'delivering', 'compacting'].contains(act)) {
+      if (withdrawQueued) return withdrawn;
       throw StateError('${s['name']} is not mid-turn');
     }
     _cancelTurn(sleeveId);
@@ -251,6 +301,16 @@ class FakeHub implements HubClient {
       _setActivity(sleeveId, 'idle');
       _event('sleeve', s['name'] as String, 'interrupted by owner');
     });
+    return withdrawn;
+  }
+
+  @override
+  Future<List<QueuedMessage>> dropQueued(String sleeveId) async {
+    _sleeve(sleeveId);
+    final q = _queues.remove(sleeveId);
+    if (q == null || q.isEmpty) return const <QueuedMessage>[];
+    _syncQueued(sleeveId);
+    return [for (final item in q) item.toQueuedMessage()];
   }
 
   @override
@@ -290,6 +350,7 @@ class FakeHub implements HubClient {
     }
     _sleeves.removeWhere((x) => x['id'] == sleeveId);
     _tx.remove(sleeveId);
+    _queues.remove(sleeveId);
     _dirty = false;
     _state = HubState.fromJson(_snapshot());
     _states.add(_state);
@@ -414,6 +475,25 @@ class FakeHub implements HubClient {
   }
 
   @override
+  Future<PreviewHealthList> checkPreviews({String? name}) async {
+    final checks = <PreviewHealth>[];
+    for (final raw in _previews) {
+      final p = Preview.fromJson(raw);
+      if (name != null && name.isNotEmpty && p.name != name) continue;
+      checks.add(PreviewHealth(
+        name: p.name,
+        url: p.url,
+        kind: p.kind,
+        alive: p.alive,
+        httpStatus: p.alive ? 200 : null,
+        latencyMs: p.alive ? 4 : 0,
+        err: p.alive ? null : 'unreachable',
+      ));
+    }
+    return PreviewHealthList(checks: checks);
+  }
+
+  @override
   Future<Preview> startPreview(StartPreviewRequest req) async {
     final port = req.port ?? (8100 + _previewSeq);
     final id = 'prv-fake-${_previewSeq++}';
@@ -427,6 +507,8 @@ class FakeHub implements HubClient {
       'port': port,
       'https': req.https,
       'coop': req.coop,
+      'app': req.app,
+      'csp': ?req.csp,
       'alive': true,
       'sleeve_id': ?req.sleeveId,
       'dir': ?req.dir,
@@ -455,6 +537,8 @@ class FakeHub implements HubClient {
       'port': port,
       'https': req.https || url.startsWith('https://'),
       'coop': false,
+      'app': req.app,
+      'csp': ?req.csp,
       'alive': true,
       'sleeve_id': ?req.sleeveId,
       'node_id': ?req.nodeId,
@@ -1522,4 +1606,24 @@ class _Stream {
   final List<String> words;
   final void Function()? then;
   int i = 0;
+}
+
+class _FakeQueued {
+  _FakeQueued({
+    required this.sender,
+    required this.queuedAtMs,
+    required this.text,
+    required this.isPrompt,
+  });
+
+  final String sender;
+  final int queuedAtMs;
+  final String text;
+  final bool isPrompt;
+
+  QueuedMessage toQueuedMessage() => QueuedMessage(
+    sender: sender,
+    queuedAt: DateTime.fromMillisecondsSinceEpoch(queuedAtMs),
+    text: text,
+  );
 }

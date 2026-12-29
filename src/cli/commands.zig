@@ -218,6 +218,9 @@ pub fn dispatch_cli(init: std.process.Init, arena: std.mem.Allocator) !Action {
     if (std.mem.eql(u8, sub, "preview")) {
         return .{ .exit = try cmd_preview(arena, init.io, &cl, pos.items[1..], json_out) };
     }
+    if (std.mem.eql(u8, sub, "ext")) {
+        return .{ .exit = try cmd_ext(arena, init.io, &cl, pos.items[1..], json_out) };
+    }
     if (std.mem.eql(u8, sub, "quota")) {
         return .{ .exit = try call_and_render(arena, init.io, &cl, "ListQuotas", "{}", json_out, render.print_quota_list) };
     }
@@ -474,14 +477,42 @@ fn cmd_sleeve(
         const sid = target orelse "envoy";
         if (drop) {
             const req = try schema.encode_alloc(arena, schema.SleeveRef{ .sleeve_id = sid });
-            return call_and_print(arena, init.io, cl, "DropQueued", req);
+            return call_and_render(arena, init.io, cl, "DropQueued", req, json_out, render.print_dropped_messages);
         }
         const req = try schema.encode_alloc(arena, schema.InboxRequest{ .sleeve_id = sid });
         return call_and_render(arena, init.io, cl, "GetInbox", req, json_out, render.print_inbox);
     }
+    if (std.mem.eql(u8, act, "inbox-mode") and rest.len >= 3) {
+        if (rest.len > 3 and reject_unknown_flags(init.io, rest[3..]) != 0) return 2;
+        const mode: schema.InboxMode = if (std.mem.eql(u8, rest[2], "open"))
+            .open
+        else if (std.mem.eql(u8, rest[2], "replies"))
+            .replies
+        else {
+            print_err(init.io, "invalid inbox mode '{s}' (use open|replies)\n", .{rest[2]});
+            return 2;
+        };
+        const req = try schema.encode_alloc(arena, schema.SetInboxPolicyRequest{
+            .sleeve_id = rest[1],
+            .mode = mode,
+        });
+        return call_and_render(arena, init.io, cl, "SetInboxPolicy", req, json_out, render.print_sleeve_single);
+    }
     if (std.mem.eql(u8, act, "interrupt") and rest.len >= 2) {
-        const req = try schema.encode_alloc(arena, schema.SleeveRef{ .sleeve_id = rest[1] });
-        return call_and_print(arena, init.io, cl, "Interrupt", req);
+        var withdraw = false;
+        for (rest[2..]) |a| {
+            if (std.mem.eql(u8, a, "--withdraw")) {
+                withdraw = true;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(init.io, "unknown flag: {s}\n", .{a});
+                return 2;
+            }
+        }
+        const req = try schema.encode_alloc(arena, schema.InterruptRequest{
+            .sleeve_id = rest[1],
+            .withdraw_queued = withdraw,
+        });
+        return call_and_render(arena, init.io, cl, "Interrupt", req, json_out, render.print_interrupt_result);
     }
     if (std.mem.eql(u8, act, "stop") and rest.len >= 2) {
         const req = try schema.encode_alloc(arena, schema.SleeveRef{ .sleeve_id = rest[1] });
@@ -589,6 +620,7 @@ fn cmd_sleeve_spawn(
 ) !u8 {
     var req = schema.SpawnSleeveRequest{ .name = rest[0], .harness = .claude };
     var resleeve_list: std.ArrayList(schema.Harness) = .empty;
+    var extra_args: std.ArrayList([]const u8) = .empty;
     var idx: usize = 1;
     while (idx < rest.len) : (idx += 1) {
         const a = rest[idx];
@@ -646,12 +678,19 @@ fn cmd_sleeve_spawn(
         } else if (std.mem.eql(u8, a, "--until-done")) {
             const v = require_flag_val(io, rest, &idx, a) orelse return 2;
             req.until_done = parse_u64_flag(io, a, v) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--pi-tools")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            try extra_args.appendSlice(arena, &.{ "--tools", v });
+        } else if (std.mem.eql(u8, a, "--pi-skill")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            try extra_args.appendSlice(arena, &.{ "--skill", v });
         } else if (std.mem.startsWith(u8, a, "--")) {
             print_err(io, "unknown flag: {s}\n", .{a});
             return 2;
         }
     }
     req.resleeve_to = resleeve_list.items;
+    req.extra_args = extra_args.items;
     const body = try schema.encode_alloc(arena, req);
     if (json_out) return call_and_print(arena, io, cl, "SpawnSleeve", body);
     const res = cl.call_raw(arena, "SpawnSleeve", body) catch |err| {
@@ -728,6 +767,7 @@ fn cmd_sleeve_start(
     rest: []const []const u8,
 ) !u8 {
     var req = schema.StartSleeveRequest{ .sleeve_id = rest[0] };
+    var extra_args: std.ArrayList([]const u8) = .empty;
     var idx: usize = 1;
     while (idx < rest.len) : (idx += 1) {
         const a = rest[idx];
@@ -748,11 +788,18 @@ fn cmd_sleeve_start(
         } else if (std.mem.eql(u8, a, "--until-done")) {
             const v = require_flag_val(io, rest, &idx, a) orelse return 2;
             req.until_done = parse_u64_flag(io, a, v) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--pi-tools")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            try extra_args.appendSlice(arena, &.{ "--tools", v });
+        } else if (std.mem.eql(u8, a, "--pi-skill")) {
+            const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+            try extra_args.appendSlice(arena, &.{ "--skill", v });
         } else if (std.mem.startsWith(u8, a, "--")) {
             print_err(io, "unknown flag: {s}\n", .{a});
             return 2;
         }
     }
+    req.extra_args = extra_args.items;
     const body = try schema.encode_alloc(arena, req);
     return call_and_print(arena, io, cl, "StartSleeve", body);
 }
@@ -2202,6 +2249,8 @@ fn cmd_preview(
         var port: ?u32 = null;
         var https = false;
         var coop = false;
+        var app = false;
+        var csp: ?[]const u8 = null;
         var sleeve_id: ?[]const u8 = null;
         var note: []const u8 = "";
         var argv: std.ArrayList([]const u8) = .empty;
@@ -2223,6 +2272,10 @@ fn cmd_preview(
                 https = true;
             } else if (std.mem.eql(u8, a, "--coop")) {
                 coop = true;
+            } else if (std.mem.eql(u8, a, "--app")) {
+                app = true;
+            } else if (std.mem.eql(u8, a, "--csp")) {
+                csp = require_flag_val(io, rest, &i, a) orelse return 2;
             } else if (std.mem.eql(u8, a, "--sleeve")) {
                 sleeve_id = require_flag_val(io, rest, &i, a) orelse return 2;
             } else if (std.mem.eql(u8, a, "--note")) {
@@ -2251,6 +2304,8 @@ fn cmd_preview(
             .port = port,
             .https = https,
             .coop = coop,
+            .app = app,
+            .csp = csp,
             .sleeve_id = sleeve_id,
             .note = note,
         });
@@ -2262,6 +2317,8 @@ fn cmd_preview(
         var host: ?[]const u8 = null;
         var port: ?u32 = null;
         var https = false;
+        var app = false;
+        var csp: ?[]const u8 = null;
         var sleeve_id: ?[]const u8 = null;
         var node_id: ?[]const u8 = null;
         var note: []const u8 = "";
@@ -2279,6 +2336,10 @@ fn cmd_preview(
                 port = parse_u32_flag(io, a, v) orelse return 2;
             } else if (std.mem.eql(u8, a, "--https")) {
                 https = true;
+            } else if (std.mem.eql(u8, a, "--app")) {
+                app = true;
+            } else if (std.mem.eql(u8, a, "--csp")) {
+                csp = require_flag_val(io, rest, &i, a) orelse return 2;
             } else if (std.mem.eql(u8, a, "--sleeve")) {
                 sleeve_id = require_flag_val(io, rest, &i, a) orelse return 2;
             } else if (std.mem.eql(u8, a, "--node")) {
@@ -2296,6 +2357,8 @@ fn cmd_preview(
             .host = host,
             .port = port,
             .https = https,
+            .app = app,
+            .csp = csp,
             .sleeve_id = sleeve_id,
             .node_id = node_id,
             .note = note,
@@ -2323,7 +2386,125 @@ fn cmd_preview(
         const body = try schema.encode_alloc(arena, schema.CheckPreviewsRequest{ .name = name });
         return try call_and_render(arena, io, cl, "CheckPreviews", body, json_out, render.print_preview_health);
     }
-    try render.print_out(io, "usage: protectorate preview (list | start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--sleeve S] [--note T] | register <name> (--url URL | --port N [--host H] [--https]) [--node N] [--sleeve S] [--note T] | check [name] | stop <name|id>)\n", .{});
+    try render.print_out(io, "usage: protectorate preview (list | start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--app] [--csp POLICY] [--sleeve S] [--note T] | register <name> (--url URL | --port N [--host H] [--https]) [--app] [--csp POLICY] [--node N] [--sleeve S] [--note T] | check [name] | stop <name|id>)\n", .{});
+    return 2;
+}
+
+fn cmd_ext(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cl: *const client.Client,
+    rest: []const []const u8,
+    json_out: bool,
+) !u8 {
+    if (rest.len == 0 or std.mem.eql(u8, rest[0], "list") or std.mem.eql(u8, rest[0], "ls")) {
+        if (rest.len > 1 and reject_unknown_flags(io, rest[1..]) != 0) return 2;
+        return try call_and_render(arena, io, cl, "ListExtensions", "{}", json_out, render.print_extension_list);
+    }
+    const verb = rest[0];
+    if (std.mem.eql(u8, verb, "install") and rest.len >= 2) {
+        const name = rest[1];
+        var dir: ?[]const u8 = null;
+        var no_ui = false;
+        var i: usize = 2;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--dir")) {
+                dir = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--no-ui")) {
+                no_ui = true;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
+            } else {
+                print_err(io, "unexpected argument: {s}\n", .{a});
+                return 2;
+            }
+        }
+        var source_dir = dir orelse {
+            print_err(io, "--dir is required\n", .{});
+            return 2;
+        };
+        if (!std.fs.path.isAbsolute(source_dir)) {
+            source_dir = std.Io.Dir.cwd().realPathFileAlloc(io, source_dir, arena) catch source_dir;
+        }
+        const body = try schema.encode_alloc(arena, schema.InstallExtensionRequest{
+            .name = name,
+            .source_dir = source_dir,
+            .start_ui = !no_ui,
+        });
+        return try call_and_render(arena, io, cl, "InstallExtension", body, json_out, render.print_extension_info);
+    }
+    if (std.mem.eql(u8, verb, "rm") and rest.len >= 2) {
+        if (rest.len > 2 and reject_unknown_flags(io, rest[2..]) != 0) return 2;
+        const body = try schema.encode_alloc(arena, schema.ExtensionRef{ .name = rest[1] });
+        return try call_and_render(arena, io, cl, "RemoveExtension", body, json_out, render.print_ok);
+    }
+    if (std.mem.eql(u8, verb, "run") and rest.len >= 2) {
+        const name = rest[1];
+        var input_inline: ?[]const u8 = null;
+        var input_file: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--input")) {
+                input_inline = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--input-file")) {
+                input_file = require_flag_val(io, rest, &i, a) orelse return 2;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
+            } else {
+                print_err(io, "unexpected argument: {s}\n", .{a});
+                return 2;
+            }
+        }
+        if (input_inline != null and input_file != null) {
+            print_err(io, "--input and --input-file are mutually exclusive\n", .{});
+            return 2;
+        }
+        const raw_json = if (input_file) |fp|
+            try read_message_file(arena, io, fp)
+        else
+            input_inline orelse "{}";
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{}) catch |err| {
+            print_err(io, "invalid JSON input: {s}\n", .{@errorName(err)});
+            return 2;
+        };
+        const body = try schema.encode_alloc(arena, schema.RunExtensionRequest{
+            .name = name,
+            .input = .{ .val = parsed },
+        });
+        const res = cl.call_raw(arena, "RunExtension", body) catch |err| {
+            try render.print_out(io, "error: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        if (res.status >= 300) {
+            if (json_out) {
+                try render.print_out(io, "{s}\n", .{res.body});
+            } else {
+                try render.print_error_or_raw(arena, io, res.status, res.body, false);
+            }
+            return 1;
+        }
+        const rr = schema.decode_arena(schema.RunExtensionResult, arena, res.body) catch {
+            try render.print_out(io, "{s}\n", .{res.body});
+            return 1;
+        };
+        if (json_out) {
+            try render.print_out(io, "{s}\n", .{res.body});
+            return if (rr.ok) 0 else 1;
+        }
+        render.print_extension_run(arena, io, res.body) catch {
+            try render.print_out(io, "{s}\n", .{res.body});
+        };
+        return if (rr.ok) 0 else 1;
+    }
+    try render.print_out(io, "usage: protectorate ext (list | install <name> --dir <dir> [--no-ui] | rm <name> | run <name> [--input <json> | --input-file <path>])\n", .{});
     return 2;
 }
 
@@ -2338,9 +2519,10 @@ fn print_usage(io: std.Io) !void {
         \\  protectorate [--json] hub (info | state | prune [--dry-run] [--no-compact] | update [--check|--rollback] [--channel stable|dev] [--version <v>] | probation [--retry-rollback])
         \\  protectorate [--json] harness (update [<program>...] | login <claude|codex|grok|pi|agy> [-- <args...>])
         \\  protectorate [--json] sleeve (list | models [harness] | show <id> | spawn <name> [--harness <h|auto>] [opts] | send <id> <text> | inbox [<id>] [--drop] |
-        \\                                interrupt <id> | stop <id> | rm <id> | start <id> [opts] | resleeve <id> --harness <h> [opts] |
-        \\                                takeover <id> | attach <id> | transcript <id> [opts] | wait <id>... [opts] | push <id> [opts] | diff <id> [--stat] [--base <ref>])
-        \\                    spawn and resleeve selection: [--model <id>] [--provider <provider>] [--effort <level>]
+        \\                                inbox-mode <id> <open|replies> | interrupt <id> [--withdraw] | stop <id> | rm <id> | start <id> [opts] |
+        \\                                resleeve <id> --harness <h> [opts] | takeover <id> | attach <id> | transcript <id> [opts] | wait <id>... [opts] | push <id> [opts] | diff <id> [--stat] [--base <ref>])
+        \\                    spawn/start/resleeve selection: [--model <id>] [--provider <provider>] [--effort <level>]
+        \\                    spawn/start Pi options: [--pi-tools <spec>]... [--pi-skill <path>]...
         \\  protectorate [--json] mail <id> <text> [--message-file <path>] (alias for sleeve send)
         \\  protectorate [--json] node (list | show <n> | set <n> --jobs any|owner|none [--note <txt>] | join-token |
         \\                              add <reg> | approve <id> [--name <n>] [--fingerprint <fp>] | rename <n> <new> | rm <n> |
@@ -2352,7 +2534,8 @@ fn print_usage(io: std.Io) !void {
         \\  protectorate [--json] envoy (send <text> [--as <name>] | wait [<rid>] [--timeout <s>] | read [opts] | token)
         \\  protectorate [--json] history (search <query> [opts] | read (--doc <id> | <session>) [opts])
         \\  protectorate [--json] device (list | add <name> | pair <code> | revoke <id>)
-        \\  protectorate [--json] preview (list | start <name> (--dir <dir> | -- <argv...>) [--port <n>] [--https] [--coop] | register <name> (--url <u...> | --port <n>) | check [name] | stop <name>)
+        \\  protectorate [--json] preview (list | start <name> (--dir <dir> | -- <argv...>) [--port <n>] [--https] [--coop] [--app] [--csp <policy>] | register <name> (--url <u> | --port <n>) [--app] [--csp <policy>] | check [name] | stop <name>)
+        \\  protectorate [--json] ext (list | install <name> --dir <dir> [--no-ui] | rm <name> | run <name> [--input <json> | --input-file <path>])
         \\  protectorate rpc <Method> [<json>]
         \\  protectorate [--envoy] [--token-file <path>] [--as <name>] mcp
         \\
