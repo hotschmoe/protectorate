@@ -8,9 +8,13 @@ const hub_http = @import("hub/http_server.zig");
 const child_process = @import("child_process.zig");
 
 var sig_stop: std.atomic.Value(bool) = .init(false);
+var active_stopping: std.atomic.Value(?*std.atomic.Value(bool)) = .init(null);
 
 fn handle_sig(_: std.posix.SIG) callconv(.c) void {
     sig_stop.store(true, .release);
+    if (active_stopping.load(.acquire)) |flag| {
+        flag.store(true, .release);
+    }
 }
 
 fn install_signal_handlers() void {
@@ -62,6 +66,8 @@ pub fn main(init: std.process.Init) !u8 {
                 .no_sandbox = s.no_sandbox,
             });
             defer rt.close_and_destroy();
+            active_stopping.store(&rt.stopping, .release);
+            defer active_stopping.store(null, .release);
 
             const hs = try hub_http.HttpServer.start(init.gpa, io, rt, .{
                 .primary = rt.http_listen,

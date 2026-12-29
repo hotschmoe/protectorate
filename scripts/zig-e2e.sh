@@ -1160,6 +1160,10 @@ kill "$PID_PA" >/dev/null 2>&1 || true
 wait "$PID_PA" >/dev/null 2>&1 || true
 check_crashes "$PROXY_ALLOW_LOG"
 "$PT" $U8 hub state | grep -q 'sleeves='
+"$PT" $U8 hub prune --dry-run | grep -q 'mode=dry-run'
+"$PT" $U8 --json hub prune --dry-run | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["dry_run"] is True and "releases" in d and "clients" in d and "run_dirs" in d, d'
+BAD_PRUNE_RESP="$(curl -sS -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $TOK8" -d '{bad' "http://127.0.0.1:${HTTP8}/api/HubPrune")"
+printf '%s' "$BAD_PRUNE_RESP" | python3 -c 'import json,sys; raw=sys.stdin.read(); body,code=raw.rsplit("\n",1); assert int(code) == 400, (code, body); d=json.loads(body); assert "error" in d, d'
 "$PT" --home "$HUB8" hub probation | grep -q 'probation\|healthy'
 "$PT" $U8 doctor --refresh | grep -q 'HARNESS'
 "$PT" $U8 quota list >/dev/null
@@ -1169,6 +1173,33 @@ check_crashes "$PROXY_ALLOW_LOG"
 "$PT" $U8 node show e2e-node-8b | grep -q 'e2e-node-8b'
 NUPD8="$("$PT" $U8 --json node update e2e-node-8b --version "$VER8")"
 python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("rollout_id") and len(d.get("nodes", [])) == 1 and d["nodes"][0]["ok"], d' <<<"$NUPD8"
+
+# Unknown --node target rejection: must exit non-zero and NOT appear queued in job list.
+set +e
+BAD_NODE_OUT="$("$PT" $U8 job run --node nonexistent-node -- true 2>&1)"
+BAD_NODE_RC=$?
+set -e
+if [[ "$BAD_NODE_RC" -eq 0 ]]; then
+  echo "expected job run with unknown --node to fail" >&2
+  exit 1
+fi
+grep -qi 'unknown\|not found\|node' <<<"$BAD_NODE_OUT"
+"$PT" $U8 --json job list | python3 -c 'import json,sys; js=json.load(sys.stdin)["jobs"]; assert not any((j.get("target") or {}).get("node_id") == "nonexistent-node" for j in js), js'
+
+# node push + SHA-256 round-trip check (run before exit-7 job excludes e2e-node-8b).
+PUSH_SRC8="$TMP_ROOT/push_src8.txt"
+PUSH_DST8="$TMP_ROOT/push_dst8.txt"
+printf 'E2E_PUSH_PAYLOAD_8\n' > "$PUSH_SRC8"
+PUSH_SHA8="$(sha256sum "$PUSH_SRC8" | awk '{print $1}')"
+PUSH_JSON8="$("$PT" $U8 --json node push e2e-node-8b "$PUSH_SRC8" "$PUSH_DST8")"
+python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["sha256"] == sys.argv[1] and d["remote_path"] == sys.argv[2], d' "$PUSH_SHA8" "$PUSH_DST8" <<<"$PUSH_JSON8"
+PUSH_VERIFY8="$("$PT" $U8 job run --wait --logs --even-if-present --node e2e-node-8b -- sha256sum "$PUSH_DST8")"
+grep -q "$PUSH_SHA8" <<<"$PUSH_VERIFY8"
+
+# job run --push LOCAL:REMOTE round-trip check.
+JPUSH_DST8="$TMP_ROOT/job_push_dst8.txt"
+JPUSH_OUT8="$("$PT" $U8 job run --push "${PUSH_SRC8}:${JPUSH_DST8}" --wait --logs --even-if-present --node e2e-node-8b -- cat "$JPUSH_DST8")"
+grep -q 'E2E_PUSH_PAYLOAD_8' <<<"$JPUSH_OUT8"
 
 set +e
 JOB8_JSON="$("$PT" $U8 --json job run --wait --even-if-present --node e2e-node-8b -- sh -c 'echo CLI_LOG_8; exit 7')"
@@ -1182,8 +1213,18 @@ JID8="$(python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["state"]==
 "$PT" $U8 job list --node e2e-node-8b --limit 5 | grep -q "$JID8"
 "$PT" $U8 job logs "$JID8" --offset 0 --limit 9 | grep -q 'CLI_LOG_8'
 
+git -C "$REPO8" init -b main >/dev/null
+git -C "$REPO8" config user.email "e2e@protectorate.local"
+git -C "$REPO8" config user.name "Protectorate E2E"
+printf 'base\n' > "$REPO8/README.md"
+git -C "$REPO8" add README.md
+git -C "$REPO8" commit -m init >/dev/null
+printf 'modified\n' >> "$REPO8/README.md"
+
 "$PT" $U8 --json sleeve spawn s8 --path "$REPO8" --harness pi_local --message "hi" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["name"]=="s8"'
 "$PT" $U8 sleeve show s8 | grep -q 's8'
+"$PT" $U8 sleeve diff s8 --stat | grep -q 'README.md'
+"$PT" $U8 --json sleeve diff s8 --stat | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "README.md" in d["diff_stat"] and d["diff"] == "", d'
 "$PT" $U8 --json sleeve inbox s8 | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "messages" in d'
 "$PT" $U8 sleeve send s8 "follow up" --steer | python3 -c 'import json,sys; assert json.load(sys.stdin)["queued"]'
 "$PT" $U8 sleeve inbox s8 --drop >/dev/null
@@ -1221,7 +1262,9 @@ grep -qi '^cross-origin-opener-policy: *same-origin' "$TMP_ROOT/prv8.hdr"
 grep -qi '^cache-control: *no-store' "$TMP_ROOT/prv8.hdr"
 curl -sfI "http://127.0.0.1:${PRV_PORT8}/app.wasm" | grep -qi '^content-type: *application/wasm'
 "$PT" $U8 --json preview list | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(p["name"]=="e2e-static" for p in d["previews"]), d'
+"$PT" $U8 --json preview check e2e-static | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["checks"]) == 1 and d["checks"][0]["alive"] and d["checks"][0]["http_status"] == 200, d'
 "$PT" $U8 preview stop e2e-static >/dev/null
+"$PT" $U8 --json preview check | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["checks"] == [], d'
 if curl -s --max-time 2 "http://127.0.0.1:${PRV_PORT8}/" >/dev/null 2>&1; then
   echo "expected stopped preview on port $PRV_PORT8 to be closed" >&2
   exit 1
@@ -1312,7 +1355,44 @@ grep -q 'envoy_send' <<<"$MCP8_OUT"
 grep -q 'envoy_wait' <<<"$MCP8_OUT"
 grep -q 'envoy_read' <<<"$MCP8_OUT"
 grep -q 'acquire_lease' <<<"$MCP8_OUT"
+grep -q 'sleeve_diff' <<<"$MCP8_OUT"
+grep -q 'hub_prune' <<<"$MCP8_OUT"
+grep -q 'node_push' <<<"$MCP8_OUT"
+grep -q 'preview_check' <<<"$MCP8_OUT"
 grep -q '"isError":false' <<<"$MCP8_OUT"
+
+# Verify .grok history filtering excludes memtrace/ and rewind_points.jsonl.
+HIST_HOME8="$TMP_ROOT/hist_home8"
+HUB_HIST8="$TMP_ROOT/hub_hist8"
+LOG_HIST8="$TMP_ROOT/hub_hist8.log"
+mkdir -p "$HIST_HOME8/.grok/sess-ok" "$HIST_HOME8/.grok/memtrace"
+printf '{"type":"user","prompt_index":0,"content":"GROK_CHAT_OK_8841"}\n' > "$HIST_HOME8/.grok/sess-ok/chat_history.jsonl"
+printf '{"type":"user","prompt_index":0,"content":"GROK_MEMTRACE_SKIP_8841"}\n' > "$HIST_HOME8/.grok/memtrace/chat_history.jsonl"
+printf '{"type":"user","prompt_index":0,"content":"GROK_REWIND_SKIP_8841"}\n' > "$HIST_HOME8/.grok/rewind_points.jsonl"
+env -u PROTECTORATE_NO_HOST_HISTORY HOME="$HIST_HOME8" PROTECTORATE_NO_REMOTE_QUOTA=1 \
+  "$PT" serve --home "$HUB_HIST8" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0 --no-sandbox >"$LOG_HIST8" 2>&1 &
+PID_HIST8=$!
+PIDS+=("$PID_HIST8")
+wait_for_listen "$LOG_HIST8"
+HTTP_HIST8="$(extract_port "$(grep 'protectorate listening ' "$LOG_HIST8" | head -n1)" http)"
+TOK_HIST8="$("$PT" token --home "$HUB_HIST8" | sed -n 's/^owner=//p')"
+GROK_OK_FOUND=0
+for _ in $(seq 1 30); do
+  if rpc_post "$HTTP_HIST8" "$TOK_HIST8" SearchHistory '{"query":"GROK_CHAT_OK_8841"}' | grep -q 'GROK_CHAT_OK_8841'; then
+    GROK_OK_FOUND=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$GROK_OK_FOUND" -ne 1 ]]; then
+  echo "expected .grok chat_history.jsonl marker to be indexed" >&2
+  exit 1
+fi
+rpc_post "$HTTP_HIST8" "$TOK_HIST8" SearchHistory '{"query":"GROK_MEMTRACE_SKIP_8841"}' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["hits"]) == 0, d'
+rpc_post "$HTTP_HIST8" "$TOK_HIST8" SearchHistory '{"query":"GROK_REWIND_SKIP_8841"}' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["hits"]) == 0, d'
+kill "$PID_HIST8" >/dev/null 2>&1 || true
+wait "$PID_HIST8" >/dev/null 2>&1 || true
+check_crashes "$LOG_HIST8"
 
 "$PT_NODE" inventory | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["cpu_count"] >= 1'
 "$PT_NODE" sample | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "sampled_at_ms" in d'

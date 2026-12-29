@@ -41,6 +41,7 @@ pub const ConfigFile = struct {
     max_artifacts_mb: u64 = 512,
     preview_port_min: u32 = 8100,
     preview_port_max: u32 = 8199,
+    auto_start_envoy: bool = true,
 
     pub fn sleeve_memory_limit(self: *const ConfigFile, sleeve_name: []const u8) ?u64 {
         const limit = self.sleeve_memory_max_overrides.map.get(sleeve_name) orelse self.sleeve_memory_max;
@@ -77,7 +78,9 @@ pub const HubHome = struct {
     cache_path: []const u8,
     guides_path: []const u8,
     previews_path: []const u8,
+    run_path: []const u8,
     auth_path: []const u8,
+    jobs_meta_path: []const u8,
 
     mu: std.Io.Mutex = .init,
     hub_keypair: noise.KeyPair,
@@ -133,8 +136,12 @@ pub const HubHome = struct {
         errdefer gpa.free(guides_path);
         const previews_path = try std.fs.path.join(gpa, &.{ root_path, "previews" });
         errdefer gpa.free(previews_path);
+        const run_path = try std.fs.path.join(gpa, &.{ root_path, "run" });
+        errdefer gpa.free(run_path);
         const auth_path = try std.fs.path.join(gpa, &.{ root_path, "auth.json" });
         errdefer gpa.free(auth_path);
+        const jobs_meta_path = try std.fs.path.join(gpa, &.{ root_path, "jobs-meta.json" });
+        errdefer gpa.free(jobs_meta_path);
 
         for ([_][]const u8{
             "journal",
@@ -146,6 +153,7 @@ pub const HubHome = struct {
             "clients",
             "guides",
             "previews",
+            "run",
             "cache/zig",
             "cache/cargo",
             "cache/go-build",
@@ -174,7 +182,9 @@ pub const HubHome = struct {
             .cache_path = cache_path,
             .guides_path = guides_path,
             .previews_path = previews_path,
+            .run_path = run_path,
             .auth_path = auth_path,
+            .jobs_meta_path = jobs_meta_path,
             .hub_keypair = undefined,
             .owner_token = "",
             .envoy_token = "",
@@ -198,7 +208,9 @@ pub const HubHome = struct {
         self.gpa.free(self.cache_path);
         self.gpa.free(self.guides_path);
         self.gpa.free(self.previews_path);
+        self.gpa.free(self.run_path);
         self.gpa.free(self.auth_path);
+        self.gpa.free(self.jobs_meta_path);
         self.gpa.free(self.owner_token);
         self.gpa.free(self.envoy_token);
         self.gpa.free(self.hub_secret_hex);
@@ -495,6 +507,75 @@ pub const HubHome = struct {
         return out;
     }
 
+    pub const PruneRunReport = struct {
+        removed_count: usize = 0,
+        freed_bytes: u64 = 0,
+        items: []const []const u8 = &.{},
+    };
+
+    pub fn cleanup_sleeve_run_dir(self: *const HubHome, sleeve_id: []const u8) void {
+        if (!is_valid_run_subdir(sleeve_id)) return;
+        var run_dir = std.Io.Dir.cwd().openDir(self.io, self.run_path, .{}) catch return;
+        defer run_dir.close(self.io);
+        run_dir.deleteTree(self.io, sleeve_id) catch {};
+    }
+
+    pub fn prune_stale_run_dirs(
+        self: *const HubHome,
+        arena: std.mem.Allocator,
+        keep_ids: []const []const u8,
+        dry_run: bool,
+        can_remove_ctx: ?*anyopaque,
+        can_remove_fn: ?*const fn (?*anyopaque, []const u8) bool,
+    ) !PruneRunReport {
+        var run_dir = std.Io.Dir.cwd().openDir(self.io, self.run_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return .{},
+            else => return err,
+        };
+        defer run_dir.close(self.io);
+
+        var items: std.ArrayList([]const u8) = .empty;
+        var freed_bytes: u64 = 0;
+
+        var it = run_dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .directory) continue;
+            if (!is_valid_run_subdir(entry.name)) continue;
+            var keep = false;
+            for (keep_ids) |id| {
+                if (std.mem.eql(u8, entry.name, id)) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (keep) continue;
+            if (can_remove_fn) |check| {
+                if (!check(can_remove_ctx, entry.name)) continue;
+            }
+            const sz = dir_bytes(self.io, run_dir, entry.name, 0);
+            if (!dry_run) {
+                if (can_remove_fn) |check| {
+                    if (!check(can_remove_ctx, entry.name)) continue;
+                }
+                try run_dir.deleteTree(self.io, entry.name);
+            }
+            try items.append(arena, try arena.dupe(u8, entry.name));
+            freed_bytes += sz;
+        }
+
+        std.mem.sort([]const u8, items.items, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+
+        return .{
+            .removed_count = items.items.len,
+            .freed_bytes = freed_bytes,
+            .items = try items.toOwnedSlice(arena),
+        };
+    }
+
     /// Enforce bounded disk usage for `artifacts/` by pruning oldest job logs/directories when
     /// total size exceeds `config.max_artifacts_mb` (0 disables pruning).
     pub fn prune_artifacts(self: *const HubHome) void {
@@ -568,6 +649,16 @@ pub const HubHome = struct {
         }
     }
 };
+
+fn is_valid_run_subdir(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name, 0..) |c, i| {
+        if (c == 0 or c == '/' or c == '\\') return false;
+        if (c == '.' and i + 1 < name.len and name[i + 1] == '.') return false;
+    }
+    return true;
+}
 
 fn dir_bytes(io: std.Io, parent: std.Io.Dir, sub: []const u8, depth: u8) u64 {
     if (depth > 4) return 0;
@@ -648,6 +739,7 @@ fn load_or_create_config(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Di
         .max_artifacts_mb = cf.max_artifacts_mb,
         .preview_port_min = cf.preview_port_min,
         .preview_port_max = cf.preview_port_max,
+        .auto_start_envoy = cf.auto_start_envoy,
     };
 }
 

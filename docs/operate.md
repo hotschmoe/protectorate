@@ -25,7 +25,9 @@ what the commands do now.
 ## Envoy
 
 Envoy is a root sleeve that the hub starts itself, running in `<home>/envoy/` with a `CLAUDE.md` and
-`AGENTS.md` there that describe this CLI.
+`AGENTS.md` there that describe this CLI. Persistent notes in `<home>/envoy/NOTES.md` are preserved
+and automatically included in handoff briefs across compactions and resleeves. On hub restart, if
+`auto_start_envoy` is true (default), the hub resumes Envoy when it was running prior to shutdown.
 
 ```
 envoy send <text...> [--as NAME] [--message-file FILE]   # queue a message for Envoy; prints its request id
@@ -62,6 +64,7 @@ sleeve resleeve <sleeve> --harness H [--provider P] [--model M] [--effort E]
 sleeve transcript <sleeve> [--from SEQ] [--limit N]
 sleeve wait <sleeve>... [--all | --any] [--until idle|done|blocked|parked|ended|report] [--after-seq N] [--timeout SECS]
 sleeve push <sleeve> [--remote R] [--branch B] [--force]
+sleeve diff <sleeve> [--stat] [--base REF]
 ```
 
 A sleeve is named by its id or its name.
@@ -104,6 +107,9 @@ A sleeve is named by its id or its name.
   does. One call waits at most 60 s; check `reached` and call again. `--until report` is not a
   real report wait yet: it returns once the sleeve has an incarnation.
 - **push** has the hub push the sleeve's branch (the hub, not the sleeve, runs `git push`).
+- **diff** inspects the sleeve workspace's git status, recent commits, diff stat, and diff
+  (`--stat` omits the full patch; `--base REF` diffs against a base ref). `sleeve show` also reports
+  `d9_spawns_used/d9_spawn_limit` on Envoy when D9 is active.
 
 Guardrails in code resume, resleeve or park a sleeve that fails. An unrequested exit counts as a
 strike, and the second strike within an hour parks the sleeve (`strike_rate_exceeded`). A crash is
@@ -144,6 +150,7 @@ node add <NAME:NODE_KEY>
 node approve <auth_id> [--name NAME] [--fingerprint FP]
 node rename <node> <new-name>
 node rm <node>
+node push <node> <local_path> <remote_path> [--executable]
 node update [<node>... | --all] [--version TAG] [--channel stable|dev] [--no-wait] [--cancel ROLLOUT_ID]
 ```
 
@@ -160,6 +167,8 @@ A node is named by its id or its name. The install steps (`join-token`, `add`, `
 - **rm** disconnects the node and marks it removed, so its key is no longer accepted. To bring the
   machine back, it runs `join` again and the owner adds and approves it again. `--force` is accepted
   and ignored. Run `protectorate-node uninstall` on a live machine first.
+- **push** transfers a local file to the node at `<remote_path>` (an absolute path without `..` or
+  `.ptpart`) and returns its byte size and SHA-256. `--executable` sets the executable bit.
 - **update** asks each approved node (or the named ones) to move to the hub's own version, or to
   `--version`. See Updates below.
 
@@ -168,7 +177,7 @@ The hub learns presence from each node's heartbeat (every 5 s) and inventory fro
 ## Jobs
 
 ```
-job run (--node ID | --arch ARCH) [--even-if-present] [--on-present idle|kill] [--maintenance]
+job run (--node ID | --arch ARCH) [--push LOCAL:REMOTE]... [--even-if-present] [--on-present idle|kill] [--maintenance]
       [--timeout SECS] [--cwd DIR] [--artifact PATH]... [--wait]
       [--exclusive] [--slots N] [--long-slots N] [--mem-mib N] [--parent-epoch EP]
       [--ttl-ms MS] [--wait-ms MS] -- <argv...>
@@ -180,9 +189,12 @@ lease verify <node> <boot> <epoch> | lease unquarantine <node>
 ```
 
 - `--node` names a node by id or name; `--arch` lets the hub pick the eligible node of that arch with
-  the lowest id. A node is eligible when it is approved, online, not excluded after a failure, its
-  job policy is not `none`, and it is not PRESENT. `--even-if-present` overrides the PRESENT hold
-  for one job (UNKNOWN presence is not held).
+  the lowest id. An unknown `--node` target is rejected immediately without queueing a job.
+  `--push LOCAL:REMOTE` (repeatable) uploads files to `--node` via `PushNodeFile` before submitting
+  the job (cannot be combined with `--arch`; fails fast if a push fails). A node is eligible when
+  it is approved, online, not excluded after a failure, its job policy is not `none`, and it is not
+  PRESENT. `--even-if-present` overrides the PRESENT hold for one job (UNKNOWN presence is not
+  held).
 - If someone arrives while a job runs, the job keeps running unless it was started with
   `--on-present kill`, which cancels it.
 - `--timeout` is in seconds; `--cwd` is an absolute path in the node's OS; `--artifact PATH`
@@ -239,6 +251,19 @@ event read <seq>
 Hub events: sleeve, job, node, approval, guardrail, harness and update news. The hub keeps the last
 512 in memory, so a restart empties the list. `event read` marks everything up to that seq as read.
 
+## Previews
+
+```
+preview list
+preview start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--sleeve S] [--note T]
+preview register <name> (--url URL | --port N [--host H] [--https]) [--node N] [--sleeve S] [--note T]
+preview check [name]
+preview stop <name|id>
+```
+
+`preview check` probes managed/registered previews (or a single named preview) over HTTP and reports
+alive state, HTTP status code, latency in ms, and any error.
+
 ## Doctor
 
 ```
@@ -247,9 +272,10 @@ doctor [--refresh]
 
 Checks this machine: each harness CLI (present, version, how to install, and whether it is
 `ready`, `installed` or `missing`; ready means the binary is on `PATH` and its login files exist), `gh` login, whether bwrap or Landlock is available, `git`, and any `sleeve_devices`. The
-checks run on every call (`--refresh` is accepted); nothing is cached. `protectorate-node doctor`
-runs the same checks on a node. The checks look for the harness's own login files under the hub user's home and do not test
-that they are valid.
+checks run on every call (`--refresh` is accepted); nothing is cached. On the hub, `doctor` overlays
+live quota/login error readings from the cached quota table onto the matching harness and appends
+any `history_capped` warnings to `problems`. `protectorate-node doctor` runs the same checks on a
+node.
 
 ## Harness logins
 
@@ -316,10 +342,16 @@ detail) is printed and recorded as an event. There is no automatic 24-hour updat
 
 ```
 hub info | hub state
+hub prune [--dry-run] [--no-compact]
 hub update [--check] [--channel stable|dev] [--version TAG]
 hub update --rollback
 hub probation [--retry-rollback]
 ```
+
+`hub prune` removes old staged releases (keeping `current` and `previous`), old client bundles, and
+stale run directories, and compacts history segments unless `--no-compact` is given. `--dry-run`
+reports what would be removed and reclaimed without modifying disk. `hub info` also displays the hub
+host inventory, current CPU/load/memory sample, LAN IP, and any `history_capped` warnings.
 
 `hub update` downloads the release for this OS and arch from `update_repo` (default
 `hotschmoe/protectorate`) on the channel (`update_channel`, default `stable`), checks it against its

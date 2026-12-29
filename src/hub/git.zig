@@ -119,6 +119,105 @@ pub fn init_project_repo(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u
     if (!commit_res.term.success()) return error.GitCommitFailed;
 }
 
+pub const DiffResult = struct {
+    branch: []const u8,
+    head: []const u8,
+    status: []const u8,
+    recent_commits: []const u8,
+    diff_stat: []const u8,
+    diff: []const u8,
+    truncated: bool,
+};
+
+fn validate_ref(ref: []const u8) !void {
+    if (ref.len == 0 or ref.len > 256) return error.InvalidRef;
+    if (ref[0] == '-') return error.InvalidRef;
+    for (ref) |c| {
+        if (c <= 0x20 or c == 0x7f) return error.InvalidRef;
+    }
+}
+
+pub fn inspect_diff(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    workdir: []const u8,
+    stat_only: bool,
+    base_ref: ?[]const u8,
+    max_bytes: usize,
+) !DiffResult {
+    if (base_ref) |ref| try validate_ref(ref);
+    const ref = base_ref orelse "HEAD";
+
+    const branch = (try revision(arena, io, .current_branch, workdir, &.{ "rev-parse", "--abbrev-ref", "HEAD" })) orelse "";
+    const head = (try revision(arena, io, .head_commit, workdir, &.{ "rev-parse", "--short", "HEAD" })) orelse "";
+
+    var truncated = false;
+
+    const status_res = try git_process.run_truncated(arena, io, .status_short, workdir, &.{ "status", "--short" }, 16 * 1024, 16 * 1024);
+    defer arena.free(status_res.stderr);
+    const status_ok = if (status_res.term) |t| t.success() else status_res.truncated;
+    if (!status_ok) return error.GitStatusFailed;
+    const status = std.mem.trimEnd(u8, status_res.stdout, "\r\n");
+    if (status_res.truncated) truncated = true;
+
+    const recent_commits = (try revision(arena, io, .recent_log, workdir, &.{ "log", "--oneline", "-n", "10" })) orelse "";
+
+    const has_head = if (base_ref == null) blk: {
+        const rev = try revision(arena, io, .head_commit, workdir, &.{ "rev-parse", "--verify", "HEAD" });
+        if (rev) |r| {
+            arena.free(r);
+            break :blk true;
+        }
+        break :blk false;
+    } else true;
+
+    var diff_stat: []const u8 = "";
+    var diff: []const u8 = "";
+    if (has_head) {
+        const stat_res = try git_process.run_truncated(
+            arena,
+            io,
+            .diff_stat,
+            workdir,
+            &.{ "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", ref, "--" },
+            64 * 1024,
+            16 * 1024,
+        );
+        defer arena.free(stat_res.stderr);
+        const stat_ok = if (stat_res.term) |t| t.success() else stat_res.truncated;
+        if (!stat_ok) return error.GitDiffFailed;
+        diff_stat = std.mem.trimEnd(u8, stat_res.stdout, "\r\n");
+        if (stat_res.truncated) truncated = true;
+
+        if (!stat_only and max_bytes > 0) {
+            const diff_res = try git_process.run_truncated(
+                arena,
+                io,
+                .diff,
+                workdir,
+                &.{ "diff", "--no-color", "--no-ext-diff", "--no-textconv", ref, "--" },
+                max_bytes,
+                16 * 1024,
+            );
+            defer arena.free(diff_res.stderr);
+            const diff_ok = if (diff_res.term) |t| t.success() else diff_res.truncated;
+            if (!diff_ok) return error.GitDiffFailed;
+            diff = diff_res.stdout;
+            if (diff_res.truncated) truncated = true;
+        }
+    }
+
+    return .{
+        .branch = branch,
+        .head = head,
+        .status = status,
+        .recent_commits = recent_commits,
+        .diff_stat = diff_stat,
+        .diff = diff,
+        .truncated = truncated,
+    };
+}
+
 pub fn push(
     arena: std.mem.Allocator,
     io: std.Io,

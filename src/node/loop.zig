@@ -688,6 +688,25 @@ pub const Server = struct {
             .verify_epoch => |ve| reply(w, .response, try adm.verify_epoch(arena, ve)),
             .list_leases => reply(w, .response, try adm.status_snapshot(arena)),
             .clear_quarantine => reply(w, .response, try adm.clear_quarantine(arena)),
+            .push_file => |pf| {
+                const rep = run_mgr.push_file(arena, pf) catch |err| switch (err) {
+                    error.InvalidPath,
+                    error.InvalidBase64,
+                    error.FileTooLarge,
+                    error.InvalidOffset,
+                    error.InvalidChunk,
+                    error.SizeMismatch,
+                    error.ChecksumMismatch,
+                    error.SymlinkRejected,
+                    error.NotAFile,
+                    error.NotDir,
+                    => return fail(w, .invalid, @errorName(err)),
+                    error.Busy => return fail(w, .busy, "transfer already in progress"),
+                    error.FileNotFound => return fail(w, .not_found, "partial upload not found"),
+                    else => return err,
+                };
+                reply(w, .response, rep);
+            },
             .hello => w.no_reply = true,
         }
     }

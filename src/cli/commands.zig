@@ -279,6 +279,30 @@ fn cmd_hub(
     if (std.mem.eql(u8, act, "update")) {
         return cmd_hub_update(arena, init.io, cl, rest[1..], json_out);
     }
+    if (std.mem.eql(u8, act, "prune")) {
+        var dry_run = false;
+        var compact_history = true;
+        for (rest[1..]) |a| {
+            if (std.mem.eql(u8, a, "--dry-run")) {
+                dry_run = true;
+            } else if (std.mem.eql(u8, a, "--no-compact")) {
+                compact_history = false;
+            } else {
+                if (std.mem.startsWith(u8, a, "--")) {
+                    print_err(init.io, "unknown flag: {s}\n", .{a});
+                } else {
+                    print_err(init.io, "unexpected argument: {s}\n", .{a});
+                }
+                print_err(init.io, "usage: protectorate hub prune [--dry-run] [--no-compact]\n", .{});
+                return 2;
+            }
+        }
+        const req = try schema.encode_alloc(arena, schema.HubPruneRequest{
+            .dry_run = dry_run,
+            .compact_history = compact_history,
+        });
+        return call_and_render(arena, init.io, cl, "HubPrune", req, json_out, render.print_hub_prune);
+    }
     if (std.mem.eql(u8, act, "probation")) {
         var retry_rollback = false;
         for (rest[1..]) |a| {
@@ -527,6 +551,30 @@ fn cmd_sleeve(
             .force = force,
         });
         return call_and_render(arena, init.io, cl, "GitPush", req, json_out, render.print_git_push);
+    }
+    if (std.mem.eql(u8, act, "diff") and rest.len >= 2) {
+        var stat_only = false;
+        var base_ref: ?[]const u8 = null;
+        var idx: usize = 2;
+        while (idx < rest.len) : (idx += 1) {
+            const a = rest[idx];
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--stat")) {
+                stat_only = true;
+            } else if (std.mem.eql(u8, a, "--base")) {
+                base_ref = require_flag_val(init.io, rest, &idx, a) orelse return 2;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(init.io, "unknown flag: {s}\n", .{a});
+                return 2;
+            }
+        }
+        const req = try schema.encode_alloc(arena, schema.SleeveDiffRequest{
+            .sleeve_id = rest[1],
+            .stat_only = stat_only,
+            .base_ref = base_ref,
+        });
+        return call_and_render(arena, init.io, cl, "GetSleeveDiff", req, json_out, render.print_sleeve_diff);
     }
     try print_usage(init.io);
     return 2;
@@ -1072,6 +1120,28 @@ fn cmd_node(
     if (std.mem.eql(u8, act, "update")) {
         return cmd_node_update(arena, io, cl, rest[1..], json_out);
     }
+    if (std.mem.eql(u8, act, "push") and rest.len >= 4) {
+        var executable = false;
+        for (rest[4..]) |a| {
+            if (std.mem.eql(u8, a, "--executable")) {
+                executable = true;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
+            }
+        }
+        const abs_local = std.Io.Dir.cwd().realPathFileAlloc(io, rest[2], arena) catch |err| {
+            print_err(io, "cannot resolve local path '{s}': {s}\n", .{ rest[2], @errorName(err) });
+            return 2;
+        };
+        const req = try schema.encode_alloc(arena, schema.PushNodeFileRequest{
+            .node_id = rest[1],
+            .local_path = abs_local,
+            .remote_path = rest[3],
+            .executable = executable,
+        });
+        return call_and_render(arena, io, cl, "PushNodeFile", req, json_out, render.print_node_push);
+    }
     try print_usage(io);
     return 2;
 }
@@ -1528,6 +1598,18 @@ fn cmd_node_update(
     return call_and_render(arena, io, cl, "UpdateNodes", body, json_out, render.print_node_updates);
 }
 
+fn parse_push_spec(raw: []const u8) ?struct { local: []const u8, remote: []const u8 } {
+    var search_from: usize = 0;
+    if (raw.len >= 3 and std.ascii.isAlphabetic(raw[0]) and raw[1] == ':' and (raw[2] == '\\' or raw[2] == '/')) {
+        search_from = 2;
+    }
+    const colon = std.mem.findScalarPos(u8, raw, search_from, ':') orelse return null;
+    const local = raw[0..colon];
+    const remote = raw[colon + 1 ..];
+    if (local.len == 0 or remote.len == 0) return null;
+    return .{ .local = local, .remote = remote };
+}
+
 fn cmd_job_run(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -1552,6 +1634,7 @@ fn cmd_job_run(
     var wait_done = false;
     var with_logs = false;
     var arts: std.ArrayList([]const u8) = .empty;
+    var pushes: std.ArrayList([]const u8) = .empty;
     var argv: std.ArrayList([]const u8) = .empty;
 
     var idx: usize = 0;
@@ -1576,6 +1659,9 @@ fn cmd_job_run(
         } else if (std.mem.eql(u8, a, "--artifact") and idx + 1 < rest.len) {
             idx += 1;
             try arts.append(arena, rest[idx]);
+        } else if (std.mem.eql(u8, a, "--push")) {
+            const spec = require_flag_val(io, rest, &idx, a) orelse return 2;
+            try pushes.append(arena, spec);
         } else if (std.mem.eql(u8, a, "--exclusive")) {
             exclusive = true;
         } else if (std.mem.eql(u8, a, "--slots") and idx + 1 < rest.len) {
@@ -1618,8 +1704,42 @@ fn cmd_job_run(
         }
     }
     if (argv.items.len == 0) {
-        try render.print_out(io, "usage: protectorate job run [--node <id> | --arch <arch>] [--exclusive] [--slots <n>] [--long-slots <n>] [--mem-mib <mib>] [--parent-epoch <ep>] [--wait] [--logs] -- <argv...>\n", .{});
+        try render.print_out(io, "usage: protectorate job run [--node <id> | --arch <arch>] [--push <local:remote>]... [--exclusive] [--slots <n>] [--long-slots <n>] [--mem-mib <mib>] [--parent-epoch <ep>] [--wait] [--logs] -- <argv...>\n", .{});
         return 2;
+    }
+
+    if (pushes.items.len > 0) {
+        if (arch_opt != null) {
+            print_err(io, "--push cannot be used with --arch; specify --node <id>\n", .{});
+            return 2;
+        }
+        const push_node = node_opt orelse {
+            print_err(io, "--push requires --node <id>\n", .{});
+            return 2;
+        };
+        for (pushes.items) |raw_spec| {
+            const spec = parse_push_spec(raw_spec) orelse {
+                print_err(io, "invalid --push spec '{s}' (expected LOCAL:REMOTE)\n", .{raw_spec});
+                return 2;
+            };
+            const abs_local = std.Io.Dir.cwd().realPathFileAlloc(io, spec.local, arena) catch |err| {
+                print_err(io, "cannot resolve local path '{s}': {s}\n", .{ spec.local, @errorName(err) });
+                return 2;
+            };
+            const push_req = try schema.encode_alloc(arena, schema.PushNodeFileRequest{
+                .node_id = push_node,
+                .local_path = abs_local,
+                .remote_path = spec.remote,
+            });
+            const pres = cl.call_raw(arena, "PushNodeFile", push_req) catch |err| {
+                try render.print_out(io, "error pushing {s}: {s}\n", .{ spec.local, @errorName(err) });
+                return 1;
+            };
+            if (pres.status >= 300) {
+                try render.print_error_or_raw(arena, io, pres.status, pres.body, json_out);
+                return 1;
+            }
+        }
     }
 
     const target: schema.JobTarget = if (node_opt) |n|
@@ -2187,7 +2307,23 @@ fn cmd_preview(
         const body = try schema.encode_alloc(arena, schema.PreviewRef{ .id_or_name = rest[1] });
         return try call_and_render(arena, io, cl, "StopPreview", body, json_out, render.print_ok);
     }
-    try render.print_out(io, "usage: protectorate preview (list | start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--sleeve S] [--note T] | register <name> (--url URL | --port N [--host H] [--https]) [--node N] [--sleeve S] [--note T] | stop <name|id>)\n", .{});
+    if (std.mem.eql(u8, verb, "check")) {
+        var name: ?[]const u8 = null;
+        for (rest[1..]) |a| {
+            if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
+            } else if (name == null) {
+                name = a;
+            } else {
+                print_err(io, "unexpected argument: {s}\n", .{a});
+                return 2;
+            }
+        }
+        const body = try schema.encode_alloc(arena, schema.CheckPreviewsRequest{ .name = name });
+        return try call_and_render(arena, io, cl, "CheckPreviews", body, json_out, render.print_preview_health);
+    }
+    try render.print_out(io, "usage: protectorate preview (list | start <name> (--dir DIR | -- <argv...>) [--port N] [--https] [--coop] [--sleeve S] [--note T] | register <name> (--url URL | --port N [--host H] [--https]) [--node N] [--sleeve S] [--note T] | check [name] | stop <name|id>)\n", .{});
     return 2;
 }
 
@@ -2199,23 +2335,24 @@ fn print_usage(io: std.Io) !void {
         \\usage:
         \\  protectorate serve [--home <dir>] [--listen <addr:port>] [--proxy-listen <addr:port>] [--trusted-proxy <ip>]... [--fleet-listen <addr:port>] [--no-sandbox] [--dev-token <tok>]
         \\  protectorate [--json] version | status | doctor [--refresh] | pair [<name>] | token | quota [list]
-        \\  protectorate [--json] hub (info | state | update [--check|--rollback] [--channel stable|dev] [--version <v>] | probation [--retry-rollback])
+        \\  protectorate [--json] hub (info | state | prune [--dry-run] [--no-compact] | update [--check|--rollback] [--channel stable|dev] [--version <v>] | probation [--retry-rollback])
         \\  protectorate [--json] harness (update [<program>...] | login <claude|codex|grok|pi|agy> [-- <args...>])
         \\  protectorate [--json] sleeve (list | models [harness] | show <id> | spawn <name> [--harness <h|auto>] [opts] | send <id> <text> | inbox [<id>] [--drop] |
         \\                                interrupt <id> | stop <id> | rm <id> | start <id> [opts] | resleeve <id> --harness <h> [opts] |
-        \\                                takeover <id> | attach <id> | transcript <id> [opts] | wait <id>... [opts] | push <id> [opts])
+        \\                                takeover <id> | attach <id> | transcript <id> [opts] | wait <id>... [opts] | push <id> [opts] | diff <id> [--stat] [--base <ref>])
         \\                    spawn and resleeve selection: [--model <id>] [--provider <provider>] [--effort <level>]
         \\  protectorate [--json] mail <id> <text> [--message-file <path>] (alias for sleeve send)
         \\  protectorate [--json] node (list | show <n> | set <n> --jobs any|owner|none [--note <txt>] | join-token |
-        \\                              add <reg> | approve <id> [--name <n>] [--fingerprint <fp>] | rename <n> <new> | rm <n> | update [opts])
-        \\  protectorate [--json] job (list [--node <n>] [--limit <k>] | get <id> | run [--wait] [--logs] [opts] -- <argv...> | cancel <id> | logs <id> [opts] | artifact <id> <path> [--out <f>])
+        \\                              add <reg> | approve <id> [--name <n>] [--fingerprint <fp>] | rename <n> <new> | rm <n> |
+        \\                              push <n> <local> <remote> [--executable] | update [opts])
+        \\  protectorate [--json] job (list [--node <n>] [--limit <k>] | get <id> | run [--wait] [--logs] [--push <local:remote>]... [opts] -- <argv...> | cancel <id> | logs <id> [opts] | artifact <id> <path> [--out <f>])
         \\  protectorate [--json] lease (list <node> | acquire <node> [opts] | renew <node> <lid> <ep> | release <node> <lid> <ep> | verify <node> <boot> <ep> | unquarantine <node>)
         \\  protectorate [--json] approval (list [--pending] | decide <id> allow|allow-once|allow-session|deny)
         \\  protectorate [--json] event (list [--from <seq>] [--limit <n>] | read <seq>)
         \\  protectorate [--json] envoy (send <text> [--as <name>] | wait [<rid>] [--timeout <s>] | read [opts] | token)
         \\  protectorate [--json] history (search <query> [opts] | read (--doc <id> | <session>) [opts])
         \\  protectorate [--json] device (list | add <name> | pair <code> | revoke <id>)
-        \\  protectorate [--json] preview (list | start <name> (--dir <dir> | -- <argv...>) [--port <n>] [--https] [--coop] | register <name> (--url <u...> | --port <n>) | stop <name>)
+        \\  protectorate [--json] preview (list | start <name> (--dir <dir> | -- <argv...>) [--port <n>] [--https] [--coop] | register <name> (--url <u...> | --port <n>) | check [name] | stop <name>)
         \\  protectorate rpc <Method> [<json>]
         \\  protectorate [--envoy] [--token-file <path>] [--as <name>] mcp
         \\

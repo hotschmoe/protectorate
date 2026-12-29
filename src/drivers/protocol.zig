@@ -64,6 +64,7 @@ pub const ErrorClass = enum {
     rate_limit,
     protocol,
     crash,
+    transient,
     other,
 };
 
@@ -487,6 +488,26 @@ pub fn classify_error(text: []const u8) ErrorClass {
     }
     if (contains_ci(text, "sigkill") or contains_ci(text, "oom") or contains_ci(text, "killed") or contains_ci(text, "segmentation")) {
         return .crash;
+    }
+    if (contains_ci(text, "502:") or
+        contains_ci(text, "503:") or
+        contains_ci(text, "504:") or
+        contains_ci(text, "http 502") or
+        contains_ci(text, "http 503") or
+        contains_ci(text, "http 504") or
+        contains_ci(text, "status 502") or
+        contains_ci(text, "status 503") or
+        contains_ci(text, "status 504") or
+        contains_ci(text, "upstream_error") or
+        contains_ci(text, "connection refused") or
+        contains_ci(text, "connection reset") or
+        contains_ci(text, "econnrefused") or
+        contains_ci(text, "stream ended without finish_reason") or
+        contains_ci(text, "bad gateway") or
+        contains_ci(text, "service unavailable") or
+        contains_ci(text, "gateway timeout"))
+    {
+        return .transient;
     }
     return .other;
 }

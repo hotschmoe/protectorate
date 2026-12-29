@@ -843,7 +843,9 @@ fn apply_event(
                 }
             }
             const dispatched = try dispatch_ready_jobs(gpa, st, now, intents);
-            return presence_changed or cancelled_any or dispatched;
+            const changed = presence_changed or cancelled_any or dispatched;
+            if (changed) nd.last_seen_ms = now;
+            return changed;
         },
         .job_queued => |e| {
             if (st.jobs.contains(e.job_id)) return error.DuplicateId;

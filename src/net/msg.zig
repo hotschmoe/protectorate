@@ -269,6 +269,22 @@ pub const UploadUpdateReply = struct {
     sha256: ?[]const u8 = null,
 };
 
+pub const PushFile = struct {
+    path: []const u8,
+    offset: u64,
+    total_size: u64,
+    data_b64: []const u8,
+    eof: bool,
+    sha256: ?[]const u8 = null,
+    executable: bool = false,
+};
+
+pub const PushFileReply = struct {
+    path: []const u8,
+    written: u64,
+    sha256: ?[]const u8 = null,
+};
+
 pub const JobInfo = struct {
     job_id: []const u8,
     state: JobState,
@@ -436,6 +452,7 @@ pub const Request = union(enum) {
     verify_epoch: VerifyEpoch,
     list_leases: struct {},
     clear_quarantine: struct {},
+    push_file: PushFile,
 
     pub fn jsonStringify(self: Request, jw: anytype) !void {
         try jw.beginObject();

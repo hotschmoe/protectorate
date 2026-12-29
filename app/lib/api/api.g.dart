@@ -189,6 +189,7 @@ enum ErrorClass {
   rateLimit('rate_limit'),
   protocol('protocol'),
   crash('crash'),
+  transient('transient'),
   other('other'),
   unknown('unknown');
 
@@ -2240,6 +2241,25 @@ final class ChatEntry {
   };
 }
 
+final class CheckPreviewsRequest {
+  const CheckPreviewsRequest({
+    this.name,
+  });
+
+  factory CheckPreviewsRequest.fromJson(Object? json) {
+    final j = _object(json, 'CheckPreviewsRequest');
+    return CheckPreviewsRequest(
+      name: _opt(j['name'], (e0) => _string(e0, 'CheckPreviewsRequest.name')),
+    );
+  }
+
+  final String? name;
+
+  Map<String, Object?> toJson() => {
+    if (name case final v?) 'name': v,
+  };
+}
+
 final class ClearQuarantineResult {
   const ClearQuarantineResult({
     required this.nodeId,
@@ -3467,6 +3487,103 @@ final class HubInfo {
     'clients': clients,
     'job_artifact_max_bytes': jobArtifactMaxBytes,
     'pools': [for (final e in pools) e.toJson()],
+  };
+}
+
+final class HubPruneRequest {
+  const HubPruneRequest({
+    this.dryRun = false,
+    this.compactHistory = true,
+  });
+
+  factory HubPruneRequest.fromJson(Object? json) {
+    final j = _object(json, 'HubPruneRequest');
+    return HubPruneRequest(
+      dryRun: _or(j['dry_run'], false, (e0) => _bool(e0, 'HubPruneRequest.dry_run')),
+      compactHistory: _or(j['compact_history'], true, (e0) => _bool(e0, 'HubPruneRequest.compact_history')),
+    );
+  }
+
+  final bool dryRun;
+
+  final bool compactHistory;
+
+  Map<String, Object?> toJson() => {
+    'dry_run': dryRun,
+    'compact_history': compactHistory,
+  };
+}
+
+final class HubPruneResult {
+  const HubPruneResult({
+    this.dryRun = false,
+    required this.releases,
+    required this.clients,
+    required this.runDirs,
+    this.historySegmentsMerged = 0,
+    this.totalFreedBytes = 0,
+  });
+
+  factory HubPruneResult.fromJson(Object? json) {
+    final j = _object(json, 'HubPruneResult');
+    return HubPruneResult(
+      dryRun: _or(j['dry_run'], false, (e0) => _bool(e0, 'HubPruneResult.dry_run')),
+      releases: HubPruneSection.fromJson(j['releases']),
+      clients: HubPruneSection.fromJson(j['clients']),
+      runDirs: HubPruneSection.fromJson(j['run_dirs']),
+      historySegmentsMerged: _or(j['history_segments_merged'], 0, (e0) => _int(e0, 'HubPruneResult.history_segments_merged')),
+      totalFreedBytes: _or(j['total_freed_bytes'], 0, (e0) => _int(e0, 'HubPruneResult.total_freed_bytes')),
+    );
+  }
+
+  final bool dryRun;
+
+  final HubPruneSection releases;
+
+  final HubPruneSection clients;
+
+  final HubPruneSection runDirs;
+
+  final int historySegmentsMerged;
+
+  final int totalFreedBytes;
+
+  Map<String, Object?> toJson() => {
+    'dry_run': dryRun,
+    'releases': releases.toJson(),
+    'clients': clients.toJson(),
+    'run_dirs': runDirs.toJson(),
+    'history_segments_merged': historySegmentsMerged,
+    'total_freed_bytes': totalFreedBytes,
+  };
+}
+
+final class HubPruneSection {
+  const HubPruneSection({
+    this.removedCount = 0,
+    this.freedBytes = 0,
+    this.items = const <String>[],
+  });
+
+  factory HubPruneSection.fromJson(Object? json) {
+    final j = _object(json, 'HubPruneSection');
+    return HubPruneSection(
+      removedCount: _or(j['removed_count'], 0, (e0) => _int(e0, 'HubPruneSection.removed_count')),
+      freedBytes: _or(j['freed_bytes'], 0, (e0) => _int(e0, 'HubPruneSection.freed_bytes')),
+      items: _or(j['items'], const <String>[], (e0) => _list(e0, 'HubPruneSection.items', (e0) => _string(e0, 'HubPruneSection.items'))),
+    );
+  }
+
+  final int removedCount;
+
+  final int freedBytes;
+
+  final List<String> items;
+
+  Map<String, Object?> toJson() => {
+    'removed_count': removedCount,
+    'freed_bytes': freedBytes,
+    'items': items,
   };
 }
 
@@ -4960,6 +5077,74 @@ final class Preview {
   };
 }
 
+final class PreviewHealth {
+  const PreviewHealth({
+    required this.name,
+    required this.url,
+    required this.kind,
+    required this.alive,
+    this.httpStatus,
+    this.latencyMs = 0,
+    this.err,
+  });
+
+  factory PreviewHealth.fromJson(Object? json) {
+    final j = _object(json, 'PreviewHealth');
+    return PreviewHealth(
+      name: _string(j['name'], 'PreviewHealth.name'),
+      url: _string(j['url'], 'PreviewHealth.url'),
+      kind: PreviewKind.fromJson(j['kind']),
+      alive: _bool(j['alive'], 'PreviewHealth.alive'),
+      httpStatus: _opt(j['http_status'], (e0) => _int(e0, 'PreviewHealth.http_status')),
+      latencyMs: _or(j['latency_ms'], 0, (e0) => _int(e0, 'PreviewHealth.latency_ms')),
+      err: _opt(j['err'], (e0) => _string(e0, 'PreviewHealth.err')),
+    );
+  }
+
+  final String name;
+
+  final String url;
+
+  final PreviewKind kind;
+
+  final bool alive;
+
+  final int? httpStatus;
+
+  final int latencyMs;
+
+  final String? err;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'url': url,
+    'kind': kind.toJson(),
+    'alive': alive,
+    if (httpStatus case final v?) 'http_status': v,
+    'latency_ms': latencyMs,
+    if (err case final v?) 'err': v,
+  };
+}
+
+final class PreviewHealthList {
+  const PreviewHealthList({
+    this.checks = const <PreviewHealth>[],
+  });
+
+  factory PreviewHealthList.fromJson(Object? json) {
+    final j = _object(json, 'PreviewHealthList');
+    return PreviewHealthList(
+      checks: _or(j['checks'], const <PreviewHealth>[], (e0) => _list(e0, 'PreviewHealthList.checks', PreviewHealth.fromJson)),
+    );
+  }
+
+  final List<PreviewHealth> checks;
+
+  Map<String, Object?> toJson() => {
+    'checks': [for (final e in checks) e.toJson()],
+  };
+}
+
 final class PreviewList {
   const PreviewList({
     this.previews = const <Preview>[],
@@ -5005,6 +5190,74 @@ final class PreviewRef {
 
   Map<String, Object?> toJson() => {
     'id_or_name': idOrName,
+  };
+}
+
+final class PushNodeFileRequest {
+  const PushNodeFileRequest({
+    required this.nodeId,
+    required this.localPath,
+    required this.remotePath,
+    this.executable = false,
+  });
+
+  factory PushNodeFileRequest.fromJson(Object? json) {
+    final j = _object(json, 'PushNodeFileRequest');
+    return PushNodeFileRequest(
+      nodeId: _string(j['node_id'], 'PushNodeFileRequest.node_id'),
+      localPath: _string(j['local_path'], 'PushNodeFileRequest.local_path'),
+      remotePath: _string(j['remote_path'], 'PushNodeFileRequest.remote_path'),
+      executable: _or(j['executable'], false, (e0) => _bool(e0, 'PushNodeFileRequest.executable')),
+    );
+  }
+
+  final String nodeId;
+
+  final String localPath;
+
+  final String remotePath;
+
+  final bool executable;
+
+  Map<String, Object?> toJson() => {
+    'node_id': nodeId,
+    'local_path': localPath,
+    'remote_path': remotePath,
+    'executable': executable,
+  };
+}
+
+final class PushNodeFileResult {
+  const PushNodeFileResult({
+    required this.nodeId,
+    required this.remotePath,
+    required this.sizeBytes,
+    required this.sha256,
+  });
+
+  factory PushNodeFileResult.fromJson(Object? json) {
+    final j = _object(json, 'PushNodeFileResult');
+    return PushNodeFileResult(
+      nodeId: _string(j['node_id'], 'PushNodeFileResult.node_id'),
+      remotePath: _string(j['remote_path'], 'PushNodeFileResult.remote_path'),
+      sizeBytes: _int(j['size_bytes'], 'PushNodeFileResult.size_bytes'),
+      sha256: _string(j['sha256'], 'PushNodeFileResult.sha256'),
+    );
+  }
+
+  final String nodeId;
+
+  final String remotePath;
+
+  final int sizeBytes;
+
+  final String sha256;
+
+  Map<String, Object?> toJson() => {
+    'node_id': nodeId,
+    'remote_path': remotePath,
+    'size_bytes': sizeBytes,
+    'sha256': sha256,
   };
 }
 
@@ -5870,6 +6123,8 @@ final class Sleeve {
     this.budgetUsed,
     this.budgetLimit,
     this.d9 = false,
+    this.d9SpawnsUsed = 0,
+    this.d9SpawnLimit = 0,
     this.lastStatus,
     this.warning,
   });
@@ -5894,6 +6149,8 @@ final class Sleeve {
       budgetUsed: _opt(j['budget_used'], (e0) => _int(e0, 'Sleeve.budget_used')),
       budgetLimit: _opt(j['budget_limit'], (e0) => _int(e0, 'Sleeve.budget_limit')),
       d9: _or(j['d9'], false, (e0) => _bool(e0, 'Sleeve.d9')),
+      d9SpawnsUsed: _or(j['d9_spawns_used'], 0, (e0) => _int(e0, 'Sleeve.d9_spawns_used')),
+      d9SpawnLimit: _or(j['d9_spawn_limit'], 0, (e0) => _int(e0, 'Sleeve.d9_spawn_limit')),
       lastStatus: _opt(j['last_status'], TurnStatus.fromJson),
       warning: _opt(j['warning'], (e0) => _string(e0, 'Sleeve.warning')),
     );
@@ -5933,6 +6190,10 @@ final class Sleeve {
 
   final bool d9;
 
+  final int d9SpawnsUsed;
+
+  final int d9SpawnLimit;
+
   final TurnStatus? lastStatus;
 
   final String? warning;
@@ -5955,8 +6216,93 @@ final class Sleeve {
     if (budgetUsed case final v?) 'budget_used': v,
     if (budgetLimit case final v?) 'budget_limit': v,
     'd9': d9,
+    'd9_spawns_used': d9SpawnsUsed,
+    'd9_spawn_limit': d9SpawnLimit,
     if (lastStatus case final v?) 'last_status': v.toJson(),
     if (warning case final v?) 'warning': v,
+  };
+}
+
+final class SleeveDiff {
+  const SleeveDiff({
+    required this.sleeveId,
+    required this.branch,
+    required this.head,
+    required this.status,
+    required this.recentCommits,
+    required this.diffStat,
+    required this.diff,
+    this.truncated = false,
+  });
+
+  factory SleeveDiff.fromJson(Object? json) {
+    final j = _object(json, 'SleeveDiff');
+    return SleeveDiff(
+      sleeveId: _string(j['sleeve_id'], 'SleeveDiff.sleeve_id'),
+      branch: _string(j['branch'], 'SleeveDiff.branch'),
+      head: _string(j['head'], 'SleeveDiff.head'),
+      status: _string(j['status'], 'SleeveDiff.status'),
+      recentCommits: _string(j['recent_commits'], 'SleeveDiff.recent_commits'),
+      diffStat: _string(j['diff_stat'], 'SleeveDiff.diff_stat'),
+      diff: _string(j['diff'], 'SleeveDiff.diff'),
+      truncated: _or(j['truncated'], false, (e0) => _bool(e0, 'SleeveDiff.truncated')),
+    );
+  }
+
+  final String sleeveId;
+
+  final String branch;
+
+  final String head;
+
+  final String status;
+
+  final String recentCommits;
+
+  final String diffStat;
+
+  final String diff;
+
+  final bool truncated;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'branch': branch,
+    'head': head,
+    'status': status,
+    'recent_commits': recentCommits,
+    'diff_stat': diffStat,
+    'diff': diff,
+    'truncated': truncated,
+  };
+}
+
+final class SleeveDiffRequest {
+  const SleeveDiffRequest({
+    required this.sleeveId,
+    this.statOnly = false,
+    this.baseRef,
+  });
+
+  factory SleeveDiffRequest.fromJson(Object? json) {
+    final j = _object(json, 'SleeveDiffRequest');
+    return SleeveDiffRequest(
+      sleeveId: _string(j['sleeve_id'], 'SleeveDiffRequest.sleeve_id'),
+      statOnly: _or(j['stat_only'], false, (e0) => _bool(e0, 'SleeveDiffRequest.stat_only')),
+      baseRef: _opt(j['base_ref'], (e0) => _string(e0, 'SleeveDiffRequest.base_ref')),
+    );
+  }
+
+  final String sleeveId;
+
+  final bool statOnly;
+
+  final String? baseRef;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'stat_only': statOnly,
+    if (baseRef case final v?) 'base_ref': v,
   };
 }
 
@@ -6980,5 +7326,21 @@ final class HubApi {
   /// `POST /api/StopPreview`, scope `sleeve`.
   Future<Empty> stopPreview(PreviewRef request) =>
       _call('StopPreview', request.toJson(), Empty.fromJson);
+
+  /// `POST /api/CheckPreviews`, scope `sleeve`.
+  Future<PreviewHealthList> checkPreviews(CheckPreviewsRequest request) =>
+      _call('CheckPreviews', request.toJson(), PreviewHealthList.fromJson);
+
+  /// `POST /api/GetSleeveDiff`, scope `sleeve`.
+  Future<SleeveDiff> getSleeveDiff(SleeveDiffRequest request) =>
+      _call('GetSleeveDiff', request.toJson(), SleeveDiff.fromJson);
+
+  /// `POST /api/HubPrune`, scope `owner`.
+  Future<HubPruneResult> hubPrune(HubPruneRequest request) =>
+      _call('HubPrune', request.toJson(), HubPruneResult.fromJson);
+
+  /// `POST /api/PushNodeFile`, scope `sleeve`.
+  Future<PushNodeFileResult> pushNodeFile(PushNodeFileRequest request) =>
+      _call('PushNodeFile', request.toJson(), PushNodeFileResult.fromJson);
 
 }

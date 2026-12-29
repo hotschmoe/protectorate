@@ -124,6 +124,15 @@ const JobEntry = struct {
     }
 };
 
+const PushTransfer = struct {
+    temp_name: []u8,
+    expected_offset: u64,
+    total_size: u64,
+    started_ms: i64,
+};
+
+const push_transfer_stale_ms: i64 = 60_000;
+
 pub const Runner = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -131,6 +140,9 @@ pub const Runner = struct {
     admission_mgr: ?*admission.AdmissionManager,
     jobs_dir_path: []const u8,
     mu: std.Io.Mutex = .init,
+    push_mu: std.Io.Mutex = .init,
+    push_transfers: std.StringHashMapUnmanaged(PushTransfer) = .empty,
+    push_seq: u64 = 1,
     jobs: std.StringHashMapUnmanaged(*JobEntry) = .empty,
     next_job_seq: u64 = 1,
     supervisor: ?std.Thread = null,
@@ -198,6 +210,14 @@ pub const Runner = struct {
             job.release();
         }
         list.deinit(self.gpa);
+        self.push_mu.lockUncancelable(self.io);
+        var pit = self.push_transfers.iterator();
+        while (pit.next()) |e| {
+            self.gpa.free(e.key_ptr.*);
+            self.gpa.free(e.value_ptr.temp_name);
+        }
+        self.push_transfers.deinit(self.gpa);
+        self.push_mu.unlock(self.io);
         self.gpa.free(self.jobs_dir_path);
         self.gpa.destroy(self);
     }
@@ -524,6 +544,215 @@ pub const Runner = struct {
             .next_offset = next_off,
             .size_bytes = total_size,
             .sha256 = hex_dup,
+        };
+    }
+
+    fn remove_push_transfer(self: *Runner, path: []const u8) void {
+        if (self.push_transfers.fetchRemove(path)) |kv| {
+            self.gpa.free(kv.key);
+            self.gpa.free(kv.value.temp_name);
+        }
+    }
+
+    fn prune_stale_push_transfers(self: *Runner, arena: std.mem.Allocator, now_ms: i64) void {
+        var stale: std.ArrayList([]const u8) = .empty;
+        var it = self.push_transfers.iterator();
+        while (it.next()) |e| {
+            if (now_ms - e.value_ptr.started_ms > push_transfer_stale_ms) {
+                stale.append(arena, e.key_ptr.*) catch break;
+            }
+        }
+        for (stale.items) |path| {
+            const tr = self.push_transfers.get(path) orelse continue;
+            if (split_push_path(arena, path)) |sp| {
+                if (open_parent_dir_nofollow(self.io, sp.root, sp.parent_segs)) |pdir_val| {
+                    var pdir = pdir_val;
+                    pdir.deleteFile(self.io, tr.temp_name) catch {};
+                    pdir.close(self.io);
+                } else |_| {}
+            } else |_| {}
+            self.remove_push_transfer(path);
+        }
+    }
+
+    pub fn push_file(self: *Runner, arena: std.mem.Allocator, req: msg.PushFile) !msg.PushFileReply {
+        if (!is_safe_push_path(req.path)) return error.InvalidPath;
+        if (req.total_size > limits.artifact_max_bytes) return error.FileTooLarge;
+        if (req.offset > req.total_size) return error.InvalidOffset;
+
+        const dec_len = std.base64.standard.Decoder.calcSizeForSlice(req.data_b64) catch return error.InvalidBase64;
+        if (dec_len > req.total_size - req.offset) return error.SizeMismatch;
+
+        const chunk = try arena.alloc(u8, dec_len);
+        if (dec_len > 0) {
+            std.base64.standard.Decoder.decode(chunk, req.data_b64) catch return error.InvalidBase64;
+        }
+
+        if (req.eof) {
+            if (req.sha256) |exp| {
+                if (exp.len != 64) return error.ChecksumMismatch;
+            }
+        }
+
+        const parts = split_push_path(arena, req.path) catch return error.InvalidPath;
+
+        self.push_mu.lockUncancelable(self.io);
+        defer self.push_mu.unlock(self.io);
+
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+
+        var parent_dir = try open_parent_dir_nofollow(self.io, parts.root, parts.parent_segs);
+        defer parent_dir.close(self.io);
+
+        if (parent_dir.statFile(self.io, parts.leaf, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.SymlinkRejected;
+            if (st.kind != .file) return error.NotAFile;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        var part_name: []const u8 = "";
+        var remove_on_exit = false;
+        var renamed = false;
+        defer if (remove_on_exit) {
+            if (!renamed and part_name.len > 0) {
+                parent_dir.deleteFile(self.io, part_name) catch {};
+            }
+            self.remove_push_transfer(req.path);
+        };
+
+        var pf: std.Io.File = undefined;
+        var pf_open = false;
+        defer if (pf_open) pf.close(self.io);
+
+        if (req.offset == 0) {
+            self.prune_stale_push_transfers(arena, now_ms);
+            if (self.push_transfers.contains(req.path)) return error.Busy;
+
+            const seq = self.push_seq;
+            self.push_seq +%= 1;
+            const temp_name = try std.fmt.allocPrint(self.gpa, "{s}.ptpart.{d}", .{ parts.leaf, seq });
+            errdefer self.gpa.free(temp_name);
+            const key_dup = try self.gpa.dupe(u8, req.path);
+            errdefer self.gpa.free(key_dup);
+
+            pf = try parent_dir.createFile(self.io, temp_name, .{
+                .read = true,
+                .truncate = true,
+                .exclusive = true,
+            });
+            errdefer {
+                pf.close(self.io);
+                parent_dir.deleteFile(self.io, temp_name) catch {};
+            }
+            try self.push_transfers.put(self.gpa, key_dup, .{
+                .temp_name = temp_name,
+                .expected_offset = 0,
+                .total_size = req.total_size,
+                .started_ms = now_ms,
+            });
+            pf_open = true;
+            part_name = temp_name;
+            remove_on_exit = true;
+        } else {
+            const tr = self.push_transfers.getPtr(req.path) orelse return error.InvalidChunk;
+            if (now_ms - tr.started_ms > push_transfer_stale_ms) {
+                parent_dir.deleteFile(self.io, tr.temp_name) catch {};
+                self.remove_push_transfer(req.path);
+                return error.InvalidChunk;
+            }
+            if (req.total_size != tr.total_size or req.offset != tr.expected_offset) {
+                return error.InvalidChunk;
+            }
+            part_name = tr.temp_name;
+            remove_on_exit = true;
+            pf = try parent_dir.openFile(self.io, part_name, .{
+                .mode = .read_write,
+                .allow_directory = false,
+                .follow_symlinks = false,
+            });
+            pf_open = true;
+        }
+
+        const pre_st = try pf.stat(self.io);
+        if (pre_st.kind != .file) return error.NotAFile;
+        if (req.offset > 0 and pre_st.size > req.total_size) return error.SizeMismatch;
+
+        if (chunk.len > 0) {
+            try pf.writePositionalAll(self.io, chunk, req.offset);
+        }
+        const written = req.offset + chunk.len;
+        if (self.push_transfers.getPtr(req.path)) |tr| {
+            tr.expected_offset = written;
+        }
+
+        if (!req.eof) {
+            remove_on_exit = false;
+            return .{
+                .path = try arena.dupe(u8, req.path),
+                .written = written,
+                .sha256 = null,
+            };
+        }
+
+        const post_st = try pf.stat(self.io);
+        if (written != req.total_size or post_st.size != req.total_size) {
+            return error.SizeMismatch;
+        }
+
+        var hasher = Sha256.init(.{});
+        var pos: u64 = 0;
+        var hbuf: [32 * 1024]u8 = undefined;
+        while (pos < post_st.size) {
+            const to_read: usize = @intCast(@min(@as(u64, hbuf.len), post_st.size - pos));
+            const n = try pf.readPositionalAll(self.io, hbuf[0..to_read], pos);
+            if (n == 0) break;
+            hasher.update(hbuf[0..n]);
+            pos += n;
+        }
+        if (pos != post_st.size) {
+            return error.SizeMismatch;
+        }
+
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const chars = "0123456789abcdef";
+        var hex: [64]u8 = undefined;
+        for (digest, 0..) |b, i| {
+            hex[i * 2] = chars[b >> 4];
+            hex[i * 2 + 1] = chars[b & 0x0f];
+        }
+
+        if (req.sha256) |exp| {
+            if (!std.ascii.eqlIgnoreCase(exp, &hex)) {
+                return error.ChecksumMismatch;
+            }
+        }
+
+        if (comptime builtin.os.tag != .windows) {
+            if (req.executable) {
+                try pf.setPermissions(self.io, .fromMode(0o755));
+            }
+        }
+        try pf.sync(self.io);
+        pf.close(self.io);
+        pf_open = false;
+
+        if (parent_dir.statFile(self.io, parts.leaf, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.SymlinkRejected;
+            if (st.kind != .file) return error.NotAFile;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        try std.Io.Dir.rename(parent_dir, part_name, parent_dir, parts.leaf, self.io);
+        renamed = true;
+        return .{
+            .path = try arena.dupe(u8, req.path),
+            .written = written,
+            .sha256 = try arena.dupe(u8, &hex),
         };
     }
 
@@ -1009,6 +1238,107 @@ fn supervise_one(self: *Runner, arena: std.mem.Allocator, job: *JobEntry) void {
     job.mu.lockUncancelable(job.io);
     job.last_renew_ms = now;
     job.mu.unlock(job.io);
+}
+
+fn windows_root_len(path: []const u8) usize {
+    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) {
+        return 3;
+    }
+    if (path.len >= 2 and (path[0] == '\\' or path[0] == '/') and (path[1] == '\\' or path[1] == '/')) {
+        var i: usize = 2;
+        while (i < path.len and path[i] != '\\' and path[i] != '/') : (i += 1) {}
+        if (i == 2 or i >= path.len) return 0;
+        i += 1;
+        const share_start = i;
+        while (i < path.len and path[i] != '\\' and path[i] != '/') : (i += 1) {}
+        if (i == share_start) return 0;
+        if (i < path.len) i += 1;
+        return i;
+    }
+    return 0;
+}
+
+fn is_safe_push_path(path: []const u8) bool {
+    if (path.len == 0 or path.len > 4096) return false;
+    if (std.mem.findScalar(u8, path, 0) != null) return false;
+    if (!std.fs.path.isAbsolute(path)) return false;
+    const last = path[path.len - 1];
+    if (last == '/' or last == '\\') return false;
+    if (std.mem.endsWith(u8, path, ".ptpart")) return false;
+    var segs = std.mem.tokenizeAny(u8, path, "/\\");
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    if (comptime builtin.os.tag == .windows) {
+        const rlen = windows_root_len(path);
+        if (rlen == 0 or rlen >= path.len) return false;
+    } else {
+        if (path[0] != '/' or path.len < 2) return false;
+    }
+    return true;
+}
+
+const SplitPushPath = struct {
+    root: []const u8,
+    parent_segs: []const []const u8,
+    leaf: []const u8,
+};
+
+fn split_push_path(arena: std.mem.Allocator, path: []const u8) !SplitPushPath {
+    const root_len: usize = if (comptime builtin.os.tag == .windows) windows_root_len(path) else 1;
+    if (root_len == 0 or root_len >= path.len) return error.InvalidPath;
+    const root = path[0..root_len];
+    const rest = path[root_len..];
+
+    var segs: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, rest, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+        try segs.append(arena, seg);
+    }
+    if (segs.items.len == 0) return error.InvalidPath;
+    const leaf = segs.items[segs.items.len - 1];
+    if (std.mem.endsWith(u8, leaf, ".ptpart")) return error.InvalidPath;
+    return .{
+        .root = root,
+        .parent_segs = segs.items[0 .. segs.items.len - 1],
+        .leaf = leaf,
+    };
+}
+
+fn open_parent_dir_nofollow(
+    io: std.Io,
+    root: []const u8,
+    parent_segs: []const []const u8,
+) !std.Io.Dir {
+    var cur = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    errdefer cur.close(io);
+
+    for (parent_segs) |seg| {
+        if (seg.len == 0) continue;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+
+        if (cur.statFile(io, seg, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.SymlinkRejected;
+            if (st.kind != .directory) return error.NotDir;
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                cur.createDir(io, seg, .default_dir) catch |cerr| switch (cerr) {
+                    error.PathAlreadyExists => {},
+                    else => return cerr,
+                };
+                const st = try cur.statFile(io, seg, .{ .follow_symlinks = false });
+                if (st.kind == .sym_link) return error.SymlinkRejected;
+                if (st.kind != .directory) return error.NotDir;
+            },
+            else => return err,
+        }
+
+        const next = try cur.openDir(io, seg, .{ .follow_symlinks = false });
+        cur.close(io);
+        cur = next;
+    }
+    return cur;
 }
 
 fn is_safe_artifact_rel(rel: []const u8) bool {
