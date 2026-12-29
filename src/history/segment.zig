@@ -829,9 +829,12 @@ pub fn build_snippet(
     var best_n: usize = 0;
     for (merged.items, 0..) |m, i| {
         const from = m.start -| lead;
+        const from_prefix_len: usize = if (from > 0) 3 else 0;
+        const from_max_no_suffix = snippet_max_bytes -| from_prefix_len;
+        const from_win_max = if (text.len - from <= from_max_no_suffix) from_max_no_suffix else from_max_no_suffix -| 3;
         var cnt: usize = 0;
         for (merged.items[i..]) |m2| {
-            if (m2.end <= from + snippet_max_bytes) cnt += 1 else break;
+            if (m2.end <= from + from_win_max) cnt += 1 else break;
         }
         if (cnt > best_n) {
             best_n = cnt;
@@ -839,22 +842,79 @@ pub fn build_snippet(
         }
     }
     while (start > 0 and (text[start] & 0xc0) == 0x80) start -= 1;
-    var end = @min(start + snippet_max_bytes, text.len);
-    while (end > start and (text[end - 1] & 0xc0) == 0x80) end -= 1;
-    if (end < text.len and (text[end] & 0xc0) == 0x80) {
-        while (end > start and (text[end] & 0xc0) == 0x80) end -= 1;
+    if (start > 0) {
+        const init_max_no_suffix = snippet_max_bytes -| 3;
+        const init_win_max = if (text.len - start <= init_max_no_suffix) init_max_no_suffix else init_max_no_suffix -| 3;
+        var first_hl_start: usize = text.len;
+        for (merged.items) |m| {
+            if (m.start >= start and m.end <= start + init_win_max) {
+                first_hl_start = m.start;
+                break;
+            }
+        }
+        const snap_limit = @min(start + 24, first_hl_start);
+        var s = start;
+        if (std.ascii.isWhitespace(text[s])) {
+            while (s < first_hl_start and std.ascii.isWhitespace(text[s])) : (s += 1) {}
+            if (s < text.len) start = s;
+        } else if (!std.ascii.isWhitespace(text[s - 1])) {
+            while (s < snap_limit and !std.ascii.isWhitespace(text[s])) : (s += 1) {}
+            if (s < text.len and std.ascii.isWhitespace(text[s])) {
+                while (s < first_hl_start and std.ascii.isWhitespace(text[s])) : (s += 1) {}
+                if (s < text.len) start = s;
+            }
+        }
     }
 
-    const window = text[start..end];
-    var flat = try arena.alloc(u8, window.len);
-    for (window, 0..) |c, idx| {
-        flat[idx] = if (c < 0x20 or c == ' ') ' ' else c;
+    // Reserve bytes for leading/trailing "..." so total snippet length never exceeds snippet_max_bytes.
+    const prefix_len: usize = if (start > 0) 3 else 0;
+    const max_no_suffix = snippet_max_bytes -| prefix_len;
+    var end: usize = if (text.len - start <= max_no_suffix)
+        text.len
+    else
+        start + (max_no_suffix -| 3);
+    if (end < text.len) {
+        while (end > start and (text[end] & 0xc0) == 0x80) end -= 1;
     }
+    if (end < text.len) {
+        var last_hl_end: usize = start;
+        for (merged.items) |m| {
+            if (m.start >= start and m.end <= end) {
+                last_hl_end = @max(last_hl_end, m.end);
+            }
+        }
+        var e = end;
+        if (!std.ascii.isWhitespace(text[end])) {
+            const back_floor = @max(end -| 24, @max(start, last_hl_end));
+            while (e > back_floor and !std.ascii.isWhitespace(text[e - 1])) : (e -= 1) {}
+            if (e > start and (e > back_floor or std.ascii.isWhitespace(text[e - 1]))) {
+                while (e > start and e > last_hl_end and std.ascii.isWhitespace(text[e - 1])) : (e -= 1) {}
+                if (e > start) end = e;
+            }
+        } else {
+            while (e > start and e > last_hl_end and std.ascii.isWhitespace(text[e - 1])) : (e -= 1) {}
+            if (e > start) end = e;
+        }
+    }
+
+    const prefix: []const u8 = if (start > 0) "..." else "";
+    const suffix: []const u8 = if (end < text.len) "..." else "";
+    const window = text[start..end];
+    var flat = try arena.alloc(u8, prefix.len + window.len + suffix.len);
+    tiger.assert(flat.len <= snippet_max_bytes);
+    if (prefix.len > 0) @memcpy(flat[0..prefix.len], prefix);
+    for (window, 0..) |c, idx| {
+        flat[prefix.len + idx] = if (c < 0x20 or c == ' ') ' ' else c;
+    }
+    if (suffix.len > 0) @memcpy(flat[prefix.len + window.len ..], suffix);
 
     var hl: std.ArrayList(HighlightSpan) = .empty;
     for (merged.items) |m| {
         if (m.start >= start and m.end <= end) {
-            try hl.append(arena, .{ .start = m.start - start, .end = m.end - start });
+            try hl.append(arena, .{
+                .start = prefix.len + (m.start - start),
+                .end = prefix.len + (m.end - start),
+            });
         }
     }
     return .{ .text = flat, .highlights = hl.items };

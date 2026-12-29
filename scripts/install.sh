@@ -236,7 +236,19 @@ main() {
 	fi
 	say "releases/current -> $TAG"
 
-	local path_line=${PATH//%/%%}
+	local rest=$PATH dedup_path='' p_entry
+	while [ -n "$rest" ]; do
+		case "$rest" in
+		*:*) p_entry=${rest%%:*}; rest=${rest#*:} ;;
+		*) p_entry=$rest; rest='' ;;
+		esac
+		[ -n "$p_entry" ] || continue
+		case ":$dedup_path:" in
+		*":$p_entry:"*) ;;
+		*) dedup_path=${dedup_path:+$dedup_path:}$p_entry ;;
+		esac
+	done
+	local path_line=${dedup_path//%/%%}
 	cat >"$unit.tmp-$$" <<-EOF
 	$MARK
 	[Unit]
@@ -255,6 +267,8 @@ main() {
 	ExecStart=$exec_path $serve_args
 	Restart=on-failure
 	RestartSec=5
+	KillMode=mixed
+	TimeoutStopSec=30
 
 	[Install]
 	WantedBy=default.target

@@ -14,6 +14,7 @@ pub const HandoffContext = struct {
     last_status: ?[]const u8 = null,
     budget_used: u64 = 0,
     budget_limit: ?u64 = null,
+    notes: ?[]const u8 = null,
     pending_mail: ?[]const u8 = null,
     active_children: ?[]const u8 = null,
     history_hits: ?[]const u8 = null,
@@ -97,6 +98,7 @@ pub fn write_handoff(
     try out.appendSlice(gpa, summary);
     try out.appendSlice(gpa, "\n");
 
+    try append_section(gpa, &out, "Persistent notes", ctx.notes, false);
     try append_section(gpa, &out, "Pending inbox", ctx.pending_mail, false);
     try append_section(gpa, &out, "Active children", ctx.active_children, false);
     try append_section(gpa, &out, "Recent commits", ctx.recent_commits, true);

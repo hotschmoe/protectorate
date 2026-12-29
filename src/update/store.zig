@@ -39,6 +39,292 @@ pub const ProbationOutcome = union(enum) {
     unhealthy_no_previous: struct { active: []const u8 },
 };
 
+pub const PruneReport = struct {
+    removed_count: usize = 0,
+    freed_bytes: u64 = 0,
+    items: []const []const u8 = &.{},
+};
+
+pub fn has_version_dirs(io: std.Io, dir_path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "v")) continue;
+        var kind = entry.kind;
+        if (kind == .unknown) {
+            const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            kind = st.kind;
+        }
+        if (kind == .directory) return true;
+    }
+    return false;
+}
+
+pub fn has_probation_file(io: std.Io, releases_dir_path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, releases_dir_path, .{}) catch return false;
+    defer dir.close(io);
+    _ = dir.statFile(io, "probation.json", .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+pub fn kept_release_tags(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    releases_dir_path: []const u8,
+    extra_keep_tags: []const []const u8,
+) ![]const []const u8 {
+    var rel_dir = std.Io.Dir.cwd().openDir(io, releases_dir_path, .{}) catch {
+        return error.RetentionMetadataUnavailable;
+    };
+    defer rel_dir.close(io);
+
+    var keep: std.ArrayList([]const u8) = .empty;
+    var has_current = false;
+
+    if (read_marker(arena, io, rel_dir, "current.txt")) |tag| {
+        if (is_valid_release_tag(tag)) {
+            try append_unique_tag(arena, &keep, tag);
+            has_current = true;
+        }
+    }
+
+    if (comptime builtin.os.tag != .windows) {
+        var link_buf: [512]u8 = undefined;
+        if (rel_dir.readLink(io, "current", &link_buf)) |n| {
+            const target = std.fs.path.basename(std.mem.trim(u8, link_buf[0..n], " \t\r\n"));
+            if (is_valid_release_tag(target)) {
+                try append_unique_tag(arena, &keep, target);
+                has_current = true;
+            }
+        } else |_| {}
+    }
+
+    if (!has_current) {
+        return error.RetentionMetadataUnavailable;
+    }
+
+    if (read_marker(arena, io, rel_dir, "previous.txt")) |tag| {
+        if (is_valid_release_tag(tag)) {
+            try append_unique_tag(arena, &keep, tag);
+        }
+    }
+
+    if (comptime builtin.os.tag != .windows) {
+        var link_buf: [512]u8 = undefined;
+        if (rel_dir.readLink(io, "previous", &link_buf)) |n| {
+            const target = std.fs.path.basename(std.mem.trim(u8, link_buf[0..n], " \t\r\n"));
+            if (is_valid_release_tag(target)) {
+                try append_unique_tag(arena, &keep, target);
+            }
+        } else |_| {}
+    }
+
+    if (rel_dir.readFileAlloc(io, "probation.json", arena, .limited(64 * 1024))) |raw| {
+        const val = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch {
+            return error.RetentionMetadataUnavailable;
+        };
+        if (val != .object) return error.RetentionMetadataUnavailable;
+        if (val.object.get("active")) |av| {
+            if (av == .string) {
+                const tr = std.mem.trim(u8, av.string, " \t\r\n");
+                if (is_valid_release_tag(tr)) try append_unique_tag(arena, &keep, tr);
+            } else if (av != .null) {
+                return error.RetentionMetadataUnavailable;
+            }
+        }
+        if (val.object.get("previous")) |pv| {
+            if (pv == .string) {
+                const tr = std.mem.trim(u8, pv.string, " \t\r\n");
+                if (is_valid_release_tag(tr)) try append_unique_tag(arena, &keep, tr);
+            } else if (pv != .null) {
+                return error.RetentionMetadataUnavailable;
+            }
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return error.RetentionMetadataUnavailable,
+    }
+
+    for (extra_keep_tags) |extra| {
+        const tr = std.mem.trim(u8, extra, " \t\r\n");
+        if (tr.len > 0) try append_unique_tag(arena, &keep, tr);
+    }
+
+    return keep.items;
+}
+
+pub fn prune_releases(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    releases_dir_path: []const u8,
+    extra_keep_tags: []const []const u8,
+    dry_run: bool,
+) !PruneReport {
+    var rel_dir = std.Io.Dir.cwd().openDir(io, releases_dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    defer rel_dir.close(io);
+
+    const keep = try kept_release_tags(arena, io, releases_dir_path, extra_keep_tags);
+
+    var candidates: std.ArrayList([]const u8) = .empty;
+    var it = rel_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (is_release_control_name(entry.name)) continue;
+        var kind = entry.kind;
+        if (kind == .unknown) {
+            const st = rel_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            kind = st.kind;
+        }
+        if (kind != .directory) continue;
+        if (!std.mem.startsWith(u8, entry.name, "v")) continue;
+        if (contains_tag(keep, entry.name)) continue;
+        if (!is_managed_release_dir(io, rel_dir, entry.name)) continue;
+        try candidates.append(arena, try arena.dupe(u8, entry.name));
+    }
+
+    std.mem.sort([]const u8, candidates.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+
+    var items: std.ArrayList([]const u8) = .empty;
+    var freed_bytes: u64 = 0;
+    for (candidates.items) |name| {
+        const bytes = dir_size_bytes(arena, io, rel_dir, name);
+        if (!dry_run) {
+            try rel_dir.deleteTree(io, name);
+        }
+        try items.append(arena, name);
+        freed_bytes += bytes;
+    }
+
+    return .{
+        .removed_count = items.items.len,
+        .freed_bytes = freed_bytes,
+        .items = items.items,
+    };
+}
+
+pub fn prune_clients(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    clients_dir_path: []const u8,
+    keep_tags: []const []const u8,
+    dry_run: bool,
+) !PruneReport {
+    if (keep_tags.len == 0) return error.RetentionMetadataUnavailable;
+
+    var clients_dir = std.Io.Dir.cwd().openDir(io, clients_dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    defer clients_dir.close(io);
+
+    var candidates: std.ArrayList([]const u8) = .empty;
+    var it = clients_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, "current")) continue;
+        if (!std.mem.startsWith(u8, entry.name, "v")) continue;
+        var kind = entry.kind;
+        if (kind == .unknown) {
+            const st = clients_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            kind = st.kind;
+        }
+        if (kind != .directory) continue;
+        if (!contains_tag(keep_tags, entry.name)) {
+            try candidates.append(arena, try arena.dupe(u8, entry.name));
+        }
+    }
+
+    std.mem.sort([]const u8, candidates.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+
+    var items: std.ArrayList([]const u8) = .empty;
+    var freed_bytes: u64 = 0;
+    for (candidates.items) |name| {
+        const bytes = dir_size_bytes(arena, io, clients_dir, name);
+        if (!dry_run) {
+            try clients_dir.deleteTree(io, name);
+        }
+        try items.append(arena, name);
+        freed_bytes += bytes;
+    }
+
+    return .{
+        .removed_count = items.items.len,
+        .freed_bytes = freed_bytes,
+        .items = items.items,
+    };
+}
+
+fn is_valid_release_tag(tag: []const u8) bool {
+    if (tag.len == 0) return false;
+    if (std.mem.eql(u8, tag, ".") or std.mem.eql(u8, tag, "..")) return false;
+    for (tag) |c| {
+        if (c == 0 or c == '/' or c == '\\') return false;
+    }
+    return true;
+}
+
+fn is_managed_release_dir(io: std.Io, rel_dir: std.Io.Dir, name: []const u8) bool {
+    var sub = rel_dir.openDir(io, name, .{ .follow_symlinks = false }) catch return false;
+    defer sub.close(io);
+    const binaries = [_][]const u8{
+        "protectorate",
+        "protectorate.exe",
+        "protectorate-node",
+        "protectorate-node.exe",
+    };
+    for (binaries) |bin_name| {
+        const st = sub.statFile(io, bin_name, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind == .file) return true;
+    }
+    return false;
+}
+
+fn is_release_control_name(name: []const u8) bool {
+    return std.mem.eql(u8, name, "current") or
+        std.mem.eql(u8, name, "previous") or
+        std.mem.eql(u8, name, "current.txt") or
+        std.mem.eql(u8, name, "previous.txt") or
+        std.mem.eql(u8, name, "probation.json");
+}
+
+fn contains_tag(tags: []const []const u8, needle: []const u8) bool {
+    for (tags) |t| {
+        if (std.mem.eql(u8, t, needle)) return true;
+    }
+    return false;
+}
+
+fn append_unique_tag(arena: std.mem.Allocator, list: *std.ArrayList([]const u8), raw: []const u8) !void {
+    const tr = std.mem.trim(u8, raw, " \t\r\n");
+    if (tr.len == 0) return;
+    if (contains_tag(list.items, tr)) return;
+    try list.append(arena, try arena.dupe(u8, tr));
+}
+
+fn dir_size_bytes(arena: std.mem.Allocator, io: std.Io, parent: std.Io.Dir, sub_path: []const u8) u64 {
+    var sub = parent.openDir(io, sub_path, .{ .iterate = true, .follow_symlinks = false }) catch return 0;
+    defer sub.close(io);
+    var walker = sub.walk(arena) catch return 0;
+    defer walker.deinit();
+    var total: u64 = 0;
+    while (walker.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        const st = entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false }) catch continue;
+        total += st.size;
+    }
+    return total;
+}
+
 pub const DownloadedAsset = struct {
     bytes: []u8,
     sha256_hex: [64]u8,

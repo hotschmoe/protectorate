@@ -61,6 +61,7 @@ abstract class HubClient {
   Future<Preview> startPreview(StartPreviewRequest req);
   Future<Preview> registerPreview(RegisterPreviewRequest req);
   Future<void> stopPreview(String idOrName);
+  Future<HubPruneResult> hubPrune({bool dryRun = false, bool compactHistory = true});
   Future<void> markEventsRead();
 
   void close();

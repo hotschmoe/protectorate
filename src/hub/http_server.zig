@@ -80,8 +80,9 @@ const dispatch_failed_body = "{\"error\":{\"code\":\"internal\",\"message\":\"di
 const cors_preflight = "access-control-allow-methods: GET, POST, OPTIONS\r\naccess-control-allow-headers: Authorization, Content-Type\r\n";
 
 const long_methods = [_][]const u8{
-    "Wait",            "EnvoyWait",   "AcquireLease", "UpdateNodes", "UpdateHub",
-    "UpdateHarnesses", "SpawnSleeve", "RemoveSleeve", "GitPush",     "RunJob",
+    "Wait",            "EnvoyWait",     "AcquireLease", "UpdateNodes", "UpdateHub",
+    "UpdateHarnesses", "SpawnSleeve",   "RemoveSleeve", "GitPush",     "RunJob",
+    "PushNodeFile",    "HubPrune",      "GetSleeveDiff", "CheckPreviews",
 };
 
 fn is_long_method(name: []const u8) bool {
@@ -402,7 +403,32 @@ pub const HttpServer = struct {
                 },
                 .ip6 => |v6| .{ .address = v6.bytes, .port = v6.port, .family = .ipv6 },
             };
-            const bound = try Backend.listen(endpoint, backlog);
+            const bound = blk: {
+                const retry_deadline_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds() + 15_000;
+                var logged_wait = false;
+                var ok_retried = false;
+                while (true) {
+                    if (Backend.listen(endpoint, backlog)) |b| {
+                        break :blk b;
+                    } else |err| {
+                        if (index != 1 or err != error.ListenFailed) return err;
+                        if (rt.stopping.load(.acquire)) return err;
+                        const probe_res = probe_bind_error(io, address);
+                        if (probe_res == .ok) {
+                            if (ok_retried) return err;
+                            ok_retried = true;
+                            continue;
+                        }
+                        if (probe_res != .addr_not_available) return err;
+                        if (std.Io.Clock.awake.now(io).toMilliseconds() >= retry_deadline_ms) return err;
+                        if (!logged_wait) {
+                            logged_wait = true;
+                            std.log.warn("http: proxy listener {s} not yet available; retrying up to 15s", .{text});
+                        }
+                        io.sleep(.fromMilliseconds(500), .awake) catch return err;
+                    }
+                }
+            };
             errdefer Backend.close_now(bound.socket);
             const dup_host = try a.dupe(u8, hp.host);
             const l = &self.listeners[self.listener_count];
@@ -1583,6 +1609,17 @@ fn ip_matches_any(peer: std.Io.net.IpAddress, allowed: []const std.Io.net.IpAddr
         }
     }
     return false;
+}
+
+const BindProbe = enum { ok, addr_not_available, other };
+
+fn probe_bind_error(io: std.Io, address: std.Io.net.IpAddress) BindProbe {
+    var srv = address.listen(io, .{ .reuse_address = true }) catch |err| return switch (err) {
+        error.AddressUnavailable => .addr_not_available,
+        else => .other,
+    };
+    srv.deinit(io);
+    return .ok;
 }
 
 fn parse_host_port(raw: []const u8, def_port: u16) struct { host: []const u8, port: u16 } {

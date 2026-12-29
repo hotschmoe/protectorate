@@ -291,6 +291,35 @@ pub fn dispatch(
         if (!sleeve_can_access(rt, principal, sid)) return err_json(rt.gpa, .forbidden, "sleeve access denied");
         rt.commit(.{ .drop_queued = .{ .sleeve_id = sid } }) catch return err_json(rt.gpa, .not_found, "sleeve not found");
         return ok_json(rt.gpa, schema.Empty{});
+    } else if (std.mem.eql(u8, method, "GetSleeveDiff")) {
+        const req = schema.decode_arena(schema.SleeveDiffRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        if (!sleeve_can_access(rt, principal, sid)) return err_json(rt.gpa, .forbidden, "sleeve access denied");
+        var sl_path: ?[]const u8 = null;
+        {
+            rt.state_mu.lockUncancelable(rt.io);
+            defer rt.state_mu.unlock(rt.io);
+            if (rt.core_state.sleeves.get(sid)) |sl| {
+                if (sl.lifecycle != .removed) sl_path = try a.dupe(u8, sl.path);
+            }
+        }
+        const workdir = sl_path orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        const dr = git.inspect_diff(a, rt.io, workdir, req.stat_only, req.base_ref, 256 * 1024) catch |err| return switch (err) {
+            error.InvalidRef => err_json(rt.gpa, .invalid, "invalid base ref"),
+            error.GitDiffFailed => err_json(rt.gpa, .invalid, "git diff failed"),
+            error.GitStatusFailed => err_json(rt.gpa, .internal, "git status failed"),
+            else => err_json(rt.gpa, .internal, @errorName(err)),
+        };
+        return ok_json(rt.gpa, schema.SleeveDiff{
+            .sleeve_id = sid,
+            .branch = dr.branch,
+            .head = dr.head,
+            .status = dr.status,
+            .recent_commits = dr.recent_commits,
+            .diff_stat = dr.diff_stat,
+            .diff = dr.diff,
+            .truncated = dr.truncated,
+        });
     } else if (std.mem.eql(u8, method, "GetTranscript")) {
         const req = schema.decode_arena(schema.GetTranscriptRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
@@ -798,54 +827,75 @@ pub fn dispatch(
     } else if (std.mem.eql(u8, method, "RunJob")) {
         const req = schema.decode_arena(schema.RunJobRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         if (req.argv.len == 0) return err_json(rt.gpa, .invalid, "argv must not be empty");
+        var resolved_node_opt: ?[]const u8 = null;
+        switch (req.target) {
+            .node => |n| {
+                const nid = rt.resolve_node_id(a, n.node_id) orelse
+                    return err_json(rt.gpa, .not_found, "unknown or removed node");
+                rt.state_mu.lockUncancelable(rt.io);
+                const valid = if (rt.core_state.nodes.get(nid)) |nr| nr.approved and !nr.removed else false;
+                rt.state_mu.unlock(rt.io);
+                if (!valid) return err_json(rt.gpa, .not_found, "unknown or removed node");
+                resolved_node_opt = nid;
+            },
+            else => {},
+        }
         const job_summary = try std.mem.join(a, " ", req.argv);
         if (rt.gate_d9(a, principal, .run_job, job_summary)) |_| {} else |err| {
             return map_d9_err(rt.gpa, err);
         }
         const jid = try rt.gen_id(a, "job");
-        const resolved_node_opt: ?[]const u8 = switch (req.target) {
-            .node => |n| rt.resolve_node_id(a, n.node_id) orelse n.node_id,
-            else => null,
-        };
         const tarch_opt: ?[]const u8 = switch (req.target) {
             .arch => |ar| ar.arch,
             else => null,
         };
+        var meta_owned = true;
         const target_copy: schema.JobTarget = switch (req.target) {
             .node => .{ .node = .{ .node_id = try rt.gpa.dupe(u8, resolved_node_opt.?) } },
             .arch => .{ .arch = .{ .arch = try rt.gpa.dupe(u8, tarch_opt.?) } },
             .unknown => .{ .arch = .{ .arch = try rt.gpa.dupe(u8, "x86_64") } },
         };
-        errdefer switch (target_copy) {
+        errdefer if (meta_owned) switch (target_copy) {
             .node => |n| rt.gpa.free(n.node_id),
             .arch => |ar| rt.gpa.free(ar.arch),
             .unknown => {},
         };
         const log_path = try std.fmt.allocPrint(rt.gpa, "{s}/{s}.log", .{ rt.hub_home.artifacts_path, jid });
-        errdefer rt.gpa.free(log_path);
+        errdefer if (meta_owned) rt.gpa.free(log_path);
 
         const argv_c = try rt.gpa.alloc([]const u8, req.argv.len);
         var argv_init: usize = 0;
-        errdefer {
+        errdefer if (meta_owned) {
             for (argv_c[0..argv_init]) |s| rt.gpa.free(s);
             if (argv_c.len > 0) rt.gpa.free(argv_c);
-        }
+        };
         for (req.argv, 0..) |s, i| {
             argv_c[i] = try rt.gpa.dupe(u8, s);
             argv_init += 1;
         }
         const arts_c = try rt.gpa.alloc([]const u8, req.artifacts.len);
         var arts_init: usize = 0;
-        errdefer {
+        errdefer if (meta_owned) {
             for (arts_c[0..arts_init]) |s| rt.gpa.free(s);
             if (arts_c.len > 0) rt.gpa.free(arts_c);
-        }
+        };
         for (req.artifacts, 0..) |s, i| {
             arts_c[i] = try rt.gpa.dupe(u8, s);
             arts_init += 1;
         }
         const cwd_copy: ?[]const u8 = if (req.cwd) |c| try rt.gpa.dupe(u8, c) else null;
-        errdefer if (cwd_copy) |c| rt.gpa.free(c);
+        errdefer if (meta_owned) {
+            if (cwd_copy) |c| rt.gpa.free(c);
+        };
+
+        const req_by: []const u8 = if (principal) |p| switch (p) {
+            .owner, .device => "owner",
+            .envoy => "envoy",
+            .sleeve => "sleeve",
+        } else "owner";
+        const req_by_copy = try rt.gpa.dupe(u8, req_by);
+        errdefer if (meta_owned) rt.gpa.free(req_by_copy);
+        const now_ms = std.Io.Clock.real.now(rt.io).toMilliseconds();
 
         try rt.put_job_meta(jid, .{
             .target = target_copy,
@@ -853,7 +903,8 @@ pub fn dispatch(
             .cwd = cwd_copy,
             .decl_artifacts = arts_c,
             .log_path = log_path,
-            .started_at_ms = std.Io.Clock.real.now(rt.io).toMilliseconds(),
+            .queued_at_ms = now_ms,
+            .started_at_ms = now_ms,
             .timeout_secs = req.timeout_secs,
             .exclusive = req.exclusive,
             .slots = if (req.slots == 0) 1 else req.slots,
@@ -862,13 +913,14 @@ pub fn dispatch(
             .wait_ms = if (req.wait_ms) |w| @intCast(w) else null,
             .lease_ttl_ms = if (req.lease_ttl_ms) |t| @intCast(t) else null,
             .parent_epoch = req.parent_epoch,
+            .requested_by = req_by_copy,
         });
+        meta_owned = false;
 
-        const req_by: []const u8 = if (principal) |p| switch (p) {
-            .owner, .device => "owner",
-            .envoy => "envoy",
-            .sleeve => "sleeve",
-        } else "owner";
+        rt.try_save_job_meta(jid) catch |err| {
+            rt.remove_job_meta(jid);
+            return err_json(rt.gpa, .internal, @errorName(err));
+        };
 
         rt.commit(.{ .job_queued = .{
             .job_id = jid,
@@ -883,11 +935,55 @@ pub fn dispatch(
             .maintenance = req.maintenance,
         } }) catch |err| {
             rt.remove_job_meta(jid);
+            rt.save_job_meta();
             return map_commit_err(rt.gpa, err);
         };
 
         const jv = (try rt.view_job(a, jid)) orelse return err_json(rt.gpa, .not_found, "job missing");
         return ok_json(rt.gpa, jv);
+    } else if (std.mem.eql(u8, method, "PushNodeFile")) {
+        const req = schema.decode_arena(schema.PushNodeFileRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        if (req.local_path.len == 0 or req.remote_path.len == 0) return err_json(rt.gpa, .invalid, "local_path and remote_path are required");
+        const nid = rt.resolve_node_id(a, req.node_id) orelse return err_json(rt.gpa, .not_found, "unknown or removed node");
+        {
+            rt.state_mu.lockUncancelable(rt.io);
+            const valid = if (rt.core_state.nodes.get(nid)) |nr| nr.approved and !nr.removed else false;
+            rt.state_mu.unlock(rt.io);
+            if (!valid) return err_json(rt.gpa, .not_found, "unknown or removed node");
+        }
+        var local_path = req.local_path;
+        if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| {
+                var ws_path: ?[]const u8 = null;
+                rt.state_mu.lockUncancelable(rt.io);
+                if (rt.core_state.sleeves.get(caller_sid)) |csl| {
+                    ws_path = a.dupe(u8, csl.path) catch null;
+                }
+                rt.state_mu.unlock(rt.io);
+                const ws = ws_path orelse return err_json(rt.gpa, .not_found, "sleeve workspace not found");
+                const joined = if (std.fs.path.isAbsolute(req.local_path)) req.local_path else try std.fs.path.join(a, &.{ ws, req.local_path });
+                const real_local = std.Io.Dir.cwd().realPathFileAlloc(rt.io, joined, a) catch return err_json(rt.gpa, .not_found, "local file not found");
+                const real_ws = std.Io.Dir.cwd().realPathFileAlloc(rt.io, ws, a) catch return err_json(rt.gpa, .not_found, "sleeve workspace not found");
+                const run_tmp_raw = try std.fs.path.join(a, &.{ rt.hub_home.run_path, caller_sid, "tmp" });
+                const real_tmp = std.Io.Dir.cwd().realPathFileAlloc(rt.io, run_tmp_raw, a) catch null;
+                const in_ws = path_within(real_local, real_ws);
+                const in_tmp = if (real_tmp) |rtmp| path_within(real_local, rtmp) else false;
+                if (!in_ws and !in_tmp) return err_json(rt.gpa, .forbidden, "sleeves may only push files from their own workspace or tmp dir");
+                local_path = real_local;
+            },
+            else => {},
+        };
+        const summary = try std.fmt.allocPrint(a, "push {s} -> {s}:{s}", .{ local_path, nid, req.remote_path });
+        if (rt.gate_d9(a, principal, .run_job, summary)) |_| {} else |err| {
+            return map_d9_err(rt.gpa, err);
+        }
+        const res = rt.fleet_srv.push_file(a, nid, local_path, req.remote_path, req.executable) catch |err| return map_fleet_err(rt.gpa, err);
+        return ok_json(rt.gpa, schema.PushNodeFileResult{
+            .node_id = nid,
+            .remote_path = req.remote_path,
+            .size_bytes = res.size_bytes,
+            .sha256 = res.sha256,
+        });
     } else if (std.mem.eql(u8, method, "ListJobs")) {
         const req = schema.decode_arena(schema.ListJobsRequest, a, body) catch schema.ListJobsRequest{};
         const st = try rt.view_state(a);
@@ -1223,10 +1319,36 @@ pub fn dispatch(
         return ok_json(rt.gpa, schema.HistoryRead{ .docs = docs, .more = rr.more });
     } else if (std.mem.eql(u8, method, "GetDoctor")) {
         var rep = try doctor.run_checks(a, rt.io, rt.env.get("HOME"));
+        const hs = try a.alloc(schema.DoctorHarness, rep.harnesses.len);
+        @memcpy(hs, rep.harnesses);
+        var probs: std.ArrayList([]const u8) = .empty;
+        try probs.appendSlice(a, rep.problems);
+        const qs = rt.copy_cached_quotas(a) catch &.{};
+        for (qs) |q| {
+            if (q.reading != .@"error") continue;
+            const hname: []const u8 = switch (q.subscription) {
+                .claude => "claude",
+                .codex => "codex",
+                .grok => "grok",
+                .antigravity => "antigravity",
+                else => continue,
+            };
+            const note = if (q.note.len > 0) q.note else "quota/login error";
+            for (hs) |*h| {
+                if (!std.mem.eql(u8, h.name, hname)) continue;
+                h.eligible = false;
+                const reasons = try a.alloc([]const u8, h.reasons.len + 1);
+                @memcpy(reasons[0..h.reasons.len], h.reasons);
+                reasons[h.reasons.len] = note;
+                h.reasons = reasons;
+                try probs.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ h.name, note }));
+            }
+        }
+        rep.harnesses = hs;
+        const capped = rt.history.capped_summary(a) catch &.{};
+        try probs.appendSlice(a, capped);
         if (rt.hub_home.config.sleeve_devices.len > 0) {
             var devs: std.ArrayList([]const u8) = .empty;
-            var probs: std.ArrayList([]const u8) = .empty;
-            try probs.appendSlice(a, rep.problems);
             for (rt.hub_home.config.sleeve_devices) |dp| {
                 if (runtime.Runtime.stat_device_inode(rt.io, dp)) |ino| {
                     try devs.append(a, try std.fmt.allocPrint(a, "{s}: present (ino {d})", .{ dp, ino }));
@@ -1236,9 +1358,20 @@ pub fn dispatch(
                 }
             }
             rep.sleeve_devices = devs.items;
-            rep.problems = probs.items;
         }
+        rep.problems = probs.items;
         return ok_json(rt.gpa, rep);
+    } else if (std.mem.eql(u8, method, "HubPrune")) {
+        const trimmed_body = std.mem.trim(u8, body, " \t\r\n");
+        const req: schema.HubPruneRequest = if (trimmed_body.len == 0 or std.mem.eql(u8, trimmed_body, "{}"))
+            .{}
+        else
+            schema.decode_arena(schema.HubPruneRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const res = rt.prune_hub(a, req) catch |err| return switch (err) {
+            error.RetentionMetadataUnavailable => err_json(rt.gpa, .unavailable, "release retention metadata unavailable"),
+            else => err_json(rt.gpa, .internal, @errorName(err)),
+        };
+        return ok_json(rt.gpa, res);
     } else if (std.mem.eql(u8, method, "UpdateHarnesses")) {
         const req = schema.decode_arena(schema.UpdateHarnessesRequest, a, body) catch schema.UpdateHarnessesRequest{};
         const progs = try rt.update_harnesses(a, req.programs);
@@ -1266,6 +1399,7 @@ pub fn dispatch(
                 break :blk u_store.activate_staged(rt.gpa, rt.io, rt.hub_home.releases_path, want_ver) catch false;
             };
             if (activated) {
+                rt.auto_prune_releases_best_effort(a);
                 rt.record_hub_event(.hub, "hub_update", want_ver, "activated staged release", .info);
                 return ok_json(rt.gpa, schema.HubUpdate{ .current = cur_ver, .target = want_ver, .available = true });
             }
@@ -1277,16 +1411,22 @@ pub fn dispatch(
         };
         if (latest) |rel| {
             if (!req.check) {
+                try rt.set_staging_release_tag(rel.tag);
+                defer rt.set_staging_release_tag(null) catch {};
                 u_store.stage_release(rt.gpa, rt.io, rt.hub_home.releases_path, rel, .hub) catch |err| {
                     return err_json(rt.gpa, .internal, @errorName(err));
                 };
                 rt.release_mu.lockUncancelable(rt.io);
                 const applied = u_store.activate_staged(rt.gpa, rt.io, rt.hub_home.releases_path, rel.tag);
                 rt.release_mu.unlock(rt.io);
-                _ = applied catch |err| {
+                const did_activate = applied catch |err| {
                     return err_json(rt.gpa, .internal, @errorName(err));
                 };
+                if (!did_activate) {
+                    return err_json(rt.gpa, .internal, "failed to activate staged release");
+                }
                 u_store.cache_release_clients(rt.gpa, rt.io, rt.hub_home.clients_path, rel) catch {};
+                rt.auto_prune_releases_best_effort(a);
                 rt.record_hub_event(.hub, "hub_update", rel.tag, "staged hub update", .info);
             }
             return ok_json(rt.gpa, schema.HubUpdate{
@@ -1547,6 +1687,22 @@ pub fn dispatch(
         rt.stream_hub.publish_raw(.{ .preview_removed = .{ .seq = 0, .id = removed_id } });
         rt.record_hub_event(.hub, "preview", req.id_or_name, "stopped", .info);
         return ok_json(rt.gpa, schema.Empty{});
+    } else if (std.mem.eql(u8, method, "CheckPreviews")) {
+        const req = schema.decode_arena(schema.CheckPreviewsRequest, a, body) catch schema.CheckPreviewsRequest{};
+        const raw = try rt.previews.check_health(a, req.name);
+        const checks = try a.alloc(schema.PreviewHealth, raw.len);
+        for (raw, checks) |r, *c| {
+            c.* = .{
+                .name = r.name,
+                .url = r.url,
+                .kind = r.kind,
+                .alive = r.alive,
+                .http_status = if (r.http_status) |st| @as(u32, st) else null,
+                .latency_ms = r.latency_ms,
+                .err = r.err,
+            };
+        }
+        return ok_json(rt.gpa, schema.PreviewHealthList{ .checks = checks });
     } else if (std.mem.eql(u8, method, "ListDevices")) {
         const devs = try rt.hub_home.list_devices(a);
         return ok_json(rt.gpa, schema.DeviceList{ .devices = devs });
@@ -1600,8 +1756,14 @@ fn map_d9_err(gpa: std.mem.Allocator, err: anyerror) !DispatchResult {
 fn map_fleet_err(gpa: std.mem.Allocator, err: anyerror) !DispatchResult {
     return switch (err) {
         error.NodeOffline => err_json(gpa, .unavailable, "node is offline"),
-        error.Busy => err_json(gpa, .unavailable, "fleet is busy"),
+        error.Busy, error.RemoteBusy => err_json(gpa, .unavailable, "node or fleet is busy"),
+        error.RemoteNotFound => err_json(gpa, .not_found, "resource not found on node"),
+        error.RemoteInvalid => err_json(gpa, .invalid, "node rejected invalid request"),
+        error.RemoteDenied => err_json(gpa, .forbidden, "node denied request"),
+        error.RemoteInternal => err_json(gpa, .internal, "node internal error"),
         error.RemoteError => err_json(gpa, .invalid, "node rejected request"),
+        error.FileNotFound => err_json(gpa, .not_found, "local file not found"),
+        error.StreamTooLong => err_json(gpa, .invalid, "file exceeds maximum push size"),
         else => err_json(gpa, .internal, @errorName(err)),
     };
 }

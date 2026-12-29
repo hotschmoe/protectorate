@@ -146,6 +146,7 @@ pub const ErrorClass = enum {
     rate_limit,
     protocol,
     crash,
+    transient,
     other,
     unknown,
     pub fn jsonParseFromValue(a: std.mem.Allocator, s: std.json.Value, o: std.json.ParseOptions) !ErrorClass {
@@ -1096,6 +1097,8 @@ pub const Sleeve = struct {
     budget_used: ?u64 = null,
     budget_limit: ?u64 = null,
     d9: bool = false,
+    d9_spawns_used: u32 = 0,
+    d9_spawn_limit: u32 = 0,
     last_status: ?TurnStatus = null,
     warning: ?[]const u8 = null,
 };
@@ -1292,6 +1295,75 @@ pub const RegisterPreviewRequest = struct {
 
 pub const PreviewRef = struct {
     id_or_name: []const u8,
+};
+
+pub const CheckPreviewsRequest = struct {
+    name: ?[]const u8 = null,
+};
+
+pub const PreviewHealth = struct {
+    name: []const u8,
+    url: []const u8,
+    kind: PreviewKind,
+    alive: bool,
+    http_status: ?u32 = null,
+    latency_ms: u64 = 0,
+    err: ?[]const u8 = null,
+};
+
+pub const PreviewHealthList = struct {
+    checks: []const PreviewHealth = &.{},
+};
+
+pub const SleeveDiffRequest = struct {
+    sleeve_id: []const u8,
+    stat_only: bool = false,
+    base_ref: ?[]const u8 = null,
+};
+
+pub const SleeveDiff = struct {
+    sleeve_id: []const u8,
+    branch: []const u8,
+    head: []const u8,
+    status: []const u8,
+    recent_commits: []const u8,
+    diff_stat: []const u8,
+    diff: []const u8,
+    truncated: bool = false,
+};
+
+pub const HubPruneRequest = struct {
+    dry_run: bool = false,
+    compact_history: bool = true,
+};
+
+pub const HubPruneSection = struct {
+    removed_count: u64 = 0,
+    freed_bytes: u64 = 0,
+    items: []const []const u8 = &.{},
+};
+
+pub const HubPruneResult = struct {
+    dry_run: bool = false,
+    releases: HubPruneSection,
+    clients: HubPruneSection,
+    run_dirs: HubPruneSection,
+    history_segments_merged: u64 = 0,
+    total_freed_bytes: u64 = 0,
+};
+
+pub const PushNodeFileRequest = struct {
+    node_id: []const u8,
+    local_path: []const u8,
+    remote_path: []const u8,
+    executable: bool = false,
+};
+
+pub const PushNodeFileResult = struct {
+    node_id: []const u8,
+    remote_path: []const u8,
+    size_bytes: u64,
+    sha256: []const u8,
 };
 
 pub const HubState = struct {
@@ -1930,6 +2002,10 @@ pub const methods = [_]MethodSpec{
     .{ .name = "StartPreview", .dart_name = "startPreview", .scope = .sleeve, .Req = StartPreviewRequest, .Resp = Preview },
     .{ .name = "RegisterPreview", .dart_name = "registerPreview", .scope = .sleeve, .Req = RegisterPreviewRequest, .Resp = Preview },
     .{ .name = "StopPreview", .dart_name = "stopPreview", .scope = .sleeve, .Req = PreviewRef, .Resp = Empty },
+    .{ .name = "CheckPreviews", .dart_name = "checkPreviews", .scope = .sleeve, .Req = CheckPreviewsRequest, .Resp = PreviewHealthList, .default_empty = true },
+    .{ .name = "GetSleeveDiff", .dart_name = "getSleeveDiff", .scope = .sleeve, .Req = SleeveDiffRequest, .Resp = SleeveDiff },
+    .{ .name = "HubPrune", .dart_name = "hubPrune", .scope = .owner, .Req = HubPruneRequest, .Resp = HubPruneResult, .default_empty = true },
+    .{ .name = "PushNodeFile", .dart_name = "pushNodeFile", .scope = .sleeve, .Req = PushNodeFileRequest, .Resp = PushNodeFileResult },
 };
 
 pub const wire_enums = .{
@@ -1988,6 +2064,7 @@ pub const wire_records = .{
     ApproveNodeRequest,
     ApprovedNode,
     ChatEntry,
+    CheckPreviewsRequest,
     ClearQuarantineResult,
     DecideRequest,
     Device,
@@ -2041,6 +2118,9 @@ pub const wire_records = .{
     HistoryText,
     HubEvent,
     HubInfo,
+    HubPruneRequest,
+    HubPruneResult,
+    HubPruneSection,
     HubState,
     HubStreamMessageApproval,
     HubStreamMessageEntry,
@@ -2093,8 +2173,12 @@ pub const wire_records = .{
     PendingNode,
     Presence,
     Preview,
+    PreviewHealth,
+    PreviewHealthList,
     PreviewList,
     PreviewRef,
+    PushNodeFileRequest,
+    PushNodeFileResult,
     QueuedMessage,
     QueuedTurnReport,
     Quota,
@@ -2118,6 +2202,8 @@ pub const wire_records = .{
     Sent,
     SetNodeJobsRequest,
     Sleeve,
+    SleeveDiff,
+    SleeveDiffRequest,
     SleeveList,
     SleeveRef,
     SpawnSleeveRequest,

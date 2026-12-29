@@ -474,6 +474,18 @@ class FakeHub implements HubClient {
   }
 
   @override
+  Future<HubPruneResult> hubPrune({bool dryRun = false, bool compactHistory = true}) async {
+    return HubPruneResult(
+      dryRun: dryRun,
+      releases: const HubPruneSection(removedCount: 0, freedBytes: 0),
+      clients: const HubPruneSection(removedCount: 0, freedBytes: 0),
+      runDirs: const HubPruneSection(removedCount: 0, freedBytes: 0),
+      historySegmentsMerged: 0,
+      totalFreedBytes: 0,
+    );
+  }
+
+  @override
   Future<void> markEventsRead() async {
     var any = false;
     for (final e in _events) {

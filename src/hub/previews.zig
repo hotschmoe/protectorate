@@ -483,13 +483,7 @@ fn child_alive(io: std.Io, ch: *std.process.Child) bool {
 fn probe_external_alive(io: std.Io, host_in: []const u8, port: u32) bool {
     if (port == 0 or port > 65535) return false;
     const port16: u16 = @intCast(port);
-    const probe_host = if (std.mem.eql(u8, host_in, "0.0.0.0"))
-        "127.0.0.1"
-    else if (std.mem.eql(u8, host_in, "::"))
-        "::1"
-    else
-        std.mem.trim(u8, host_in, "[]");
-    const addr = std.Io.net.IpAddress.parse(probe_host, port16) catch return true;
+    const addr = resolve_probe_address(io, host_in, port16) orelse return false;
     if (comptime builtin.os.tag == .linux) {
         const linux = std.os.linux;
         const family: u32 = switch (addr) {
@@ -527,6 +521,196 @@ fn probe_external_alive(io: std.Io, host_in: []const u8, port: u32) bool {
         return true;
     } else |_| return false;
 }
+
+const HttpProbeResult = struct {
+    alive: bool,
+    status: ?u16 = null,
+    err: ?[]const u8 = null,
+};
+
+fn normalize_probe_host(host_in: []const u8) []const u8 {
+    if (std.mem.eql(u8, host_in, "0.0.0.0")) return "127.0.0.1";
+    if (std.mem.eql(u8, host_in, "::")) return "::1";
+    if (std.mem.eql(u8, host_in, "localhost")) return "127.0.0.1";
+    return std.mem.trim(u8, host_in, "[]");
+}
+
+fn resolve_probe_address(io: std.Io, host_in: []const u8, port: u16) ?std.Io.net.IpAddress {
+    const probe_host = normalize_probe_host(host_in);
+    if (std.Io.net.IpAddress.parse(probe_host, port)) |addr| return addr else |_| {}
+    const host = std.Io.net.HostName.init(probe_host) catch return null;
+    var buffer: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&buffer);
+    host.lookup(io, &queue, .{ .port = port }) catch return null;
+    while (queue.getOneUncancelable(io)) |item| switch (item) {
+        .address => |addr| return addr,
+        .canonical_name => {},
+    } else |_| {}
+    return null;
+}
+
+fn parse_http_status(bytes: []const u8) ?u16 {
+    const line_end = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
+    const line = std.mem.trimEnd(u8, bytes[0..line_end], "\r");
+    if (!std.mem.startsWith(u8, line, "HTTP/")) return null;
+    const sp = std.mem.findScalar(u8, line, ' ') orelse return null;
+    const rest = std.mem.trimStart(u8, line[sp + 1 ..], " ");
+    if (rest.len < 3) return null;
+    const code = std.fmt.parseInt(u16, rest[0..3], 10) catch return null;
+    if (code < 100 or code > 599) return null;
+    return code;
+}
+
+fn sanitize_host_header(arena: std.mem.Allocator, host_in: []const u8, port: u16) ![]const u8 {
+    const trimmed = std.mem.trim(u8, host_in, "[]");
+    for (trimmed) |c| {
+        if (c <= 0x20 or c >= 0x7f) return "127.0.0.1";
+    }
+    if (std.mem.findScalar(u8, trimmed, ':') != null) {
+        return std.fmt.allocPrint(arena, "[{s}]:{d}", .{ trimmed, port });
+    }
+    return std.fmt.allocPrint(arena, "{s}:{d}", .{ trimmed, port });
+}
+
+fn apply_probe_timeout(fd: std.Io.net.Socket.Handle, secs: i64) void {
+    if (comptime builtin.os.tag == .windows) return;
+    const tv: std.posix.timeval = .{
+        .sec = @intCast(secs),
+        .usec = 0,
+    };
+    if (comptime @hasDecl(std.posix.SO, "RCVTIMEO")) {
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    }
+    if (comptime @hasDecl(std.posix.SO, "SNDTIMEO")) {
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+    }
+}
+
+fn probe_http_head(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    host_in: []const u8,
+    port: u32,
+) HttpProbeResult {
+    if (port == 0 or port > 65535) return .{ .alive = false, .err = "invalid port" };
+    const port16: u16 = @intCast(port);
+    const addr = resolve_probe_address(io, host_in, port16) orelse {
+        return .{ .alive = false, .err = "unresolvable host" };
+    };
+    const host_hdr = sanitize_host_header(arena, host_in, port16) catch "127.0.0.1";
+    var req_buf: [512]u8 = undefined;
+    const req = std.fmt.bufPrint(
+        &req_buf,
+        "HEAD / HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
+        .{host_hdr},
+    ) catch return .{ .alive = false, .err = "host header too long" };
+
+    var resp_buf: [512]u8 = undefined;
+
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const family: u32 = switch (addr) {
+            .ip4 => linux.AF.INET,
+            .ip6 => linux.AF.INET6,
+        };
+        const sock_rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(sock_rc) != .SUCCESS) return .{ .alive = false, .err = "socket failed" };
+        const fd: i32 = @intCast(sock_rc);
+        defer _ = linux.close(fd);
+        const conn_rc = switch (addr) {
+            .ip4 => |v4| blk: {
+                const sa = linux.sockaddr.in{ .port = std.mem.nativeToBig(u16, v4.port), .addr = @bitCast(v4.bytes) };
+                break :blk linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+            },
+            .ip6 => |v6| blk: {
+                const sa = linux.sockaddr.in6{ .family = linux.AF.INET6, .port = std.mem.nativeToBig(u16, v6.port), .flowinfo = 0, .addr = v6.bytes, .scope_id = 0 };
+                break :blk linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in6));
+            },
+        };
+        const cerr = linux.errno(conn_rc);
+        if (cerr != .SUCCESS) {
+            if (cerr != .INPROGRESS and cerr != .ALREADY and cerr != .INTR) {
+                return .{ .alive = false, .err = "connect failed" };
+            }
+            var pfds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            const prc = std.posix.poll(&pfds, 2000) catch return .{ .alive = false, .err = "connect timeout" };
+            if (prc == 0) return .{ .alive = false, .err = "connect timeout" };
+            var sock_err: c_int = 0;
+            var sz: linux.socklen_t = @sizeOf(c_int);
+            const gsrc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&sock_err).ptr, &sz);
+            if (linux.errno(gsrc) != .SUCCESS or sock_err != 0) {
+                return .{ .alive = false, .err = "connect failed" };
+            }
+        }
+        const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + 2000;
+        var sent: usize = 0;
+        while (sent < req.len) {
+            const left = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
+            if (left <= 0) return .{ .alive = false, .err = "send timeout" };
+            var wfds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            const prc = std.posix.poll(&wfds, @intCast(left)) catch return .{ .alive = false, .err = "send failed" };
+            if (prc == 0) return .{ .alive = false, .err = "send timeout" };
+            const rem = req[sent..];
+            const wrc = linux.write(fd, rem.ptr, rem.len);
+            const werr = linux.errno(wrc);
+            if (werr == .AGAIN or werr == .INTR) continue;
+            if (werr != .SUCCESS or wrc == 0) return .{ .alive = false, .err = "send failed" };
+            sent += wrc;
+        }
+        var got: usize = 0;
+        while (got < resp_buf.len) {
+            const left = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
+            if (left <= 0) break;
+            var rfds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const prc = std.posix.poll(&rfds, @intCast(left)) catch break;
+            if (prc == 0) break;
+            const dst = resp_buf[got..];
+            const rrc = linux.read(fd, dst.ptr, dst.len);
+            const rerr = linux.errno(rrc);
+            if (rerr == .AGAIN or rerr == .INTR) continue;
+            if (rerr != .SUCCESS or rrc == 0) break;
+            got += rrc;
+            if (std.mem.findScalar(u8, resp_buf[0..got], '\n') != null) break;
+        }
+        if (got == 0) return .{ .alive = false, .err = "empty response" };
+        if (parse_http_status(resp_buf[0..got])) |code| {
+            return .{ .alive = true, .status = code };
+        }
+        return .{ .alive = false, .err = "invalid http response" };
+    }
+
+    const stream = addr.connect(io, .{ .mode = .stream }) catch {
+        return .{ .alive = false, .err = "connect failed" };
+    };
+    defer stream.close(io);
+    apply_probe_timeout(stream.socket.handle, 2);
+
+    var wbuf: [512]u8 = undefined;
+    var rbuf: [512]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.writeAll(req) catch return .{ .alive = false, .err = "send failed" };
+    w.interface.flush() catch return .{ .alive = false, .err = "send failed" };
+
+    var r = stream.reader(io, &rbuf);
+    const line_opt = r.interface.takeDelimiter('\n') catch return .{ .alive = false, .err = "recv failed" };
+    const line = line_opt orelse {
+        return .{ .alive = false, .err = "empty response" };
+    };
+    if (parse_http_status(line)) |code| {
+        return .{ .alive = true, .status = code };
+    }
+    return .{ .alive = false, .err = "invalid http response" };
+}
+
+pub const HealthCheck = struct {
+    name: []const u8,
+    url: []const u8,
+    kind: schema.PreviewKind,
+    alive: bool,
+    http_status: ?u16 = null,
+    latency_ms: u64 = 0,
+    err: ?[]const u8 = null,
+};
 
 const ExternalPersist = struct {
     id: []const u8,
@@ -615,6 +799,103 @@ pub const PreviewManager = struct {
         };
         for (exts.items) |ext| {
             out[ext.idx].alive = probe_external_alive(self.io, ext.host, ext.port);
+        }
+        return out;
+    }
+
+    pub fn check_health(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        name_filter: ?[]const u8,
+    ) ![]HealthCheck {
+        const Snapshot = struct {
+            name: []const u8,
+            url: []const u8,
+            host: []const u8,
+            port: u32,
+            app_port: ?u16,
+            https: bool,
+            kind: schema.PreviewKind,
+            alive_local: bool,
+        };
+        var snaps: std.ArrayList(Snapshot) = .empty;
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.entries.items) |e| {
+                if (name_filter) |nf| {
+                    if (!std.mem.eql(u8, e.name, nf)) continue;
+                }
+                const alive_local = switch (e.kind) {
+                    .static, .command => e.is_alive_local(self.io),
+                    .external, .unknown => false,
+                };
+                try snaps.append(arena, .{
+                    .name = try arena.dupe(u8, e.name),
+                    .url = try arena.dupe(u8, e.url),
+                    .host = try arena.dupe(u8, e.host),
+                    .port = e.port,
+                    .app_port = e.app_port,
+                    .https = e.https,
+                    .kind = e.kind,
+                    .alive_local = alive_local,
+                });
+            }
+        }
+
+        const out = try arena.alloc(HealthCheck, snaps.items.len);
+        for (snaps.items, 0..) |snap, i| {
+            const is_managed = snap.kind == .static or snap.kind == .command;
+            if (is_managed and !snap.alive_local) {
+                out[i] = .{
+                    .name = snap.name,
+                    .url = snap.url,
+                    .kind = snap.kind,
+                    .alive = false,
+                    .http_status = null,
+                    .latency_ms = 0,
+                    .err = "process exited",
+                };
+                continue;
+            }
+            const t0 = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            if (!snap.https) {
+                const res = probe_http_head(arena, self.io, snap.host, snap.port);
+                const lat: u64 = @intCast(@max(@as(i64, 0), std.Io.Clock.awake.now(self.io).toMilliseconds() - t0));
+                out[i] = .{
+                    .name = snap.name,
+                    .url = snap.url,
+                    .kind = snap.kind,
+                    .alive = res.alive,
+                    .http_status = res.status,
+                    .latency_ms = lat,
+                    .err = res.err,
+                };
+            } else if (snap.app_port) |ap| {
+                const res = probe_http_head(arena, self.io, "127.0.0.1", ap);
+                const lat: u64 = @intCast(@max(@as(i64, 0), std.Io.Clock.awake.now(self.io).toMilliseconds() - t0));
+                out[i] = .{
+                    .name = snap.name,
+                    .url = snap.url,
+                    .kind = snap.kind,
+                    .alive = res.alive and snap.alive_local,
+                    .http_status = res.status,
+                    .latency_ms = lat,
+                    .err = res.err,
+                };
+            } else {
+                const connected = probe_external_alive(self.io, snap.host, snap.port);
+                const lat: u64 = @intCast(@max(@as(i64, 0), std.Io.Clock.awake.now(self.io).toMilliseconds() - t0));
+                out[i] = .{
+                    .name = snap.name,
+                    .url = snap.url,
+                    .kind = snap.kind,
+                    .alive = if (is_managed) (connected and snap.alive_local) else connected,
+                    .http_status = null,
+                    .latency_ms = lat,
+                    .err = if (connected) "https tcp ok" else "connect failed",
+                };
+            }
         }
         return out;
     }

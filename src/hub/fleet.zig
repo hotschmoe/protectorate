@@ -202,10 +202,24 @@ pub const FleetServer = struct {
         return self.decode_reply_long(T, arena, node_id, request, timeout_ms, false);
     }
 
+    pub fn map_remote_error(payload: []const u8) anyerror {
+        var scratch: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&scratch);
+        const er = msg.decode_arena(msg.ErrorReply, fba.allocator(), payload) catch return error.RemoteError;
+        return switch (er.code) {
+            .not_found => error.RemoteNotFound,
+            .busy => error.RemoteBusy,
+            .invalid => error.RemoteInvalid,
+            .forbidden => error.RemoteDenied,
+            .internal => error.RemoteInternal,
+            else => error.RemoteError,
+        };
+    }
+
     fn decode_reply_long(self: *FleetServer, comptime T: type, arena: std.mem.Allocator, node_id: []const u8, request: msg.Request, timeout_ms: u32, long: bool) !T {
         var reply = try self.call(node_id, request, timeout_ms, 0, long);
         defer reply.deinit();
-        if (reply.kind == .err) return error.RemoteError;
+        if (reply.kind == .err) return map_remote_error(reply.payload);
         return try msg.decode_arena(T, arena, reply.payload);
     }
 
@@ -236,7 +250,7 @@ pub const FleetServer = struct {
             .limit = piece,
         } }, 10_000, piece, false);
         defer res.deinit();
-        if (res.kind == .err) return error.RemoteError;
+        if (res.kind == .err) return map_remote_error(res.payload);
         const le = try msg.decode_arena(msg.LogEnd, arena, res.payload);
         return .{
             .data = try arena.dupe(u8, res.chunks),
@@ -278,7 +292,7 @@ pub const FleetServer = struct {
                 .limit = limits.piece_max,
             } }, 20_000, limits.piece_max, false);
             defer res.deinit();
-            if (res.kind == .err) return error.RemoteError;
+            if (res.kind == .err) return map_remote_error(res.payload);
             const ae = try msg.decode_arena(msg.ArtifactEnd, arena, res.payload);
             if (ae.size_bytes != declared_size) return error.ArtifactSizeMismatch;
             try sink.write(res.chunks);
@@ -346,6 +360,84 @@ pub const FleetServer = struct {
 
     pub fn clear_quarantine(self: *FleetServer, arena: std.mem.Allocator, node_id: []const u8) !msg.ClearQuarantineReply {
         return self.decode_reply(msg.ClearQuarantineReply, arena, node_id, .{ .clear_quarantine = .{} }, 10_000);
+    }
+
+    pub fn push_file(
+        self: *FleetServer,
+        arena: std.mem.Allocator,
+        node_id: []const u8,
+        local_path: []const u8,
+        remote_path: []const u8,
+        executable: bool,
+    ) !struct { size_bytes: u64, sha256: []const u8 } {
+        const cap: usize = @intCast(@min(limits.artifact_max_bytes, std.math.maxInt(usize)));
+        const raw = try std.Io.Dir.cwd().readFileAlloc(self.io, local_path, self.gpa, .limited(cap));
+        defer self.gpa.free(raw);
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+        const chars = "0123456789abcdef";
+        var hex: [64]u8 = undefined;
+        for (digest, 0..) |b, i| {
+            hex[i * 2] = chars[b >> 4];
+            hex[i * 2 + 1] = chars[b & 0x0f];
+        }
+
+        const chunk_raw_max: usize = 128 * 1024;
+        const b64_buf = try self.gpa.alloc(u8, std.base64.standard.Encoder.calcSize(chunk_raw_max));
+        defer self.gpa.free(b64_buf);
+
+        const total_size: u64 = raw.len;
+        if (raw.len == 0) {
+            const rep = try self.decode_reply(msg.PushFileReply, arena, node_id, .{
+                .push_file = .{
+                    .path = remote_path,
+                    .offset = 0,
+                    .total_size = 0,
+                    .data_b64 = "",
+                    .eof = true,
+                    .sha256 = &hex,
+                    .executable = executable,
+                },
+            }, 30_000);
+            if (rep.sha256) |remote_sha| {
+                if (!std.ascii.eqlIgnoreCase(remote_sha, &hex)) return error.ChecksumMismatch;
+            }
+            if (rep.written != 0) return error.SizeMismatch;
+            return .{ .size_bytes = 0, .sha256 = try arena.dupe(u8, &hex) };
+        }
+
+        var offset: usize = 0;
+        while (offset < raw.len) {
+            const end = @min(offset + chunk_raw_max, raw.len);
+            const slice = raw[offset..end];
+            const is_eof = end == raw.len;
+            const b64_len = std.base64.standard.Encoder.calcSize(slice.len);
+            const encoded = std.base64.standard.Encoder.encode(b64_buf[0..b64_len], slice);
+            const rep = try self.decode_reply(msg.PushFileReply, arena, node_id, .{
+                .push_file = .{
+                    .path = remote_path,
+                    .offset = offset,
+                    .total_size = total_size,
+                    .data_b64 = encoded,
+                    .eof = is_eof,
+                    .sha256 = if (is_eof) &hex else null,
+                    .executable = executable,
+                },
+            }, 30_000);
+            if (is_eof) {
+                if (rep.sha256) |remote_sha| {
+                    if (!std.ascii.eqlIgnoreCase(remote_sha, &hex)) return error.ChecksumMismatch;
+                }
+                if (rep.written != total_size) return error.SizeMismatch;
+            }
+            offset = end;
+        }
+
+        return .{
+            .size_bytes = total_size,
+            .sha256 = try arena.dupe(u8, &hex),
+        };
     }
 
     pub fn build_join_token(arena: std.mem.Allocator, hub_pub: [32]u8, addrs: []const []const u8) ![]u8 {

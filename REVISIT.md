@@ -214,11 +214,11 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   terminal state. `GetJobLog` (`src/hub/api_dispatch.zig`) reads the mirrored file up to 16 MiB.
   Output past 16 MiB stays on the node only. Right: a push-based stream if live logs need <1 s lag
   or tailing past 16 MiB.
-- **Hub job metadata is memory only** (`src/hub/runtime.zig`, `JobMeta` in `job_meta`): the request
-  record (argv, cwd, declared artifacts, limits), the artifact results, the log path and the lease
-  ids live only in memory, while the journaled `JobRecord` holds just the state. After a hub restart
-  `GetJobLog` and `job show` no longer find the job's data. Right: journal the request and the
-  artifact results.
+- **Hub job metadata is persisted across restarts** (`src/hub/runtime.zig`, `JobMeta` in
+  `job_meta`, `<home>/artifacts/jobs-meta.json`): request records (argv, cwd, declared artifacts,
+  limits), artifact results, log paths, and lease ids are saved atomically to
+  `<home>/artifacts/jobs-meta.json` and reloaded on hub start. Right: move into the journal if
+  stronger single-log ordering with `JobRecord` is ever needed.
 - **Artifact collection is one attempt** (`src/hub/runtime.zig`, `poll_inflight_jobs`): when a
   finished job has an artifact that cannot be fetched, even from a dropped connection, a succeeded
   job is failed with "artifact collection failed" and the hub acks it anyway. There is no command to
@@ -410,9 +410,10 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   the running process keeps the old binary until the service manager or the owner restarts it, and
   every sleeve's harness dies with that restart and resumes as after a crash. The new hub's health
   check is `mark_healthy` after journal replay (`src/hub/runtime.zig`) when there is no restore
-  error; it does not check the fleet or launch a sleeve. Old `releases/<version>` directories are
-  never pruned. Right: restart or re-exec on update with the listeners and sandboxes handed over, a
-  health check that includes a fleet round trip, and a `prune` that keeps `current` and `previous`.
+  error; it does not check the fleet or launch a sleeve. Old `releases/<version>` and client bundle
+  directories are pruned automatically on `UpdateHub` and on demand via `protectorate hub prune`
+  (keeping `current` and `previous`). Right: restart or re-exec on update with the listeners and
+  sandboxes handed over, and a health check that includes a fleet round trip.
 - **Probation counts starts, with no watchdog** (`src/update/store.zig`, `check_probation`,
   `mark_healthy`): `activate_staged` writes `probation.json` unhealthy with 0 attempts; the hub unit
   runs `releases/previous/protectorate hub probation` before each start (`scripts/install.sh`) and
@@ -452,11 +453,12 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   hour per address), as is `check_latest` in `src/update/store.zig`. `--version TAG` skips the
   lookup. Right: fine while GitHub's format holds; an optional token through a curl config file,
   never argv, if rate limits bite.
-- **Doctor checks presence, not validity** (`src/doctor/doctor.zig`, `run_checks`): a login counts
-  when the harness's credential file or directory exists (`~/.claude/.credentials.json`,
-  `~/.codex/auth.json`, `~/.grok/auth.json`, `~/.gemini`, `~/.pi/agent/models.json`); nothing checks
-  that it is still valid. Right: a validity check, for example through the read-only quota readers
-  (`src/quota/readers.zig`).
+- **Doctor checks presence and overlays cached quota errors** (`src/doctor/doctor.zig`,
+  `src/hub/api_dispatch.zig` `GetDoctor`): standalone `doctor` checks credential file presence
+  (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.grok/auth.json`, `~/.gemini`,
+  `~/.pi/agent/models.json`). When served through the hub, `GetDoctor` overlays live `.error`
+  readings from cached quota snapshots onto matching harnesses and adds `history_capped` warnings.
+  Right: add an active probe for harnesses without cached quota readings.
 - **Harness updates run only on request, one program at a time** (`src/hub/runtime.zig`,
   `update_harnesses`): `harness update` runs `claude update`, `codex update`, `grok update`, `agy
   update` and `pi update self` through the hub, each only while no sleeve on a harness of that
@@ -485,12 +487,13 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
 - **Claude sidechain records are skipped** (`src/history/extract.zig`, `extract_claude_line`):
   records with `isSidechain` or `isMeta` are not indexed, so subagent work is not searchable. Right:
   index them with a parent link once a brief or search needs a subagent's work.
-- **History has one global cap, not a per-sleeve budget** (`src/history/index.zig`,
-  `evict_over_budget`): `max_bytes` is a hard-coded 512 MiB with no config key, and past it the
-  oldest whole segments are deleted, whichever sleeve they belong to, keeping at least one segment.
-  A busy sleeve can therefore push out the history of the others, and nothing reports that eviction
-  happened. Right: a configured per-sleeve budget that evicts a sleeve's own oldest docs and names a
-  capped sleeve in `doctor`.
+- **History indexing, compaction, snippets, and global cap** (`src/history/index.zig`,
+  `src/history/segment.zig`): `.grok` scanning now filters to `chat_history.jsonl` (skipping
+  `memtrace/` and `rewind_points.jsonl`), double-indexing is fixed, segments compact during
+  maintenance/`hub prune`, lazy filter pruning tracks segment metadata, snippets align to word
+  boundaries with accurate highlight offsets, and `capped_summary` reports eviction in `hub info`
+  and `doctor`. The global `max_bytes` cap remains 512 MiB with no per-sleeve budget. Right: add a
+  configured per-sleeve budget if a busy sleeve pushes out others.
 - **Local quota key from Pi's models.json** (`src/quota/readers.zig`, `poll_local`): the first
   provider with a `baseUrl` supplies its `apiKey`, as a set environment variable's name or a
   literal, and it is sent to the first model's `baseUrl` over whatever scheme that URL uses, with no
@@ -537,12 +540,13 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   `XAI_API_KEY`, `GEMINI_API_KEY` readiness, though sandboxed sleeves still exclude host API-key
   env vars via `--clearenv`. Right: explicit per-harness credential injection if API billing is
   wanted inside sandboxes.
-- **Rate limits are a failed turn, not a guardrail** (`src/drivers/protocol.zig`, `classify_error`;
-  `src/hub/runtime.zig`, `on_driver_event`): a 429 or "overloaded" error is classed `rate_limit` and
-  recorded as an error entry in the transcript; it does not resleeve or hold the queue, and the next
-  message can hit the limit again. Claude's `rate_limit_event` (`src/drivers/claude.zig`) is
-  ignored, as are Codex's rate-limit updates. Right: read the reset times to hold the queue until
-  the reset.
+- **Rate limits are a failed turn; transient errors get a single retry backoff** (`src/drivers/protocol.zig`,
+  `classify_error`; `src/hub/runtime.zig`, `on_driver_event`): transient upstream errors are
+  classified as `.transient` and retried once with backoff. A 429 or "overloaded" error is classed
+  `rate_limit` and recorded as an error entry in the transcript; it does not resleeve or hold the
+  queue, and the next message can hit the limit again. Claude's `rate_limit_event`
+  (`src/drivers/claude.zig`) is ignored, as are Codex's rate-limit updates. Right: read the reset
+  times to hold the queue until the reset.
 - **A refused handshake is a kill, not a verdict** (`src/drivers/session.zig`; `codex.zig`,
   `grok.zig`, `pi.zig`): Codex, Grok and Pi set `out.refused` on an error reply to initialize,
   thread/session open or get_state, and the session kills the child, so the exit takes the normal
@@ -695,3 +699,16 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   - Windows can classify a natural exit as cancelled when a cancel races the exit (the kill flag is the only signal there).
   - On POSIX an unrelated signal that ends a job after a cancel was requested is attributed to the cancel.
   - A start that fails before the log file exists makes a later log fetch return not found.
+- **Resolved minor platform and presence notes** (`src/core/apply.zig`, `src/listening_ports.zig`):
+  `NodeRecord.last_seen_ms` now updates only when `node_presence_updated` mutates durable state
+  (returning `false` leaves durable state untouched; live heartbeat `last_seen_ms` is surfaced via
+  telemetry `@max`). Windows now implements `primary_lan_ip`. On Linux, when the hub runs
+  unprivileged (non-root), `/proc/<pid>/fd` for root-owned daemon sockets cannot be read, so
+  `listening_ports` reports an empty `process` name for those sockets.
+- **History follow-ups (M6, M7, M9)** (`src/history/index.zig`, `src/history/extract.zig`):
+  - Legacy `.ptseg` segments written before `.grok` filtering was tightened may still carry
+    previously ingested `memtrace/` or `rewind_points.jsonl` docs until re-indexed or migrated (M6).
+  - Incremental history extraction does not yet checkpoint per-file extractor session context across
+    restarts or partial appends (M7).
+  - `history_capped` reflects the global cumulative 512 MiB cap rather than a per-sleeve retention
+    contract (M9).

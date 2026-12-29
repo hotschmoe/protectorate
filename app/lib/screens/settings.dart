@@ -38,6 +38,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _doctorError;
   bool _doctorLoading = false;
 
+  bool _pruning = false;
+  HubPruneResult? _pruneResult;
+  String? _pruneError;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -137,6 +141,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _doctorError = null;
     });
     await _fetchDoctor(app, key, refresh: true);
+  }
+
+  Future<void> _pruneHub(AppScope app, {required bool dryRun}) async {
+    if (_pruning) return;
+    setState(() {
+      _pruning = true;
+      _pruneError = null;
+    });
+    try {
+      final res = await app.hub.hubPrune(dryRun: dryRun);
+      if (mounted) {
+        setState(() {
+          _pruneResult = res;
+          _pruning = false;
+        });
+        app.say(dryRun
+            ? 'Prune preview: ${bytes(res.totalFreedBytes)} reclaimable'
+            : 'Pruned ${bytes(res.totalFreedBytes)} (${res.historySegmentsMerged} history merged)');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _pruneError = e is StateError ? e.message : '$e';
+          _pruning = false;
+        });
+      }
+    }
   }
 
   Future<void> _addDevice(AppScope app) async {
@@ -287,6 +318,78 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   KV('Connected to', T(app.hub.label, mono: true, size: 12.5, maxLines: 2)),
                   KV('Hub', T('${app.state.hub.name}   ${app.state.hub.version}', mono: true, size: 12.5,
                       color: p.dim, maxLines: 2)),
+                  if (app.state.hub.inventory != null || app.state.hub.sample != null)
+                    KV(
+                      'Host',
+                      T(
+                        [
+                          if (app.state.hub.inventory case final inv?)
+                            '${inv.cpuCount}c / ${bytes(inv.ramBytes)}',
+                          if (app.state.hub.sample?.cpuPct case final cpu?)
+                            'CPU ${cpu.toStringAsFixed(1)}%',
+                          if (app.state.hub.sample?.load1 case final load?)
+                            'load ${load.toStringAsFixed(2)}',
+                          if (app.state.hub.sample?.memAvailBytes case final avail?)
+                            '${bytes(avail)} free',
+                        ].join('  '),
+                        mono: true,
+                        size: 12,
+                        color: p.dim,
+                        maxLines: 2,
+                      ),
+                    ),
+                  if (app.state.hub.historyCapped.isNotEmpty)
+                    KV(
+                      'History',
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final w in app.state.hub.historyCapped)
+                            T(w, color: p.warn, size: kSmall, maxLines: 3),
+                        ],
+                      ),
+                    ),
+                  if (hasAuthHub)
+                    KV(
+                      'Maintenance',
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Buttons([
+                            Btn(
+                              _pruning ? 'Checking...' : 'Prune dry run',
+                              dense: true,
+                              onTap: _pruning ? null : () => unawaited(_pruneHub(app, dryRun: true)),
+                            ),
+                            Btn(
+                              _pruning ? 'Pruning...' : 'Prune',
+                              kind: BtnKind.danger,
+                              dense: true,
+                              onTap: _pruning ? null : () => unawaited(_pruneHub(app, dryRun: false)),
+                            ),
+                          ]),
+                          if (_pruneError != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: T(_pruneError!, color: p.alarm, size: kSmall, maxLines: 2),
+                            ),
+                          if (_pruneResult case final pr?)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: T(
+                                '${pr.dryRun ? "Would free" : "Freed"} ${bytes(pr.totalFreedBytes)} '
+                                '(releases: ${pr.releases.removedCount}, '
+                                'clients: ${pr.clients.removedCount}, '
+                                'run dirs: ${pr.runDirs.removedCount}, '
+                                'history merged: ${pr.historySegmentsMerged})',
+                                color: p.dim,
+                                size: kSmall,
+                                maxLines: 2,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                   KV('Hub URL', Field(
                     controller: _url,
                     mono: true,

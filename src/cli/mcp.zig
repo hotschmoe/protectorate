@@ -23,6 +23,12 @@ const ToolDef = struct {
 
 const tools = [_]ToolDef{
     .{ .name = "status", .method = "GetHubInfo", .desc = "Get hub info and runtime status", .props_json = "{}" },
+    .{
+        .name = "hub_prune",
+        .method = "HubPrune",
+        .desc = "Prune old staged releases, client bundles, and stale run directories, and optionally compact history segments",
+        .props_json = "{\"dry_run\":{\"type\":\"boolean\"},\"compact_history\":{\"type\":\"boolean\"}}",
+    },
     .{ .name = "get_state", .method = "GetState", .desc = "Get full hub snapshot state", .props_json = "{}" },
     .{ .name = "list_sleeves", .method = "ListSleeves", .desc = "List active and stopped sleeves", .props_json = "{}" },
     .{
@@ -94,6 +100,13 @@ const tools = [_]ToolDef{
         .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}",
     },
     .{
+        .name = "sleeve_diff",
+        .method = "GetSleeveDiff",
+        .desc = "Inspect git status, recent commits, diff stat, and diff for a sleeve workspace",
+        .required = &.{"sleeve_id"},
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"stat_only\":{\"type\":\"boolean\"},\"base_ref\":{\"type\":\"string\"}}",
+    },
+    .{
         .name = "wait_sleeve",
         .method = "Wait",
         .desc = "Wait for sleeve activity condition",
@@ -135,6 +148,13 @@ const tools = [_]ToolDef{
         .desc = "Inspect a node's admission capacity, active leases, wait queue, and quarantine state",
         .required = &.{"node_id"},
         .props_json = "{\"node_id\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "node_push",
+        .method = "PushNodeFile",
+        .desc = "Push a local file to a fleet node and return its size and SHA-256",
+        .required = &.{ "node_id", "local_path", "remote_path" },
+        .props_json = "{\"node_id\":{\"type\":\"string\"},\"local_path\":{\"type\":\"string\"},\"remote_path\":{\"type\":\"string\"},\"executable\":{\"type\":\"boolean\"}}",
     },
     .{
         .name = "acquire_lease",
@@ -191,6 +211,12 @@ const tools = [_]ToolDef{
         .desc = "Stop or unregister a preview by name or id",
         .required = &.{"id_or_name"},
         .props_json = "{\"id_or_name\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "preview_check",
+        .method = "CheckPreviews",
+        .desc = "Check HTTP health and latency of managed/registered previews",
+        .props_json = "{\"name\":{\"type\":\"string\"}}",
     },
     .{ .name = "list_quotas", .method = "ListQuotas", .desc = "List cached harness subscription quotas", .props_json = "{}" },
     .{

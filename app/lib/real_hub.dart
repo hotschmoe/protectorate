@@ -544,6 +544,10 @@ class RealHub implements HubClient {
   }
 
   @override
+  Future<HubPruneResult> hubPrune({bool dryRun = false, bool compactHistory = true}) =>
+      _api.hubPrune(HubPruneRequest(dryRun: dryRun, compactHistory: compactHistory));
+
+  @override
   Future<void> markEventsRead() async {
     final cur = _pendingState ?? _state;
     final events = cur.events;

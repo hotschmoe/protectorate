@@ -211,6 +211,42 @@ pub fn run_storage_sim(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     // Header-only peek matches full decode doc count without inflating segment into RAM.
     tiger.assert(try hseg.peek_doc_count(encoded[0..hseg.seg_header_len]) == 2);
 
+    // Deterministic word-boundary snippet checks (leading/trailing cut, ellipses, highlight span offset).
+    {
+        const long_prefix = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo ";
+        const needle = "needletoken";
+        const long_suffix = " sierra tango uniform victor whiskey xray yankee zulu alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu";
+        const full_txt = long_prefix ++ needle ++ long_suffix;
+        const snip = try hseg.build_snippet(qa, full_txt, &.{needle});
+        tiger.assert(snip.text.len <= hseg.snippet_max_bytes);
+        tiger.assert(std.mem.startsWith(u8, snip.text, "..."));
+        tiger.assert(std.mem.endsWith(u8, snip.text, "..."));
+        const inner = snip.text[3 .. snip.text.len - 3];
+        tiger.assert(inner.len > 0);
+        // Leading/trailing boundaries must not slice mid-word against full_txt.
+        tiger.assert(!std.ascii.isWhitespace(inner[0]));
+        tiger.assert(!std.ascii.isWhitespace(inner[inner.len - 1]));
+        const inner_pos = std.mem.findPos(u8, full_txt, 0, inner) orelse unreachable;
+        tiger.assert(inner_pos > 0 and std.ascii.isWhitespace(full_txt[inner_pos - 1]));
+        const inner_end = inner_pos + inner.len;
+        tiger.assert(inner_end < full_txt.len and std.ascii.isWhitespace(full_txt[inner_end]));
+        tiger.assert(snip.highlights.len == 1);
+        const sp = snip.highlights[0];
+        tiger.assert(sp.start < sp.end and sp.end <= snip.text.len);
+        tiger.assert(std.mem.eql(u8, snip.text[sp.start..sp.end], needle));
+
+        // Boundary check: start == 0 with text 1 byte over budget must reserve space for trailing "...".
+        const over_txt = "leadword " ++ full_txt[0 .. hseg.snippet_max_bytes - 8];
+        tiger.assert(over_txt.len == hseg.snippet_max_bytes + 1);
+        const over_snip = try hseg.build_snippet(qa, over_txt, &.{"leadword"});
+        tiger.assert(over_snip.text.len <= hseg.snippet_max_bytes);
+        tiger.assert(!std.mem.startsWith(u8, over_snip.text, "..."));
+        tiger.assert(std.mem.endsWith(u8, over_snip.text, "..."));
+        tiger.assert(over_snip.highlights.len == 1);
+        const osp = over_snip.highlights[0];
+        tiger.assert(std.mem.eql(u8, over_snip.text[osp.start..osp.end], "leadword"));
+    }
+
     // Snapshot codec corruption & truncation resilience.
     var snap_st = state.State.init(gpa);
     defer snap_st.deinit();

@@ -2407,6 +2407,34 @@ fn run_incarnation_activity_oracle(gpa: std.mem.Allocator) !void {
     }
     tiger.assert(saw_g5_notice and saw_g5_interrupt);
     tiger.assert(sl_activity(&st, "sl-act") == .interrupting);
+
+    // Repeated node_presence_updated with unchanged presence must return false,
+    // leave event_seq unchanged, and leave durable last_seen_ms untouched.
+    {
+        const pk: [32]u8 = @splat(0x42);
+        intents.clearRetainingCapacity();
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_registered = .{ .node_id = "nd-pres", .name = "nd-pres", .pub_key = pk } } }, &intents));
+        seq += 1;
+        intents.clearRetainingCapacity();
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_approved = .{ .node_id = "nd-pres", .name = "nd-pres" } } }, &intents));
+        seq += 1;
+        intents.clearRetainingCapacity();
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_connected = .{ .node_id = "nd-pres", .arch = "x86_64", .version = "v0.8.0" } } }, &intents));
+        seq += 1;
+        ts += 1_000;
+        intents.clearRetainingCapacity();
+        tiger.assert(try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_presence_updated = .{ .node_id = "nd-pres", .presence = .away } } }, &intents));
+        seq += 1;
+        const seq_before = st.event_seq;
+        const ts_before = st.nodes.get("nd-pres").?.last_seen_ms;
+        tiger.assert(ts_before == ts);
+        ts += 15_000;
+        intents.clearRetainingCapacity();
+        const changed = try apply.apply(gpa, &st, .{ .seq = seq, .ts_ms = ts, .event = .{ .node_presence_updated = .{ .node_id = "nd-pres", .presence = .away } } }, &intents);
+        tiger.assert(!changed);
+        tiger.assert(st.event_seq == seq_before);
+        tiger.assert(st.nodes.get("nd-pres").?.last_seen_ms == ts_before);
+    }
 }
 
 fn sl_activity(st: *const state.State, sleeve_id: []const u8) model.Activity {

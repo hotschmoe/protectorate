@@ -112,13 +112,18 @@ What it does:
 2. writes `~/.config/systemd/user/protectorate.service`, which runs
    `releases/previous/protectorate --home <home> hub probation` before each start (it switches back
    a release that was started twice without being marked healthy) and then
-   `releases/current/protectorate --home <home> serve` with the listener flags you gave;
+   `releases/current/protectorate --home <home> serve` with the listener flags you gave, with a
+   deduplicated `PATH`, `KillMode=mixed`, and `TimeoutStopSec=30`;
 3. runs `loginctl enable-linger $USER`, so the hub starts at boot with nobody logged in (if that
    fails, run `sudo loginctl enable-linger $USER` yourself);
 4. enables and starts the unit;
 5. links `~/.local/bin/protectorate` to `releases/current/protectorate`, unless something else is
    already there (it then prints the `ln -sfn` that would replace it). With a `--home` other than
    the default, set `PROTECTORATE_HOME` in your shell profile so the CLI finds the hub.
+
+`hub update` automatically prunes old staged releases and client bundles beyond `current` and
+`previous`; run `protectorate hub prune [--dry-run]` to reclaim old releases, client bundles, stale
+run dirs, and compact history segments on demand.
 
 It refuses to overwrite a unit it did not write. Logs: `journalctl --user -u protectorate.service`.
 

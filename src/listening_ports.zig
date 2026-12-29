@@ -106,7 +106,47 @@ fn default_route_ip_linux(arena: std.mem.Allocator) ?[]const u8 {
     return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] }) catch null;
 }
 
+pub fn default_route_ip_windows(arena: std.mem.Allocator) ?[]const u8 {
+    if (comptime builtin.os.tag != .windows) return null;
+    const win_ws = std.os.windows.ws2_32;
+    const SOCKET = usize;
+    const invalid_socket: SOCKET = std.math.maxInt(usize);
+    const ws2 = struct {
+        extern "ws2_32" fn WSAStartup(version: u16, data: *anyopaque) callconv(.winapi) c_int;
+        extern "ws2_32" fn WSACleanup() callconv(.winapi) c_int;
+        extern "ws2_32" fn socket(af: c_int, kind: c_int, protocol: c_int) callconv(.winapi) SOCKET;
+        extern "ws2_32" fn connect(s: SOCKET, name: *const anyopaque, len: c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn getsockname(s: SOCKET, name: *anyopaque, len: *c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) c_int;
+    };
+
+    var wsa_data: [512]u8 align(8) = undefined;
+    if (ws2.WSAStartup(0x0202, &wsa_data) != 0) return null;
+    defer _ = ws2.WSACleanup();
+
+    const sock = ws2.socket(@intCast(win_ws.AF.INET), @intCast(win_ws.SOCK.DGRAM), @intCast(win_ws.IPPROTO.UDP));
+    if (sock == invalid_socket) return null;
+    defer _ = ws2.closesocket(sock);
+
+    var remote: win_ws.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, 53),
+        .addr = @bitCast([4]u8{ 8, 8, 8, 8 }),
+    };
+    if (ws2.connect(sock, @ptrCast(&remote), @sizeOf(win_ws.sockaddr.in)) != 0) return null;
+
+    var local: win_ws.sockaddr.in = undefined;
+    var len: c_int = @sizeOf(win_ws.sockaddr.in);
+    if (ws2.getsockname(sock, @ptrCast(&local), &len) != 0) return null;
+    if (local.family != win_ws.AF.INET or len < @sizeOf(win_ws.sockaddr.in)) return null;
+
+    const bytes: *const [4]u8 = @ptrCast(&local.addr);
+    if (bytes[0] == 0 or bytes[0] == 127) return null;
+    if (bytes[0] == 169 and bytes[1] == 254) return null;
+    return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] }) catch null;
+}
+
 pub fn primary_lan_ip(arena: std.mem.Allocator, io: std.Io) ?[]const u8 {
+    if (comptime builtin.os.tag == .windows) return default_route_ip_windows(arena);
     if (comptime builtin.os.tag != .linux) return null;
     if (default_route_ip_linux(arena)) |ip| return ip;
 

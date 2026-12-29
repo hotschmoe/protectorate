@@ -87,6 +87,33 @@ pub fn print_hub_info(arena: std.mem.Allocator, io: std.Io, body: []const u8) !v
             inv.ram_bytes / (1024 * 1024 * 1024),
         });
     }
+    if (info.sample) |smp| {
+        var cpu_buf: [16]u8 = undefined;
+        const cpu_s: []const u8 = if (smp.cpu_pct) |c| std.fmt.bufPrint(&cpu_buf, "{d:.1}%", .{c}) catch "-" else "-";
+        var load_buf: [16]u8 = undefined;
+        const load_s: []const u8 = if (smp.load1) |l| std.fmt.bufPrint(&load_buf, "{d:.2}", .{l}) catch "-" else "-";
+        var mem_buf: [24]u8 = undefined;
+        const mem_s: []const u8 = if (smp.mem_avail_bytes) |m| std.fmt.bufPrint(&mem_buf, "{d}MiB", .{m / (1024 * 1024)}) catch "-" else "-";
+        var swap_buf: [24]u8 = undefined;
+        const swap_s: []const u8 = if (smp.swap_used_bytes) |sw| std.fmt.bufPrint(&swap_buf, "{d}MiB", .{sw / (1024 * 1024)}) catch "-" else "-";
+        try print_out(io, "sample cpu={s}  load1={s}  mem_avail={s}  swap_used={s}", .{
+            cpu_s,
+            load_s,
+            mem_s,
+            swap_s,
+        });
+        if (info.lan_ip) |ip| {
+            try print_out(io, "  lan_ip={s}", .{ip});
+        }
+        try print_out(io, "\n", .{});
+    } else if (info.lan_ip) |ip| {
+        try print_out(io, "lan_ip={s}\n", .{ip});
+    }
+    if (info.history_capped.len > 0) {
+        for (info.history_capped) |hc| {
+            try print_out(io, "WARNING history_capped: {s}\n", .{hc});
+        }
+    }
 }
 
 pub fn print_status(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
@@ -235,6 +262,9 @@ pub fn render_sleeves(io: std.Io, sleeves: []const schema.Sleeve) !void {
 pub fn print_sleeve_detail(io: std.Io, sv: schema.Sleeve) !void {
     try render_sleeves(io, &.{sv});
     if (sv.parent_id) |pid| try print_out(io, "parent={s}\n", .{pid});
+    if (sv.d9 or sv.d9_spawns_used > 0) {
+        try print_out(io, "d9_spawns={d}/{d}\n", .{ sv.d9_spawns_used, sv.d9_spawn_limit });
+    }
     if (sv.incarnation) |inc| {
         try print_out(
             io,
@@ -705,5 +735,84 @@ pub fn print_preview_list(arena: std.mem.Allocator, io: std.Io, body: []const u8
                 d.url,
             });
         }
+    }
+}
+
+pub fn print_sleeve_diff(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const sd = try schema.decode_arena(schema.SleeveDiff, arena, body);
+    try print_out(io, "sleeve={s}  branch={s}  head={s}\n", .{ sd.sleeve_id, sd.branch, sd.head });
+    if (sd.status.len > 0) {
+        try print_out(io, "\nSTATUS\n{s}", .{sd.status});
+        if (sd.status[sd.status.len - 1] != '\n') try print_out(io, "\n", .{});
+    }
+    if (sd.recent_commits.len > 0) {
+        try print_out(io, "\nRECENT COMMITS\n{s}", .{sd.recent_commits});
+        if (sd.recent_commits[sd.recent_commits.len - 1] != '\n') try print_out(io, "\n", .{});
+    }
+    if (sd.diff_stat.len > 0) {
+        try print_out(io, "\nDIFF STAT\n{s}", .{sd.diff_stat});
+        if (sd.diff_stat[sd.diff_stat.len - 1] != '\n') try print_out(io, "\n", .{});
+    }
+    if (sd.diff.len > 0) {
+        try print_out(io, "\nDIFF\n{s}", .{sd.diff});
+        if (sd.diff[sd.diff.len - 1] != '\n') try print_out(io, "\n", .{});
+    }
+    if (sd.truncated) {
+        try print_out(io, "[truncated]\n", .{});
+    }
+}
+
+fn print_prune_section(io: std.Io, name: []const u8, sec: schema.HubPruneSection) !void {
+    try print_out(io, "{s:<12} removed={d}  freed={d} bytes\n", .{ name, sec.removed_count, sec.freed_bytes });
+    for (sec.items) |item| {
+        try print_out(io, "  - {s}\n", .{item});
+    }
+}
+
+pub fn print_hub_prune(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const res = try schema.decode_arena(schema.HubPruneResult, arena, body);
+    try print_out(io, "mode={s}  total_freed={d} bytes  history_segments_merged={d}\n", .{
+        if (res.dry_run) "dry-run" else "pruned",
+        res.total_freed_bytes,
+        res.history_segments_merged,
+    });
+    try print_prune_section(io, "releases", res.releases);
+    try print_prune_section(io, "clients", res.clients);
+    try print_prune_section(io, "run_dirs", res.run_dirs);
+}
+
+pub fn print_node_push(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const res = try schema.decode_arena(schema.PushNodeFileResult, arena, body);
+    try print_out(io, "node={s}  remote={s}  size={d}  sha256={s}\n", .{
+        res.node_id,
+        res.remote_path,
+        res.size_bytes,
+        res.sha256,
+    });
+}
+
+pub fn print_preview_health(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const phl = try schema.decode_arena(schema.PreviewHealthList, arena, body);
+    if (phl.checks.len == 0) {
+        try print_out(io, "no previews to check\n", .{});
+        return;
+    }
+    try print_out(io, "{s:<16} {s:<10} {s:<6} {s:<6} {s:<9} {s:<38} {s}\n", .{
+        "NAME", "KIND", "STATE", "HTTP", "LATENCY", "URL", "ERROR",
+    });
+    for (phl.checks) |c| {
+        var st_buf: [16]u8 = undefined;
+        const st_s: []const u8 = if (c.http_status) |st| std.fmt.bufPrint(&st_buf, "{d}", .{st}) catch "-" else "-";
+        var lat_buf: [24]u8 = undefined;
+        const lat_s = std.fmt.bufPrint(&lat_buf, "{d}ms", .{c.latency_ms}) catch "-";
+        try print_out(io, "{s:<16} {s:<10} {s:<6} {s:<6} {s:<9} {s:<38} {s}\n", .{
+            c.name,
+            @tagName(c.kind),
+            if (c.alive) "up" else "down",
+            st_s,
+            lat_s,
+            c.url,
+            c.err orelse "",
+        });
     }
 }

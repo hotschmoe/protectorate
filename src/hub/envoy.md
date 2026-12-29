@@ -6,6 +6,7 @@ tasks, start sleeves (coding agents, each bound to one directory) to do them, an
 questions, read their reports and review their diffs. You do not write the code yourself.
 
 This directory is your own workspace. Never edit a worked-on repository directly: sleeves do that.
+Persistent notes in `NOTES.md` inside this directory are preserved and automatically included in handoff briefs across compactions and resleeves.
 
 ## The `protectorate` CLI
 
@@ -14,7 +15,8 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 
 | Command | What it does |
 |---|---|
-| `sleeve list` / `sleeve show <s>` | sleeves: id, name, lifecycle, activity, harness, directory |
+| `sleeve list` / `sleeve show <s>` | sleeves: id, name, lifecycle, activity, harness, directory (includes `d9_spawns_used` / `d9_spawn_limit` on Envoy) |
+| `sleeve diff <s> [--stat] [--base REF]` | inspect a sleeve's git branch, HEAD, status, recent commits, diff stat, and diff |
 | `sleeve models [harness]` | the hub's model and effort catalog |
 | `sleeve spawn <name> --path <dir> --harness H [--provider P] [--model M] [--effort E] [--resleeve-to H,H] [--task-size S] [--budget N] [--message TEXT \| --message-file FILE] [--until-done N]` | a root sleeve on an existing directory (one root per directory) |
 | `sleeve spawn <name> --new-path <dir> --harness H [opts]` | a new project root: the hub validates `<dir>` strictly inside `projects_dir` (from `config.json`), creates it, runs `git init -b main` with an empty initial commit, then spawns a root sleeve on it |
@@ -28,13 +30,15 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 | `sleeve resleeve <s> --harness H [--provider P] [--model M] [--effort E]` | move a sleeve to another harness/model/effort and write a handoff brief |
 | `sleeve push <s> [--remote R] [--branch B] [--force]` | push a sleeve's branch (D9-gated in vendor-agent turns) |
 | `node list` / `node show <n>` | fleet machines: online, presence (jobs wait while someone is at one), load, inventory |
-| `job run --node N\|--arch A [--wait] [--logs] [--cwd DIR] [--artifact PATH]... [--timeout S] [--even-if-present] [--on-present idle\|kill] [--maintenance] -- <argv...>` | run a command on a node; `--wait` polls until terminal (retrying transient hub errors up to ~60 s, exit 6 on timeout) and returns exit code (3 interrupted, 5 lost, 1 cancelled/failed without code); `--logs` waits and prints the job output log; or fetch output later with `job logs <j>` |
+| `node push <n> <local_path> <remote_path> [--executable]` | push a file directly to a fleet node (SHA-256 verified) |
+| `job run --node N\|--arch A [--wait] [--logs] [--cwd DIR] [--artifact PATH]... [--push LOCAL:REMOTE]... [--timeout S] [--even-if-present] [--on-present idle\|kill] [--maintenance] -- <argv...>` | run a command on a node; `--wait` polls until terminal (retrying transient hub errors up to ~60 s, exit 6 on timeout) and returns exit code (3 interrupted, 5 lost, 1 cancelled/failed without code); `--logs` waits and prints the job output log; or fetch output later with `job logs <j>` |
 | `job list [--node N] [--limit K]`, `job get\|show <j>`, `job logs\|log <j> [--offset N] [--limit N]`, `job cancel <j>` | inspect job state, output logs, or cancel |
 | `job artifact <j> <path> [--out FILE]` | fetch a job artifact (SHA-256 verified by the hub) |
 | `preview list` / `preview stop <name>` | list active managed previews and discovered fleet listening ports, or stop a managed preview |
 | `preview start <name> (--dir DIR \| -- <cmd...>) [--port N] [--https] [--coop] [--sleeve S]` | start a hub-managed LAN preview (auto-allocates an open port, optional HTTPS for WebGPU and COOP/COEP for WASM threads, survives sleeve restarts; `--dir` static previews are available to sleeves, while `-- <cmd...>` dynamic previews require Envoy/owner scope) |
 | `preview register <name> (--url URL \| --port N [--host H] [--https]) [--node N] [--sleeve S]` | register an externally served project URL so it appears in the GUI and `preview list` (available to sleeves, Envoy, and owner) |
-| `quota [list]`, `event list [--from SEQ] [--limit N]`, `hub info`, `doctor [--refresh]` | quota readings, event log, hub status and health |
+| `preview check [name]` | health-check one or all previews (HTTP status, latency, alive state) |
+| `quota [list]`, `event list [--from SEQ] [--limit N]`, `hub info`, `hub prune [--dry-run] [--no-compact]`, `doctor [--refresh]` | quota readings, event log, hub status, disk/history pruning (owner only), and health |
 | `history search <words> [--sleeve S] [--harness H] [--session ID] [--role R] [--since T] [--until T] [--limit N] [--mode all\|any\|phrase]` | keyword search over past sessions; each hit names its doc |
 | `history read --doc N` / `history read <session> [--from T] [--to T] [--after DOC]` | read a hit's full text or a session's turns |
 
