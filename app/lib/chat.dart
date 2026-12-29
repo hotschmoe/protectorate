@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -43,19 +44,40 @@ enum _SendMode { queue, steer, supersede }
 class _SleeveViewState extends State<SleeveView> {
   final _text = TextEditingController();
   final _focus = FocusNode();
+  DraftStore? _drafts;
+  DraftStore? _fallbackDrafts;
+  bool _syncingDraft = false;
   _Pending _pending = _Pending.none;
   _SendMode _sendMode = _SendMode.queue;
-  bool _sending = false;
   Harness? _resleeveTarget;
   ModelSelection _selection = defaultModelSelection;
   bool _takeover = false;
+  int _detailLevel = 2;
+  bool _childrenExpanded = false;
+
+  DraftStore _activeDrafts() => _drafts ?? (_fallbackDrafts ??= DraftStore());
 
   @override
   void initState() {
     super.initState();
+    final saved = int.tryParse(loadSetting('detail_level') ?? '');
+    if (saved != null) _detailLevel = saved.clamp(1, 4);
     _focus.addListener(() {
       if (mounted) setState(() {});
     });
+    _text.addListener(_onComposerChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = AppScope.of(context).drafts ?? _activeDrafts();
+    if (_drafts != next) {
+      _drafts?.removeListener(_onDraftStoreChanged);
+      _drafts = next;
+      _drafts!.addListener(_onDraftStoreChanged);
+    }
+    _syncControllerFromStore();
   }
 
   @override
@@ -64,13 +86,69 @@ class _SleeveViewState extends State<SleeveView> {
     if (old.sleeveId != widget.sleeveId) {
       _pending = _Pending.none;
       _sendMode = _SendMode.queue;
-      _sending = false;
       _takeover = false;
+      _childrenExpanded = false;
+      _syncControllerFromStore();
+    }
+  }
+
+  void _onComposerChanged() {
+    if (_syncingDraft) return;
+    _activeDrafts().setText(widget.sleeveId, _text.text);
+  }
+
+  void _onDraftStoreChanged() {
+    if (!mounted) return;
+    _syncControllerFromStore();
+    setState(() {});
+  }
+
+  void _syncControllerFromStore() {
+    final desired = _activeDrafts().entryFor(widget.sleeveId).text;
+    if (_text.text == desired) return;
+    _syncingDraft = true;
+    try {
+      _text.value = TextEditingValue(
+        text: desired,
+        selection: TextSelection.collapsed(offset: desired.length),
+      );
+    } finally {
+      _syncingDraft = false;
+    }
+  }
+
+  void _setDetailLevel(int level) {
+    final next = level.clamp(1, 4);
+    if (next == _detailLevel) return;
+    setState(() => _detailLevel = next);
+    saveSetting('detail_level', '$next');
+  }
+
+  Future<void> _interrupt(AppScope app, Sleeve s) async {
+    final drafts = _activeDrafts();
+    final sleeveId = s.id;
+    if (!drafts.beginOp(sleeveId)) {
+      app.say('Another operation is in progress for ${s.name}', level: Level.warn);
+      return;
+    }
+    try {
+      final withdrawn = await app.hub.interrupt(sleeveId, withdrawQueued: true);
+      if (withdrawn.isNotEmpty) {
+        drafts.restoreWithdrawn(sleeveId, withdrawn);
+        app.say('Restored ${withdrawn.length} queued message(s) to draft');
+      }
+    } catch (e) {
+      app.say(e is StateError ? e.message : '$e', level: Level.alarm);
+    } finally {
+      drafts.endOp(sleeveId);
     }
   }
 
   @override
   void dispose() {
+    _drafts?.removeListener(_onDraftStoreChanged);
+    _fallbackDrafts?.dispose();
+    _text.removeListener(_onComposerChanged);
     _text.dispose();
     _focus.dispose();
     super.dispose();
@@ -89,31 +167,33 @@ class _SleeveViewState extends State<SleeveView> {
   }
 
   Future<void> _send(AppScope app, Sleeve s) async {
-    if (_sending || s.lifecycle != Lifecycle.running) return;
-    final t = _text.text.trim();
+    if (s.lifecycle != Lifecycle.running) return;
+    final drafts = _activeDrafts();
+    final sleeveId = s.id;
+    final entry = drafts.entryFor(sleeveId);
+    final t = entry.text.trim();
     if (t.isEmpty) return;
+    final capturedRev = entry.revision;
+    if (!drafts.beginOp(sleeveId)) return;
     final mode = _effectiveSendMode(s);
     final delivery = mode == _SendMode.steer ? Delivery.steer : Delivery.queue;
     final supersede = mode == _SendMode.supersede;
-    setState(() => _sending = true);
     try {
       await app.hub.send(
-        widget.sleeveId,
+        sleeveId,
         t,
         delivery: delivery,
         supersede: supersede,
       );
-      if (mounted) {
-        _text.clear();
-        if (_sendMode == _SendMode.supersede) _sendMode = _SendMode.queue;
+      drafts.clearIfUnchanged(sleeveId, capturedRev);
+      if (mounted && widget.sleeveId == sleeveId && _sendMode == _SendMode.supersede) {
+        _sendMode = _SendMode.queue;
       }
     } catch (e) {
-      if (mounted) {
-        app.say(e is StateError ? e.message : '$e', level: Level.alarm);
-      }
+      app.say(e is StateError ? e.message : '$e', level: Level.alarm);
     } finally {
-      if (mounted) {
-        setState(() => _sending = false);
+      drafts.endOp(sleeveId);
+      if (mounted && widget.sleeveId == sleeveId) {
         _focus.requestFocus();
       }
     }
@@ -131,9 +211,10 @@ class _SleeveViewState extends State<SleeveView> {
     }
     final running = s.lifecycle == Lifecycle.running;
     final canStart = s.lifecycle == Lifecycle.stopped || s.lifecycle == Lifecycle.parked;
+    final busy = _activeDrafts().entryFor(s.id).busy;
     final actions = <_Action>[
       _Action('Interrupt', Glyph.interrupt, 'Stop the current turn',
-          running ? () => unawaited(app.act(() => app.hub.interrupt(s.id))) : null),
+          running && !busy ? () => unawaited(_interrupt(app, s)) : null),
       if (canStart)
         _Action('Start', Glyph.power, 'Start this sleeve',
             () => unawaited(app.act(() => app.hub.start(s.id), done: 'Starting ${s.name}')))
@@ -191,6 +272,7 @@ class _SleeveViewState extends State<SleeveView> {
               ],
             ]),
           );
+    final children = app.state.sleeves.where((c) => c.parentId == s.id).toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -198,14 +280,33 @@ class _SleeveViewState extends State<SleeveView> {
         Container(
           padding: EdgeInsets.fromLTRB(phone ? 12 : 24, phone ? 8 : 0, phone ? 12 : 24, 10),
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-          child: _Stats(sleeve: s),
+          child: _Stats(
+            sleeve: s,
+            detailLevel: _detailLevel,
+            onDetailLevel: _setDetailLevel,
+          ),
         ),
-        Expanded(child: TranscriptView(sleeveId: s.id, envoy: widget.envoy)),
+        Expanded(
+          child: TranscriptView(
+            sleeveId: s.id,
+            envoy: widget.envoy,
+            detailLevel: _detailLevel,
+          ),
+        ),
         Padding(
           padding: EdgeInsets.fromLTRB(phone ? 8 : 24, 0, phone ? 8 : 24, phone ? 8 : 16),
           child: _column(Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (children.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _ChildrenBar(
+                    children: children,
+                    expanded: _childrenExpanded,
+                    onToggle: () => setState(() => _childrenExpanded = !_childrenExpanded),
+                  ),
+                ),
               if (_pending != _Pending.none)
                 Padding(padding: const EdgeInsets.only(bottom: 8), child: _pendingBar(app, s, p)),
               _composer(app, s, p, running, phone),
@@ -220,7 +321,8 @@ class _SleeveViewState extends State<SleeveView> {
     final focused = _focus.hasFocus;
     final canSteer = _canSteer(s);
     final mode = _effectiveSendMode(s);
-    final canSend = running && !_sending;
+    final busy = _activeDrafts().entryFor(s.id).busy;
+    final canSend = running && !busy;
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 12, 8, 8),
       decoration: BoxDecoration(
@@ -261,7 +363,7 @@ class _SleeveViewState extends State<SleeveView> {
                     tooltip: canSteer
                         ? 'Inject directly into the active turn'
                         : 'Steer requires a running Codex or Pi sleeve',
-                    onTap: canSteer && !_sending
+                    onTap: canSteer && !busy
                         ? () => setState(() => _sendMode = _SendMode.steer)
                         : null,
                   ),
@@ -279,7 +381,7 @@ class _SleeveViewState extends State<SleeveView> {
             ),
             const SizedBox(width: 8),
             Btn(
-              _sending ? 'Sending...' : 'Send',
+              busy ? 'Busy...' : 'Send',
               glyph: Glyph.send,
               kind: BtnKind.primary,
               dense: true,
@@ -375,11 +477,17 @@ class _Action {
 }
 
 /// The incarnation at a glance: harness and model, generation, turn, context, cache, budget,
-/// quota and branch.
+/// quota, branch and transcript detail level selector.
 class _Stats extends StatelessWidget {
-  const _Stats({required this.sleeve});
+  const _Stats({
+    required this.sleeve,
+    required this.detailLevel,
+    required this.onDetailLevel,
+  });
 
   final Sleeve sleeve;
+  final int detailLevel;
+  final ValueChanged<int> onDetailLevel;
 
   @override
   Widget build(BuildContext context) {
@@ -474,11 +582,40 @@ class _Stats extends StatelessWidget {
         ),
       );
     }
+    const tips = {
+      1: 'L1: Answers only (hide tool calls and thinking)',
+      2: 'L2: Grouped run tickers (tap to inspect steps)',
+      3: 'L3: Individual collapsed tool calls and thinking',
+      4: 'L4: Expanded tool calls and thinking',
+    };
+    final detailPicker = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var lvl = 1; lvl <= 4; lvl++) ...[
+          if (lvl > 1) const SizedBox(width: 2),
+          Btn(
+            'L$lvl',
+            dense: true,
+            kind: BtnKind.ghost,
+            active: detailLevel == lvl,
+            tooltip: tips[lvl],
+            onTap: () => onDetailLevel(lvl),
+          ),
+        ],
+      ],
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        stats,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: stats),
+            const SizedBox(width: 12),
+            detailPicker,
+          ],
+        ),
         if (parkReason != null && parkReason.isNotEmpty)
           banner('Parked: $parkReason', p.alarm),
         if (warning != null && warning.isNotEmpty)
@@ -553,19 +690,148 @@ class _TakeoverPlaceholder extends StatelessWidget {
   }
 }
 
-/// The transcript, newest at the bottom, with tool calls collapsed to one line.
+class _ChildrenBar extends StatelessWidget {
+  const _ChildrenBar({
+    required this.children,
+    required this.expanded,
+    required this.onToggle,
+  });
+
+  final List<Sleeve> children;
+  final bool expanded;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AppScope.of(context);
+    final p = pal(context);
+    var running = 0;
+    var idle = 0;
+    var blocked = 0;
+    var parked = 0;
+    var stopped = 0;
+    for (final c in children) {
+      if (c.lifecycle == Lifecycle.running) {
+        final act = c.activity;
+        if (act == ActivityState.idle) {
+          idle++;
+        } else if (act == ActivityState.blocked) {
+          blocked++;
+        } else if (act == ActivityState.ended) {
+          stopped++;
+        } else {
+          running++;
+        }
+      } else if (c.lifecycle == Lifecycle.parked) {
+        parked++;
+      } else if (c.lifecycle == Lifecycle.stopped ||
+          c.lifecycle == Lifecycle.stopping ||
+          c.lifecycle == Lifecycle.removed) {
+        stopped++;
+      } else {
+        running++;
+      }
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(kRadius),
+        border: Border.all(color: p.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Hover(
+            onTap: onToggle,
+            builder: (c, hot, down, focus) => Container(
+              height: 30,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: hot ? p.hover : null,
+                borderRadius: expanded
+                    ? const BorderRadius.vertical(top: Radius.circular(kRadius))
+                    : BorderRadius.circular(kRadius),
+              ),
+              child: Row(
+                children: [
+                  Icon16(expanded ? Glyph.chevronDown : Glyph.chevronRight, color: p.faint, size: 12),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Line([
+                      sp(context, 'Children', weight: FontWeight.w500, size: kSmall),
+                      sp(context, '  ·  $running running', color: running > 0 ? p.ok : p.faint, size: kSmall),
+                      sp(context, '  ·  $idle idle', color: p.dim, size: kSmall),
+                      if (blocked > 0)
+                        sp(context, '  ·  $blocked blocked', color: p.warn, size: kSmall, weight: FontWeight.w600),
+                      if (parked > 0)
+                        sp(context, '  ·  $parked parked', color: p.alarm, size: kSmall, weight: FontWeight.w600),
+                      if (stopped > 0)
+                        sp(context, '  ·  $stopped stopped', color: p.faint, size: kSmall),
+                    ]),
+                  ),
+                  T('${children.length}', color: p.faint, size: kSmall),
+                ],
+              ),
+            ),
+          ),
+          if (expanded) ...[
+            Container(height: 1, color: p.line),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 180),
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                children: [
+                  for (final child in children)
+                    Hover(
+                      onTap: () => app.openSleeve(child.id),
+                      builder: (c, hot, down, focus) {
+                        final st = sleeveStatus(p, child);
+                        return Container(
+                          height: 28,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          color: hot ? p.hover : null,
+                          child: Row(
+                            children: [
+                              StatusDot(st),
+                              const SizedBox(width: 8),
+                              Expanded(child: T(child.name, size: kSmall, weight: FontWeight.w500)),
+                              T(st.word, size: kSmall, color: st.color),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// The transcript, newest at the bottom, supporting detail levels L1 through L4.
 class TranscriptView extends StatefulWidget {
-  const TranscriptView({super.key, required this.sleeveId, this.envoy = false});
+  const TranscriptView({
+    super.key,
+    required this.sleeveId,
+    this.envoy = false,
+    this.detailLevel = 2,
+  });
 
   final String sleeveId;
   final bool envoy;
+  final int detailLevel;
 
   @override
   State<TranscriptView> createState() => _TranscriptViewState();
 }
 
 class _TranscriptViewState extends State<TranscriptView> {
-  final Set<String> _open = {};
+  final Set<String> _toggled = {};
+  int? _inspectedRunSeq;
   StreamSubscription<TranscriptSnapshot>? _sub;
   HubClient? _hub;
   late TranscriptSnapshot _snap;
@@ -580,8 +846,12 @@ class _TranscriptViewState extends State<TranscriptView> {
   void didUpdateWidget(TranscriptView old) {
     super.didUpdateWidget(old);
     if (old.sleeveId != widget.sleeveId) {
-      _open.clear();
+      _toggled.clear();
+      _inspectedRunSeq = null;
       _listen();
+    } else if (old.detailLevel != widget.detailLevel) {
+      _toggled.clear();
+      if (widget.detailLevel != 2) _inspectedRunSeq = null;
     }
   }
 
@@ -602,13 +872,66 @@ class _TranscriptViewState extends State<TranscriptView> {
     super.dispose();
   }
 
+  void _openRun(RunActivityRow run, bool wide) {
+    if (wide) {
+      setState(() {
+        _inspectedRunSeq = _inspectedRunSeq == run.seq ? null : run.seq;
+      });
+      return;
+    }
+    final hub = AppScope.of(context).hub;
+    final sleeveId = widget.sleeveId;
+    final initial = hub.transcriptSnapshot(sleeveId);
+    final seq = run.seq;
+    unawaited(showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: pal(context).surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(12)),
+      ),
+      builder: (c) => DraggableScrollableSheet(
+        initialChildSize: 0.6,
+        minChildSize: 0.35,
+        maxChildSize: 0.9,
+        expand: false,
+        builder: (c, controller) => StreamBuilder<TranscriptSnapshot>(
+          stream: hub.transcriptSnapshots(sleeveId),
+          initialData: initial,
+          builder: (c, snapshot) {
+            final liveSnap = snapshot.data ?? initial;
+            final liveRows = groupTranscriptRuns(foldTranscript(liveSnap.transcript.entries));
+            final liveRun = liveRows
+                    .whereType<RunActivityRow>()
+                    .where((r) => r.seq == seq)
+                    .firstOrNull ??
+                run;
+            return _RunStepsPanel(
+              run: liveRun,
+              scrollController: controller,
+              onClose: () => Navigator.of(c).pop(),
+            );
+          },
+        ),
+      ),
+    ));
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final p = pal(context);
-    final rows = foldTranscript(_snap.transcript.entries);
+    final folded = foldTranscript(_snap.transcript.entries);
+    final rows = switch (widget.detailLevel) {
+      1 => [
+        for (final r in folded)
+          if (r is! ToolRow && !(r is TextRow && r.thinking)) r,
+      ],
+      2 => groupTranscriptRuns(folded),
+      _ => folded,
+    };
     final phone = Look.of(context).phone;
-    if (rows.isEmpty) {
+    if (folded.isEmpty) {
       if (_snap.error != null) {
         return Center(
           child: Padding(
@@ -640,33 +963,63 @@ class _TranscriptViewState extends State<TranscriptView> {
     }
     final s = app.state.sleeve(widget.sleeveId);
     final harness = s?.incarnation?.harness;
-    final list = ListView.builder(
-      reverse: true,
-      padding: EdgeInsets.fromLTRB(phone ? 12 : 24, 12, phone ? 12 : 24, 16),
-      itemCount: rows.length,
-      itemBuilder: (c, i) {
-        final r = rows[rows.length - 1 - i];
-        final prev = rows.length - 2 - i >= 0 ? rows[rows.length - 2 - i] : null;
-        final key = switch (r) {
-          ToolRow(:final call) => 't:${call.id}',
-          TextRow(thinking: true, :final id) => 'r:$id',
-          _ => '',
-        };
-        final who = _speaker(r);
-        final head = who != null && (r is UserRow || prev == null || _speaker(prev) != who);
-        return _column(_EntryRow(
-          row: r,
-          envoy: widget.envoy,
-          harness: harness,
-          head: head,
-          open: _open.contains(key),
-          onToggle: () => setState(() {
-            if (!_open.remove(key)) _open.add(key);
-          }),
-        ));
+    final defaultOpen = widget.detailLevel == 4;
+    final inspected = (widget.detailLevel == 2 && _inspectedRunSeq != null)
+        ? rows.whereType<RunActivityRow>().where((r) => r.seq == _inspectedRunSeq).firstOrNull
+        : null;
+    final mainArea = LayoutBuilder(
+      builder: (c, box) {
+        final wide = box.maxWidth >= 1040;
+        final list = ListView.builder(
+          reverse: true,
+          padding: EdgeInsets.fromLTRB(phone ? 12 : 24, 12, phone ? 12 : 24, 16),
+          itemCount: rows.length,
+          itemBuilder: (c, i) {
+            final r = rows[rows.length - 1 - i];
+            final prev = rows.length - 2 - i >= 0 ? rows[rows.length - 2 - i] : null;
+            final key = switch (r) {
+              ToolRow(:final call) => 't:${call.id}',
+              TextRow(thinking: true, :final id) => 'r:$id',
+              _ => '',
+            };
+            final isOpen = defaultOpen ? !_toggled.contains(key) : _toggled.contains(key);
+            final who = _speaker(r);
+            final head = who != null && (r is UserRow || prev == null || _speaker(prev) != who);
+            return _column(_EntryRow(
+              row: r,
+              envoy: widget.envoy,
+              harness: harness,
+              head: head,
+              open: isOpen,
+              selected: r is RunActivityRow && r.seq == _inspectedRunSeq,
+              onOpenRun: r is RunActivityRow ? () => _openRun(r, wide) : null,
+              onToggle: () => setState(() {
+                if (!_toggled.remove(key)) _toggled.add(key);
+              }),
+            ));
+          },
+        );
+        if (!wide || inspected == null) return list;
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: list),
+            Container(width: 1, color: p.line),
+            SizedBox(
+              width: 380,
+              child: ColoredBox(
+                color: p.surface,
+                child: _RunStepsPanel(
+                  run: inspected,
+                  onClose: () => setState(() => _inspectedRunSeq = null),
+                ),
+              ),
+            ),
+          ],
+        );
       },
     );
-    if (_snap.error == null) return list;
+    if (_snap.error == null) return mainArea;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -686,7 +1039,7 @@ class _TranscriptViewState extends State<TranscriptView> {
             ],
           ),
         ),
-        Expanded(child: list),
+        Expanded(child: mainArea),
       ],
     );
   }
@@ -694,8 +1047,8 @@ class _TranscriptViewState extends State<TranscriptView> {
   /// Who a row speaks for, for grouping rows under one header; null for system lines.
   static String? _speaker(ChatRow r) => switch (r) {
     UserRow(:final msg) => 'u:${msg.from}',
-    TextRow() || ToolRow() || ApprovalRow() => 'agent',
-    LineRow() => null,
+    TextRow() || ToolRow() || ApprovalRow() || RunActivityRow() => 'agent',
+    LineRow() || CompactionRow() => null,
   };
 }
 
@@ -707,6 +1060,8 @@ class _EntryRow extends StatelessWidget {
     required this.head,
     required this.open,
     required this.onToggle,
+    this.selected = false,
+    this.onOpenRun,
   });
 
   final ChatRow row;
@@ -715,6 +1070,8 @@ class _EntryRow extends StatelessWidget {
   final bool head;
   final bool open;
   final VoidCallback onToggle;
+  final bool selected;
+  final VoidCallback? onOpenRun;
 
   @override
   Widget build(BuildContext context) {
@@ -723,6 +1080,7 @@ class _EntryRow extends StatelessWidget {
     final r = row;
     final indent = phone ? 0.0 : 36.0;
     if (r is LineRow) return Padding(padding: EdgeInsets.only(left: indent), child: _LineEntry(row: r));
+    if (r is CompactionRow) return Padding(padding: EdgeInsets.only(left: indent), child: _CompactionEntry(row: r));
     final Widget body = switch (r) {
       UserRow(:final msg, :final ack) => Line([
         sp(context, msg.text, size: kBody),
@@ -731,8 +1089,9 @@ class _EntryRow extends StatelessWidget {
       TextRow(thinking: true) => _Thinking(row: r, open: open, onToggle: onToggle),
       TextRow(:final text, :final streaming) => Markdown(text: text, streaming: streaming),
       ToolRow() => _ToolBody(row: r, open: open, onToggle: onToggle),
+      RunActivityRow() => _RunTickerRow(row: r, selected: selected, onTap: onOpenRun),
       ApprovalRow(:final request) => ApprovalBlock(approvalId: request.approvalId),
-      LineRow() => const SizedBox.shrink(),
+      LineRow() || CompactionRow() => const SizedBox.shrink(),
     };
     final copyText = switch (r) {
       UserRow(:final msg) => msg.text,
@@ -741,7 +1100,7 @@ class _EntryRow extends StatelessWidget {
     };
     if (!head) {
       return Padding(
-        padding: EdgeInsets.only(left: indent, top: r is ToolRow ? 4 : 6),
+        padding: EdgeInsets.only(left: indent, top: (r is ToolRow || r is RunActivityRow) ? 4 : 6),
         child: copyText == null
             ? body
             : Column(
@@ -882,6 +1241,294 @@ class _LineEntry extends StatelessWidget {
   }
 }
 
+/// Clickable compaction divider that opens a read-only summary modal.
+class _CompactionEntry extends StatelessWidget {
+  const _CompactionEntry({required this.row});
+
+  final CompactionRow row;
+
+  void _showSummary(BuildContext context) {
+    final p = pal(context);
+    final e = row.entry;
+    final summary = (e.summary != null && e.summary!.trim().isNotEmpty)
+        ? e.summary!.trim()
+        : 'No summary provided by harness.';
+    unawaited(showDialog<void>(
+      context: context,
+      builder: (c) => Dialog(
+        backgroundColor: p.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(kCardRadius),
+          side: BorderSide(color: p.edge),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680, maxHeight: 560),
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(child: T('Context compaction', size: kTitle, weight: FontWeight.w600)),
+                    IconBtn(Glyph.close, tooltip: 'Close', onTap: () => Navigator.of(c).pop(), size: 26),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 6,
+                  children: [
+                    if (e.trigger != null && e.trigger!.isNotEmpty)
+                      Pill('trigger: ${e.trigger}', color: p.info),
+                    if (e.tokensBefore != null)
+                      Pill('before: ${tokens(e.tokensBefore!)}', color: p.dim),
+                    if (e.tokensAfter != null)
+                      Pill('after: ${tokens(e.tokensAfter!)}', color: p.ok),
+                    Pill(hhmm(row.at), color: p.faint),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: p.dark ? p.side : p.raised,
+                      borderRadius: BorderRadius.circular(kRadius),
+                      border: Border.all(color: p.line),
+                    ),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        summary,
+                        style: monoStyle(p, size: 12.5, height: 1.55, color: e.summary == null || e.summary!.trim().isEmpty ? p.faint : p.fg),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Btn('Close', dense: true, onTap: () => Navigator.of(c).pop()),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    final e = row.entry;
+    final sizes = (e.tokensBefore == null || e.tokensAfter == null)
+        ? ''
+        : ' ${tokens(e.tokensBefore!)} -> ${tokens(e.tokensAfter!)}';
+    final trigger = (e.trigger == null || e.trigger!.isEmpty) ? '' : ' (${e.trigger})';
+    final hasSummary = e.summary != null && e.summary!.trim().isNotEmpty;
+    return Padding(
+      padding: const EdgeInsets.only(top: 14, bottom: 2),
+      child: Hover(
+        onTap: () => _showSummary(context),
+        tooltip: 'View compaction details',
+        builder: (c, hot, down, focus) => Row(children: [
+          Expanded(child: Container(height: 1, color: hot ? p.info.withValues(alpha: 0.5) : p.line)),
+          const SizedBox(width: 10),
+          Flexible(
+            flex: 4,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: T(
+                    'context compacted$sizes$trigger',
+                    color: hot ? p.info : p.faint,
+                    size: kSmall,
+                    align: TextAlign.center,
+                  ),
+                ),
+                if (hasSummary) ...[
+                  const SizedBox(width: 6),
+                  T('summary', color: hot ? p.info : p.dim, size: 11, weight: FontWeight.w500),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(child: Container(height: 1, color: hot ? p.info.withValues(alpha: 0.5) : p.line)),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Collapsed L2 ticker line summarizing a contiguous run of tool calls and thoughts.
+class _RunTickerRow extends StatelessWidget {
+  const _RunTickerRow({
+    required this.row,
+    required this.selected,
+    this.onTap,
+  });
+
+  final RunActivityRow row;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    final parts = <String>[
+      if (row.toolCount > 0) '${row.toolCount} tool${row.toolCount == 1 ? '' : 's'}',
+      if (row.failedCount > 0) '${row.failedCount} failed',
+      if (row.thinkingCount > 0) '${row.thinkingCount} thought${row.thinkingCount == 1 ? '' : 's'}',
+    ];
+    final label = parts.join('  ·  ');
+    final dotColor = row.failedCount > 0
+        ? p.alarm
+        : row.running
+        ? p.ok
+        : null;
+    return Hover(
+      onTap: onTap,
+      tooltip: 'Inspect ${row.steps.length} step(s)',
+      builder: (c, hot, down, focus) => Container(
+        height: 30,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: selected
+              ? p.tint(p.accent, 0.12)
+              : hot
+              ? p.raised
+              : p.surface,
+          borderRadius: BorderRadius.circular(kRadius),
+          border: Border.all(
+            color: selected
+                ? p.accent.withValues(alpha: 0.7)
+                : focus
+                ? p.accent
+                : p.line,
+          ),
+        ),
+        child: Tick(
+          builder: (c, now) {
+            final d = (row.endedAt ?? now).difference(row.at);
+            return Row(
+              children: [
+                if (dotColor != null) ...[
+                  Dot(dotColor, size: 7),
+                  const SizedBox(width: 8),
+                ] else ...[
+                  Icon16(Glyph.chevronRight, color: p.faint, size: 12),
+                  const SizedBox(width: 6),
+                ],
+                Expanded(
+                  child: T(
+                    label,
+                    size: kSmall,
+                    color: row.failedCount > 0 ? p.alarm : (selected || hot ? p.fg : p.dim),
+                    weight: selected ? FontWeight.w500 : FontWeight.w400,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                T(span(d), size: kSmall, color: p.faint, mono: true),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Side pane or bottom sheet displaying the individual steps of a [RunActivityRow].
+class _RunStepsPanel extends StatefulWidget {
+  const _RunStepsPanel({
+    required this.run,
+    required this.onClose,
+    this.scrollController,
+  });
+
+  final RunActivityRow run;
+  final VoidCallback onClose;
+  final ScrollController? scrollController;
+
+  @override
+  State<_RunStepsPanel> createState() => _RunStepsPanelState();
+}
+
+class _RunStepsPanelState extends State<_RunStepsPanel> {
+  final Set<String> _open = {};
+
+  @override
+  void didUpdateWidget(_RunStepsPanel old) {
+    super.didUpdateWidget(old);
+    if (old.run.seq != widget.run.seq) {
+      _open.clear();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    final r = widget.run;
+    final parts = <String>[
+      if (r.toolCount > 0) '${r.toolCount} tool${r.toolCount == 1 ? '' : 's'}',
+      if (r.failedCount > 0) '${r.failedCount} failed',
+      if (r.thinkingCount > 0) '${r.thinkingCount} thought${r.thinkingCount == 1 ? '' : 's'}',
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          height: 44,
+          padding: const EdgeInsets.fromLTRB(14, 0, 8, 0),
+          decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
+          child: Row(
+            children: [
+              Expanded(child: T(parts.join('  ·  '), weight: FontWeight.w600, size: kSmall)),
+              IconBtn(Glyph.close, tooltip: 'Close', onTap: widget.onClose, size: 26),
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView.separated(
+            controller: widget.scrollController,
+            padding: const EdgeInsets.all(12),
+            itemCount: r.steps.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 6),
+            itemBuilder: (c, i) {
+              final step = r.steps[i];
+              if (step is ToolRow) {
+                final key = 't:${step.call.id}';
+                return _ToolBody(
+                  row: step,
+                  open: _open.contains(key),
+                  onToggle: () => setState(() {
+                    if (!_open.remove(key)) _open.add(key);
+                  }),
+                );
+              }
+              if (step is TextRow && step.thinking) {
+                final key = 'r:${step.id}';
+                return _Thinking(
+                  row: step,
+                  open: _open.contains(key),
+                  onToggle: () => setState(() {
+                    if (!_open.remove(key)) _open.add(key);
+                  }),
+                );
+              }
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// Reasoning, collapsed to its first line until opened.
 class _Thinking extends StatelessWidget {
   const _Thinking({required this.row, required this.open, required this.onToggle});
@@ -935,6 +1582,7 @@ class _ToolBody extends StatelessWidget {
     final r = row;
     final res = r.result;
     final (word, color) = switch (res?.status) {
+      null when r.endedAt != null => ('ended', p.faint),
       null => ('running', p.ok),
       ToolStatus.completed => ('ok', p.faint),
       ToolStatus.failed => ('error', p.alarm),
@@ -965,7 +1613,10 @@ class _ToolBody extends StatelessWidget {
             Tick(builder: (c, now) {
               final d = (r.endedAt ?? now).difference(r.at);
               return Row(mainAxisSize: MainAxisSize.min, children: [
-                if (res == null) Pill(word, color: color, dot: true) else T(word, color: color, size: kSmall),
+                if (res == null && r.endedAt == null)
+                  Pill(word, color: color, dot: true)
+                else
+                  T(word, color: color, size: kSmall),
                 SizedBox(width: 52, child: T(span(d), color: p.faint, size: kSmall, align: TextAlign.right)),
               ]);
             }),
@@ -1028,9 +1679,18 @@ String _timeoutCountdown(Duration d) =>
 
 /// An approval with its decision buttons; used inline in a chat and in the queue.
 class ApprovalBlock extends StatelessWidget {
-  const ApprovalBlock({super.key, required this.approvalId});
+  const ApprovalBlock({
+    super.key,
+    required this.approvalId,
+    this.selected = false,
+    this.onDenyOverride,
+    this.footerOverride,
+  });
 
   final String approvalId;
+  final bool selected;
+  final VoidCallback? onDenyOverride;
+  final Widget? footerOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -1068,7 +1728,7 @@ class ApprovalBlock extends StatelessWidget {
         ],
       );
     }
-    return Panel(
+    final panel = Panel(
       accent: p.warn,
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       child: Column(
@@ -1095,21 +1755,31 @@ class ApprovalBlock extends StatelessWidget {
             T(a.detail, color: p.dim, maxLines: null, height: 1.5),
           ],
           const SizedBox(height: 12),
-          Tick(builder: (c, now) => Buttons([
-            Btn('Approve', kind: BtnKind.approve, glyph: Glyph.check,
-                onTap: () => unawaited(app.act(() => app.hub.decide(a.id, Decision.allowOnce)))),
-            if (a.options.contains(Decision.allowSession))
-              Btn('Approve for session',
-                  onTap: () => unawaited(app.act(() => app.hub.decide(a.id, Decision.allowSession)))),
-            Btn('Deny', kind: BtnKind.danger, glyph: Glyph.close,
-                onTap: () => unawaited(app.act(() => app.hub.decide(a.id, Decision.deny)))),
-            T([
-              'Asked ${span(now.difference(a.requestedAt))} ago',
-              if (a.timeoutAt != null) _timeoutCountdown(a.timeoutAt!.difference(now)),
-            ].join(', '), color: p.faint, size: kSmall),
-          ])),
+          footerOverride ??
+              Tick(builder: (c, now) => Buttons([
+                Btn('Approve', kind: BtnKind.approve, glyph: Glyph.check,
+                    onTap: () => unawaited(app.act(() => app.hub.decide(a.id, Decision.allowOnce)))),
+                if (a.options.contains(Decision.allowSession))
+                  Btn('Approve for session',
+                      onTap: () => unawaited(app.act(() => app.hub.decide(a.id, Decision.allowSession)))),
+                Btn('Deny', kind: BtnKind.danger, glyph: Glyph.close,
+                    onTap: onDenyOverride ??
+                        () => unawaited(app.act(() => app.hub.decide(a.id, Decision.deny)))),
+                T([
+                  'Asked ${span(now.difference(a.requestedAt))} ago',
+                  if (a.timeoutAt != null) _timeoutCountdown(a.timeoutAt!.difference(now)),
+                ].join(', '), color: p.faint, size: kSmall),
+              ])),
         ],
       ),
+    );
+    if (!selected) return panel;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(kCardRadius),
+        border: Border.all(color: p.accent, width: 1.5),
+      ),
+      child: panel,
     );
   }
 }
@@ -1153,6 +1823,36 @@ class Markdown extends StatelessWidget {
         }
         blocks.add(CodeBlock(text: code.join('\n'), lang: lang));
         continue;
+      }
+      if (l.contains('|') && i + 1 < lines.length && _isTableSeparator(lines[i + 1])) {
+        final headers = _splitTableRow(l);
+        final sepCells = _splitTableRow(lines[i + 1]);
+        final cols = headers.length;
+        if (cols > 0 && cols == sepCells.length && cols <= _maxTableCols) {
+          final aligns = _parseTableAligns(sepCells, cols);
+          final dataRows = <List<String>>[];
+          var end = i + 2;
+          var exceeded = false;
+          while (end < lines.length && lines[end].trim().isNotEmpty && lines[end].contains('|')) {
+            if (dataRows.length >= _maxTableRows || (dataRows.length + 2) * cols > _maxTableCells) {
+              exceeded = true;
+              break;
+            }
+            dataRows.add(_normalizeTableRow(_splitTableRow(lines[end]), cols));
+            end++;
+          }
+          if (!exceeded) {
+            flush();
+            i = end - 1;
+            blocks.add(_MarkdownTable(
+              headers: headers,
+              aligns: aligns,
+              rows: dataRows,
+              bodyStyle: body,
+            ));
+            continue;
+          }
+        }
       }
       final h = heading.firstMatch(l);
       final li = item.firstMatch(l);
@@ -1271,23 +1971,378 @@ List<InlineSpan> _inline(BuildContext c, String text, TextStyle style, [int dept
   return out;
 }
 
+const _maxTableRows = 100;
+const _maxTableCols = 16;
+const _maxTableCells = 512;
+
+bool _isTableSeparator(String line) {
+  final trimmed = line.trim();
+  if (!trimmed.contains('-') || !trimmed.contains('|')) return false;
+  final cells = _splitTableRow(trimmed);
+  if (cells.isEmpty || cells.length > _maxTableCols) return false;
+  final re = RegExp(r'^:?-{3,}:?$');
+  return cells.every((c) => re.hasMatch(c));
+}
+
+List<String> _splitTableRow(String line) {
+  var s = line.trim();
+  if (s.startsWith('|')) s = s.substring(1);
+  if (s.endsWith('|') && !_isEscapedPipe(s, s.length - 1)) {
+    s = s.substring(0, s.length - 1);
+  }
+  final cells = <String>[];
+  final buf = StringBuffer();
+  for (var i = 0; i < s.length; i++) {
+    final ch = s[i];
+    if (ch == '|') {
+      if (_isEscapedPipe(s, i)) {
+        final cur = buf.toString();
+        buf
+          ..clear()
+          ..write(cur.substring(0, cur.length - 1))
+          ..write('|');
+        continue;
+      }
+      cells.add(buf.toString().trim());
+      buf.clear();
+      continue;
+    }
+    buf.write(ch);
+  }
+  cells.add(buf.toString().trim());
+  return cells;
+}
+
+bool _isEscapedPipe(String s, int pipeIndex) {
+  var backslashes = 0;
+  var j = pipeIndex - 1;
+  while (j >= 0 && s[j] == r'\') {
+    backslashes++;
+    j--;
+  }
+  return backslashes.isOdd;
+}
+
+List<String> _normalizeTableRow(List<String> row, int cols) {
+  if (row.length == cols) return row;
+  if (row.length > cols) return row.sublist(0, cols);
+  return [...row, for (var i = row.length; i < cols; i++) ''];
+}
+
+List<TextAlign> _parseTableAligns(List<String> sepCells, int count) {
+  return [
+    for (var i = 0; i < count; i++)
+      if (i < sepCells.length && sepCells[i].startsWith(':') && sepCells[i].endsWith(':'))
+        TextAlign.center
+      else if (i < sepCells.length && sepCells[i].endsWith(':'))
+        TextAlign.right
+      else
+        TextAlign.left,
+  ];
+}
+
+class _MarkdownTable extends StatelessWidget {
+  const _MarkdownTable({
+    required this.headers,
+    required this.aligns,
+    required this.rows,
+    required this.bodyStyle,
+  });
+
+  final List<String> headers;
+  final List<TextAlign> aligns;
+  final List<List<String>> rows;
+  final TextStyle bodyStyle;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    final cols = math.max(
+      headers.length,
+      rows.fold<int>(0, (m, r) => math.max(m, r.length)),
+    );
+    Widget cell(String text, {required bool header, required int col}) {
+      final style = header ? bodyStyle.copyWith(fontWeight: FontWeight.w600, fontSize: 13) : bodyStyle.copyWith(fontSize: 13);
+      final align = col < aligns.length ? aligns[col] : TextAlign.left;
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Text.rich(
+          TextSpan(children: _inline(context, text, style)),
+          style: style,
+          textAlign: align,
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(kRadius),
+          border: Border.all(color: p.line),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Table(
+          defaultColumnWidth: const IntrinsicColumnWidth(),
+          border: TableBorder.symmetric(
+            inside: BorderSide(color: p.line),
+          ),
+          children: [
+            TableRow(
+              decoration: BoxDecoration(color: p.raised),
+              children: [
+                for (var c = 0; c < cols; c++)
+                  cell(c < headers.length ? headers[c] : '', header: true, col: c),
+              ],
+            ),
+            for (final r in rows)
+              TableRow(
+                children: [
+                  for (var c = 0; c < cols; c++)
+                    cell(c < r.length ? r[c] : '', header: false, col: c),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 bool _looksLikeDiff(String s) =>
     s.startsWith('--- ') || s.startsWith('diff ') || RegExp(r'^@@ .* @@', multiLine: true).hasMatch(s);
 
-/// Monospace text in a box that scrolls sideways; a diff gets its additions and deletions coloured.
-class CodeBlock extends StatelessWidget {
+const _codeChunkSize = 64;
+
+const _keywords = <String, Set<String>>{
+  'zig': {
+    'const', 'var', 'fn', 'pub', 'return', 'if', 'else', 'while', 'for', 'switch',
+    'struct', 'enum', 'union', 'error', 'try', 'catch', 'defer', 'errdefer', 'orelse',
+    'true', 'false', 'null', 'undefined', 'and', 'or', 'test', 'comptime', 'async',
+    'await', 'import', 'break', 'continue', 'unreachable', 'void', 'bool', 'usize',
+  },
+  'dart': {
+    'abstract', 'as', 'assert', 'async', 'await', 'break', 'case', 'catch', 'class',
+    'const', 'continue', 'default', 'do', 'else', 'enum', 'extends', 'extension',
+    'false', 'final', 'finally', 'for', 'if', 'implements', 'import', 'in', 'is',
+    'late', 'mixin', 'new', 'null', 'on', 'override', 'required', 'return', 'sealed',
+    'static', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typedef', 'var',
+    'void', 'while', 'with',
+  },
+  'rust': {
+    'as', 'async', 'await', 'break', 'const', 'continue', 'crate', 'else', 'enum',
+    'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop', 'match', 'mod', 'move',
+    'mut', 'pub', 'ref', 'return', 'self', 'Self', 'static', 'struct', 'super',
+    'trait', 'true', 'type', 'unsafe', 'use', 'where', 'while',
+  },
+  'go': {
+    'break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else',
+    'fallthrough', 'for', 'func', 'go', 'goto', 'if', 'import', 'interface', 'map',
+    'package', 'range', 'return', 'select', 'struct', 'switch', 'type', 'var',
+    'true', 'false', 'nil',
+  },
+  'js': {
+    'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
+    'default', 'delete', 'do', 'else', 'export', 'extends', 'false', 'finally',
+    'for', 'function', 'if', 'import', 'in', 'instanceof', 'interface', 'let',
+    'new', 'null', 'of', 'return', 'static', 'super', 'switch', 'this', 'throw',
+    'true', 'try', 'type', 'typeof', 'undefined', 'var', 'void', 'while', 'yield',
+  },
+  'py': {
+    'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def',
+    'del', 'elif', 'else', 'except', 'False', 'finally', 'for', 'from', 'global',
+    'if', 'import', 'in', 'is', 'lambda', 'None', 'nonlocal', 'not', 'or', 'pass',
+    'raise', 'return', 'True', 'try', 'while', 'with', 'yield',
+  },
+  'sh': {
+    'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'do', 'done', 'case', 'esac',
+    'in', 'function', 'return', 'exit', 'export', 'local', 'true', 'false',
+  },
+  'json': {'true', 'false', 'null'},
+};
+
+String? _normalizeLang(String raw) {
+  final l = raw.toLowerCase().trim();
+  return switch (l) {
+    'zig' => 'zig',
+    'dart' => 'dart',
+    'rust' || 'rs' => 'rust',
+    'go' || 'golang' => 'go',
+    'ts' || 'tsx' || 'js' || 'jsx' || 'javascript' || 'typescript' => 'js',
+    'py' || 'python' => 'py',
+    'sh' || 'bash' || 'zsh' => 'sh',
+    'json' => 'json',
+    _ => null,
+  };
+}
+
+final _tokenRe = RegExp(
+  r'"(?:\\.|[^"\\])*"|'
+  r"'(?:\\.|[^'\\])*'|"
+  r'`(?:\\.|[^`\\])*`|'
+  r'\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|'
+  r'\b[A-Za-z_][A-Za-z0-9_]*\b',
+);
+
+List<TextSpan> _highlightLine(String line, String normLang, TextStyle base, Palette p) {
+  final kws = _keywords[normLang];
+  if (kws == null) return [TextSpan(text: line.isEmpty ? ' ' : line, style: base)];
+  final hashComment = normLang == 'py' || normLang == 'sh';
+  final slashComment = normLang != 'py' && normLang != 'sh' && normLang != 'json';
+  var commentStart = -1;
+  var inSingle = false;
+  var inDouble = false;
+  for (var i = 0; i < line.length; i++) {
+    final ch = line[i];
+    if (ch == r'\' && (inSingle || inDouble)) {
+      i++;
+      continue;
+    }
+    if (ch == '"' && !inSingle) {
+      inDouble = !inDouble;
+    } else if (ch == "'" && !inDouble && normLang != 'json') {
+      inSingle = !inSingle;
+    } else if (!inSingle && !inDouble) {
+      if (hashComment && ch == '#') {
+        commentStart = i;
+        break;
+      }
+      if (slashComment && ch == '/' && i + 1 < line.length && line[i + 1] == '/') {
+        commentStart = i;
+        break;
+      }
+    }
+  }
+  final codePart = commentStart >= 0 ? line.substring(0, commentStart) : line;
+  final commentPart = commentStart >= 0 ? line.substring(commentStart) : '';
+  final spans = <TextSpan>[];
+  var pos = 0;
+  for (final m in _tokenRe.allMatches(codePart)) {
+    if (m.start > pos) {
+      spans.add(TextSpan(text: codePart.substring(pos, m.start), style: base));
+    }
+    final tok = m[0]!;
+    final first = tok[0];
+    if (first == '"' || first == "'" || first == '`') {
+      spans.add(TextSpan(text: tok, style: base.copyWith(color: p.ok)));
+    } else if (first.codeUnitAt(0) >= 48 && first.codeUnitAt(0) <= 57) {
+      spans.add(TextSpan(text: tok, style: base.copyWith(color: p.accent)));
+    } else if (kws.contains(tok)) {
+      spans.add(TextSpan(text: tok, style: base.copyWith(color: p.info, fontWeight: FontWeight.w500)));
+    } else {
+      spans.add(TextSpan(text: tok, style: base));
+    }
+    pos = m.end;
+  }
+  if (pos < codePart.length) {
+    spans.add(TextSpan(text: codePart.substring(pos), style: base));
+  }
+  if (commentPart.isNotEmpty) {
+    spans.add(TextSpan(text: commentPart, style: base.copyWith(color: p.faint)));
+  }
+  if (spans.isEmpty) return [TextSpan(text: ' ', style: base)];
+  return spans;
+}
+
+/// Monospace text in a box that scrolls sideways; diffs get additions and deletions coloured,
+/// and supported languages get lightweight block-chunked syntax highlighting.
+class CodeBlock extends StatefulWidget {
   const CodeBlock({super.key, required this.text, this.lang = ''});
 
   final String text;
   final String lang;
 
   @override
+  State<CodeBlock> createState() => _CodeBlockState();
+}
+
+class _CodeBlockState extends State<CodeBlock> {
+  List<String> _lines = const [];
+  List<List<String>> _chunks = const [];
+  final Map<int, double> _chunkWidths = {};
+  double? _cachedMaxWidth;
+  TextScaler? _cachedScaler;
+  double? _cachedFontSize;
+  String? _cachedFontFamily;
+  double? _cachedLetterSpacing;
+
+  void _ensureLines() {
+    final lines = widget.text.replaceAll('\t', '    ').split('\n');
+    final chunks = <List<String>>[];
+    for (var i = 0; i < lines.length; i += _codeChunkSize) {
+      final end = math.min(i + _codeChunkSize, lines.length);
+      chunks.add(lines.sublist(i, end));
+    }
+    _lines = lines;
+    _chunks = chunks;
+    _chunkWidths.clear();
+    _cachedMaxWidth = null;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _ensureLines();
+  }
+
+  @override
+  void didUpdateWidget(CodeBlock old) {
+    super.didUpdateWidget(old);
+    if (old.text != widget.text) {
+      _ensureLines();
+    }
+  }
+
+  double _measureMaxLineWidth(TextStyle style, TextScaler scaler) {
+    if (_cachedMaxWidth != null &&
+        _cachedScaler == scaler &&
+        _cachedFontSize == style.fontSize &&
+        _cachedFontFamily == style.fontFamily &&
+        _cachedLetterSpacing == style.letterSpacing) {
+      return _cachedMaxWidth!;
+    }
+    if (_cachedScaler != scaler ||
+        _cachedFontSize != style.fontSize ||
+        _cachedFontFamily != style.fontFamily ||
+        _cachedLetterSpacing != style.letterSpacing) {
+      _chunkWidths.clear();
+      _cachedScaler = scaler;
+      _cachedFontSize = style.fontSize;
+      _cachedFontFamily = style.fontFamily;
+      _cachedLetterSpacing = style.letterSpacing;
+    }
+    var maxW = 0.0;
+    for (var ci = 0; ci < _chunks.length; ci++) {
+      final w = _chunkWidths.putIfAbsent(ci, () {
+        var cw = 0.0;
+        for (final line in _chunks[ci]) {
+          if (line.isEmpty) continue;
+          final tp = TextPainter(
+            text: TextSpan(text: line, style: style),
+            textDirection: TextDirection.ltr,
+            textScaler: scaler,
+            maxLines: 1,
+          )..layout();
+          if (tp.width > cw) cw = tp.width;
+          tp.dispose();
+        }
+        return cw;
+      });
+      if (w > maxW) maxW = w;
+    }
+    _cachedMaxWidth = maxW;
+    return maxW;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final p = pal(context);
-    final diff = lang == 'diff' || _looksLikeDiff(text);
+    final diff = widget.lang == 'diff' || _looksLikeDiff(widget.text);
+    final normLang = diff ? null : _normalizeLang(widget.lang);
     final base = monoStyle(p, size: 12.5, height: 1.55);
-    final lines = text.replaceAll('\t', '    ').split('\n');
-    Widget line(String l) {
+    final textScaler = MediaQuery.textScalerOf(context);
+
+    Widget lineWidget(String l) {
       Color? fg;
       Color? bg;
       if (diff) {
@@ -1302,13 +2357,35 @@ class CodeBlock extends StatelessWidget {
           fg = p.alarm;
           bg = p.tint(p.alarm, 0.10);
         }
+        return Container(
+          color: bg,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Text(l.isEmpty ? ' ' : l, softWrap: false, style: fg == null ? base : base.copyWith(color: fg)),
+        );
       }
-      return Container(
-        color: bg,
+      if (normLang != null) {
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Text.rich(
+            TextSpan(children: _highlightLine(l, normLang, base, p)),
+            softWrap: false,
+            style: base,
+          ),
+        );
+      }
+      return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Text(l.isEmpty ? ' ' : l, softWrap: false, style: fg == null ? base : base.copyWith(color: fg)),
+        child: Text(l.isEmpty ? ' ' : l, softWrap: false, style: base),
       );
     }
+
+    Widget chunkWidget(List<String> chunk) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [for (final l in chunk) lineWidget(l)],
+    );
+
+    final virtualize = _lines.length > 128;
     return Container(
       decoration: BoxDecoration(
         color: p.dark ? p.side : p.raised,
@@ -1322,24 +2399,41 @@ class CodeBlock extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 0, 8, 6),
             child: Row(children: [
-              if (lang.isNotEmpty) Label(lang),
+              if (widget.lang.isNotEmpty) Label(widget.lang),
               const Spacer(),
-              _CopyBtn(text: text),
+              _CopyBtn(text: widget.text),
             ]),
           ),
           LayoutBuilder(
-            builder: (c, box) => SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(minWidth: box.maxWidth),
-                child: IntrinsicWidth(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [for (final l in lines) line(l)],
+            builder: (c, box) {
+              if (virtualize) {
+                final measured = _measureMaxLineWidth(base, textScaler);
+                final contentWidth = math.max(box.maxWidth, measured + 32);
+                return SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SizedBox(
+                    width: contentWidth,
+                    height: 520,
+                    child: ListView.builder(
+                      itemCount: _chunks.length,
+                      itemBuilder: (c, i) => chunkWidget(_chunks[i]),
+                    ),
+                  ),
+                );
+              }
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minWidth: box.maxWidth),
+                  child: IntrinsicWidth(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [for (final ch in _chunks) chunkWidget(ch)],
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         ],
       ),

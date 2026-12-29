@@ -2,6 +2,14 @@ const std = @import("std");
 const json_util = @import("../json_util.zig");
 const proto = @import("protocol.zig");
 
+/// Pi RPC driver.
+/// Protectorate targets Pi >= 0.80.4, which emits `agent_settled` after
+/// `agent_end` with a `willRetry` field. When `willRetry` is present (or
+/// `agent_settled` has already been observed), settlement waits for
+/// `agent_settled` so retry and compaction recovery stay within the same turn.
+/// Settling on `agent_end` is only a fallback when `willRetry` is absent,
+/// `agent_settled` has not been seen, and neither retry nor compaction is active.
+
 const RpcKind = union(enum) {
     state,
     prompt: []const u8,
@@ -16,8 +24,11 @@ const Turn = struct {
     answered: bool = false,
     started: bool = false,
     aborted: bool = false,
-    errored: bool = false,
-    error_emitted: bool = false,
+    attempt_errored: bool = false,
+    attempt_error_emitted: bool = false,
+    terminal_errored: bool = false,
+    retry_active: bool = false,
+    compacting: bool = false,
     usage: proto.Usage = .{},
     duration_ms: u64 = 0,
     cost: f64 = 0.0,
@@ -30,11 +41,33 @@ pub const Pi = struct {
     provider: ?[]const u8 = null,
     context_window: ?u64 = null,
     ready: bool = false,
+    saw_agent_settled: bool = false,
     turn_counter: u64 = 0,
     msg_n: u64 = 0,
     next_id: u64 = 1,
     turn: ?Turn = null,
     pending_rpc: std.StringHashMapUnmanaged(RpcKind) = .empty,
+
+    /// Strict allowlist for Pi extra argv pairs.
+    /// Permits at most 16 pairs (32 args) of `("--tools", val)` or `("--skill", path)`
+    /// with no NUL, CR, or LF bytes. Rejects all other flags.
+    pub fn validate_extra_args(args: []const []const u8) bool {
+        if (args.len > 32 or (args.len % 2) != 0) return false;
+        var i: usize = 0;
+        while (i < args.len) : (i += 2) {
+            const flag = args[i];
+            const val = args[i + 1];
+            if (has_forbidden_arg_char(val)) return false;
+            if (std.mem.eql(u8, flag, "--tools")) {
+                if (val.len == 0 or val.len > 256) return false;
+            } else if (std.mem.eql(u8, flag, "--skill")) {
+                if (val.len == 0 or val.len > 1024) return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
 
     pub fn build_argv(arena: std.mem.Allocator, spec: proto.SpawnSpec) ![]const []const u8 {
         var argv: std.ArrayList([]const u8) = .empty;
@@ -146,18 +179,41 @@ pub const Pi = struct {
                 .duration_ms = json_util.value_u64(msg, "durationMs"),
             } });
         } else if (std.mem.eql(u8, kind, "agent_end")) {
-            if (json_util.value_bool(msg, "willRetry") == true) return;
             self.record_agent_end_stop(msg);
+            const will_retry_field = json_util.value_get(msg, "willRetry");
+            const will_retry = json_util.value_bool(msg, "willRetry") == true;
+            const recovery_active = if (self.turn) |t| t.retry_active or t.compacting else false;
+            // Modern Pi emits `agent_settled` immediately after `agent_end` (signaled
+            // by the presence of `willRetry` or prior `agent_settled`). Fall back to
+            // settling on `agent_end` only for legacy Pi without `willRetry`.
+            if (will_retry or recovery_active or will_retry_field != null or self.saw_agent_settled) {
+                return;
+            }
             try self.on_settled(msg, out);
         } else if (std.mem.eql(u8, kind, "agent_settled")) {
+            self.saw_agent_settled = true;
             try self.on_settled(msg, out);
+        } else if (std.mem.eql(u8, kind, "compaction_start")) {
+            if (self.turn) |*t| t.compacting = true;
         } else if (std.mem.eql(u8, kind, "compaction_end")) {
+            if (self.turn) |*t| t.compacting = false;
             if (json_util.value_get(msg, "result")) |r| {
                 if (r == .object) {
+                    if (json_util.value_bool(msg, "aborted") != true) {
+                        if (self.turn) |*t| {
+                            t.attempt_errored = false;
+                            t.attempt_error_emitted = false;
+                        }
+                    }
+                    const summary: ?[]const u8 = if (json_util.value_str(r, "summary")) |s|
+                        try proto.bounded_summary(out.event_alloc, s)
+                    else
+                        null;
                     try out.emit(.{ .compaction = .{
                         .trigger = json_util.value_str(msg, "reason"),
                         .tokens_before = json_util.value_u64(r, "tokensBefore"),
                         .tokens_after = json_util.value_u64(r, "estimatedTokensAfter"),
+                        .summary = summary,
                     } });
                     return;
                 }
@@ -171,12 +227,19 @@ pub const Pi = struct {
                 .tokens_after = null,
             } });
         } else if (std.mem.eql(u8, kind, "auto_retry_start")) {
+            if (self.turn) |*t| t.retry_active = true;
             try out.notice("retry", json_util.value_str(msg, "errorMessage") orelse "retrying");
         } else if (std.mem.eql(u8, kind, "auto_retry_end")) {
+            if (self.turn) |*t| t.retry_active = false;
             if (json_util.value_bool(msg, "success") == false) {
                 const txt = json_util.value_str(msg, "finalError") orelse "pi retries exhausted";
-                if (self.turn) |*t| t.errored = true;
+                if (self.turn) |*t| t.terminal_errored = true;
                 try out.emit_error(proto.classify_error(txt), txt);
+            } else if (json_util.value_bool(msg, "success") == true) {
+                if (self.turn) |*t| {
+                    t.attempt_errored = false;
+                    t.attempt_error_emitted = false;
+                }
             }
         } else if (std.mem.eql(u8, kind, "extension_ui_request")) {
             const method = json_util.value_str(msg, "method") orelse "";
@@ -243,6 +306,11 @@ pub const Pi = struct {
                         .ack = .confirmed,
                         .native_turn_id = nid,
                     } });
+                    if (json_util.value_str(data, "disposition")) |disp| {
+                        if (std.mem.eql(u8, disp, "handled")) {
+                            try self.on_settled(msg, out);
+                        }
+                    }
                 }
             },
             .steer => |s| {
@@ -279,8 +347,8 @@ pub const Pi = struct {
             try out.delta(true, key, delta);
         } else if (std.mem.eql(u8, etype, "error")) {
             if (self.turn) |*t| {
-                t.errored = true;
-                t.error_emitted = true;
+                t.attempt_errored = true;
+                t.attempt_error_emitted = true;
             }
             const err_m = json_util.value_str(ev, "errorMessage") orelse "pi assistant error";
             try out.emit_error(proto.classify_error(err_m), err_m);
@@ -295,9 +363,9 @@ pub const Pi = struct {
                 if (std.mem.eql(u8, reason, "aborted")) {
                     t.aborted = true;
                 } else if (std.mem.eql(u8, reason, "error")) {
-                    t.errored = true;
-                    if (!t.error_emitted) {
-                        t.error_emitted = true;
+                    t.attempt_errored = true;
+                    if (!t.attempt_error_emitted) {
+                        t.attempt_error_emitted = true;
                         const err_m = json_util.value_str(inner, "errorMessage") orelse "pi assistant error";
                         try out.emit_error(proto.classify_error(err_m), err_m);
                     }
@@ -332,7 +400,7 @@ pub const Pi = struct {
         if (std.mem.eql(u8, reason, "aborted")) {
             t.aborted = true;
         } else if (std.mem.eql(u8, reason, "error")) {
-            t.errored = true;
+            t.attempt_errored = true;
         }
     }
 
@@ -349,7 +417,7 @@ pub const Pi = struct {
             try out.emit(.{ .turn_started = .{ .request_id = turn.request_id, .native_turn_id = turn.native_id } });
         }
         const aborted = (json_util.value_bool(msg, "aborted") == true) or turn.aborted;
-        const stop: proto.Stop = if (aborted) .cancelled else if (turn.errored) .@"error" else .end_turn;
+        const stop: proto.Stop = if (aborted) .cancelled else if (turn.terminal_errored or turn.attempt_errored) .@"error" else .end_turn;
         var usage = turn.usage;
         if (usage.context_window == null) usage.context_window = self.context_window;
         if (turn.cost > 0.0) usage.cost_usd = turn.cost;
@@ -400,6 +468,13 @@ pub const Pi = struct {
         try self.command("compact", .{}, .compact, null, out);
     }
 };
+
+fn has_forbidden_arg_char(s: []const u8) bool {
+    for (s) |c| {
+        if (c == 0 or c == '\r' or c == '\n') return true;
+    }
+    return false;
+}
 
 fn tool_kind(name: []const u8) proto.ToolKind {
     if (std.mem.eql(u8, name, "bash")) return .command;

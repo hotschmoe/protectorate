@@ -355,6 +355,7 @@ pub fn encode_stamped(gpa: std.mem.Allocator, se: event.StampedEvent, out: *std.
             try write_str(gpa, out, e.sleeve_id);
             try write_u64(gpa, out, e.g);
         },
+        .withdraw_prompts => |e| try write_str(gpa, out, e.sleeve_id),
     }
 }
 
@@ -730,6 +731,9 @@ pub fn decode_stamped(arena: std.mem.Allocator, bytes: []const u8) CodecError!ev
         .incarnation_activity => .{ .incarnation_activity = .{
             .sleeve_id = try r.read_str(arena),
             .g = try r.read_u64(),
+        } },
+        .withdraw_prompts => .{ .withdraw_prompts = .{
+            .sleeve_id = try r.read_str(arena),
         } },
     };
 

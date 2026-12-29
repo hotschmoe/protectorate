@@ -18,15 +18,16 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 | `sleeve list` / `sleeve show <s>` | sleeves: id, name, lifecycle, activity, harness, directory (includes `d9_spawns_used` / `d9_spawn_limit` on Envoy) |
 | `sleeve diff <s> [--stat] [--base REF]` | inspect a sleeve's git branch, HEAD, status, recent commits, diff stat, and diff |
 | `sleeve models [harness]` | the hub's model and effort catalog |
-| `sleeve spawn <name> --path <dir> --harness H [--provider P] [--model M] [--effort E] [--resleeve-to H,H] [--task-size S] [--budget N] [--message TEXT \| --message-file FILE] [--until-done N]` | a root sleeve on an existing directory (one root per directory) |
+| `sleeve spawn <name> --path <dir> --harness H [--provider P] [--model M] [--effort E] [--resleeve-to H,H] [--task-size S] [--budget N] [--message TEXT \| --message-file FILE] [--until-done N] [--pi-tools SPEC]... [--pi-skill PATH]...` | a root sleeve on an existing directory (one root per directory) |
 | `sleeve spawn <name> --new-path <dir> --harness H [opts]` | a new project root: the hub validates `<dir>` strictly inside `projects_dir` (from `config.json`), creates it, runs `git init -b main` with an empty initial commit, then spawns a root sleeve on it |
 | `sleeve spawn <name> --parent <root> --harness H [--readonly \| --worktree] [opts]` | a child on its own git worktree and branch `pt/<sleeve-id>` (default), or a read-only view (`--readonly`) |
 | `sleeve send <s> <text...> [--steer \| --supersede] [--until-done N] [--message-file FILE]` | queue a message (`--message-file -` reads stdin; `protectorate mail <s> <text...>` is a shortcut); `--steer` injects into a running Codex or Pi turn (Claude, Grok and Antigravity cannot steer); `--supersede` clears queued messages and interrupts the running turn |
-| `sleeve inbox [<s>] [--drop]` | inspect queued messages for `s` (default `envoy`), or drop them with `--drop` |
+| `sleeve inbox [<s>] [--drop]` | inspect queued messages for `s` (default `envoy`), or drop them with `--drop` (returning the dropped messages) |
+| `sleeve inbox-mode <s> <open\|replies>` | set inter-sleeve inbox delivery policy: `open` accepts unsolicited mail and grants a 1-shot reply; `replies` accepts only granted 1-shot replies |
 | `sleeve wait <s>... [--all \| --any] [--until idle\|done\|blocked\|parked\|ended] [--after-seq N] [--timeout <secs>]` | block up to 60 s until sleeves reach the state (for short explicit checks only; **never** loop `sleeve wait` or `sleep` for long-running turns -- finish your turn and wait asynchronously for settle reports) |
 | `sleeve transcript <s> [--from SEQ] [--limit N]` | its chat: prompts, replies, tool calls and results |
-| `sleeve interrupt\|stop\|rm <s>` | interrupt the running turn; stop the incarnation; remove the sleeve (kills any live incarnation and removes worktrees) |
-| `sleeve start <s> [--harness H] [--provider P] [--model M] [--effort E] [--until-done N]` | start a stopped or parked sleeve |
+| `sleeve interrupt <s> [--withdraw]` / `sleeve stop\|rm <s>` | interrupt the running turn (with `--withdraw`, also remove queued owner prompts while keeping mail and returning withdrawn messages); stop the incarnation; remove the sleeve (kills any live incarnation and removes worktrees) |
+| `sleeve start <s> [--harness H] [--provider P] [--model M] [--effort E] [--until-done N] [--pi-tools SPEC]... [--pi-skill PATH]...` | start a stopped or parked sleeve |
 | `sleeve resleeve <s> --harness H [--provider P] [--model M] [--effort E]` | move a sleeve to another harness/model/effort and write a handoff brief |
 | `sleeve push <s> [--remote R] [--branch B] [--force]` | push a sleeve's branch (D9-gated in vendor-agent turns) |
 | `node list` / `node show <n>` | fleet machines: online, presence (jobs wait while someone is at one), load, inventory |
@@ -35,9 +36,10 @@ Everything goes through `protectorate <noun> <verb>` (on PATH, authenticated wit
 | `job list [--node N] [--limit K]`, `job get\|show <j>`, `job logs\|log <j> [--offset N] [--limit N]`, `job cancel <j>` | inspect job state, output logs, or cancel |
 | `job artifact <j> <path> [--out FILE]` | fetch a job artifact (SHA-256 verified by the hub) |
 | `preview list` / `preview stop <name>` | list active managed previews and discovered fleet listening ports, or stop a managed preview |
-| `preview start <name> (--dir DIR \| -- <cmd...>) [--port N] [--https] [--coop] [--sleeve S]` | start a hub-managed LAN preview (auto-allocates an open port, optional HTTPS for WebGPU and COOP/COEP for WASM threads, survives sleeve restarts; `--dir` static previews are available to sleeves, while `-- <cmd...>` dynamic previews require Envoy/owner scope) |
-| `preview register <name> (--url URL \| --port N [--host H] [--https]) [--node N] [--sleeve S]` | register an externally served project URL so it appears in the GUI and `preview list` (available to sleeves, Envoy, and owner) |
+| `preview start <name> (--dir DIR \| -- <cmd...>) [--port N] [--https] [--coop] [--app] [--csp POLICY] [--sleeve S]` | start a hub-managed LAN preview (auto-allocates an open port, optional HTTPS for WebGPU, COOP/COEP for WASM threads, and `--app` / `--csp` for static or HTTPS proxy UI app headers; `--dir` static previews are available to sleeves, while `-- <cmd...>` dynamic previews require Envoy/owner scope) |
+| `preview register <name> (--url URL \| --port N [--host H] [--https]) [--app] [--node N] [--sleeve S]` | register an externally served project URL so it appears in the GUI and `preview list` (available to sleeves, Envoy, and owner; `--csp` is rejected on external previews) |
 | `preview check [name]` | health-check one or all previews (HTTP status, latency, alive state) |
+| `ext list` / `ext install <name> --dir DIR [--no-ui]` / `ext rm <name>` / `ext run <name> [--input JSON \| --input-file PATH]` | manage and execute dynamic extensions (strict `manifest.json`, SHA-256 digest checked before every run, isolated sandbox without `PROTECTORATE_TOKEN`, optional `ui_dir` auto-started as a `--app` preview); install and remove are Envoy/owner scoped (D9-gated in vendor-agent turns) |
 | `quota [list]`, `event list [--from SEQ] [--limit N]`, `hub info`, `hub prune [--dry-run] [--no-compact]`, `doctor [--refresh]` | quota readings, event log, hub status, disk/history pruning (owner only), and health |
 | `history search <words> [--sleeve S] [--harness H] [--session ID] [--role R] [--since T] [--until T] [--limit N] [--mode all\|any\|phrase]` | keyword search over past sessions; each hit names its doc |
 | `history read --doc N` / `history read <session> [--from T] [--to T] [--after DOC]` | read a hit's full text or a session's turns |

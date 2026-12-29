@@ -87,6 +87,7 @@ class TextRow extends ChatRow {
   final bool thinking;
   String text = '';
   bool streaming = false;
+  DateTime? endedAt;
 }
 
 class ToolRow extends ChatRow {
@@ -109,7 +110,93 @@ class ApprovalRow extends ChatRow {
   final EntryApprovalRequest request;
 }
 
-/// A one-line entry: session, turn footer, notice, error, compaction, file change, exit.
+/// A compaction marker with optional summary metadata viewable in a modal.
+class CompactionRow extends ChatRow {
+  CompactionRow(super.seq, super.at, this.entry);
+
+  final EntryCompaction entry;
+}
+
+/// Contiguous tool calls and reasoning steps grouped into a single ticker line for L2 mode.
+class RunActivityRow extends ChatRow {
+  RunActivityRow(
+    super.seq,
+    super.at, {
+    required this.steps,
+    required this.toolCount,
+    required this.failedCount,
+    required this.thinkingCount,
+    required this.running,
+    this.endedAt,
+  });
+
+  final List<ChatRow> steps;
+  final int toolCount;
+  final int failedCount;
+  final int thinkingCount;
+  final bool running;
+  final DateTime? endedAt;
+}
+
+/// Groups contiguous [ToolRow] and thinking [TextRow] entries into [RunActivityRow] entries.
+List<ChatRow> groupTranscriptRuns(List<ChatRow> rows) {
+  final out = <ChatRow>[];
+  final buf = <ChatRow>[];
+  void flush() {
+    if (buf.isEmpty) return;
+    var toolCount = 0;
+    var failedCount = 0;
+    var thinkingCount = 0;
+    var running = false;
+    DateTime? maxEnd;
+    for (final step in buf) {
+      if (step is ToolRow) {
+        toolCount++;
+        final res = step.result;
+        if (res == null && step.endedAt == null) {
+          running = true;
+        } else {
+          if (res != null && res.status == ToolStatus.failed) failedCount++;
+          final end = step.endedAt ?? step.at;
+          if (maxEnd == null || end.isAfter(maxEnd)) maxEnd = end;
+        }
+      } else if (step is TextRow && step.thinking) {
+        thinkingCount++;
+        if (step.streaming) {
+          running = true;
+        } else {
+          final end = step.endedAt ?? step.at;
+          if (maxEnd == null || end.isAfter(maxEnd)) maxEnd = end;
+        }
+      }
+    }
+    final first = buf.first;
+    out.add(RunActivityRow(
+      first.seq,
+      first.at,
+      steps: List.unmodifiable(buf),
+      toolCount: toolCount,
+      failedCount: failedCount,
+      thinkingCount: thinkingCount,
+      running: running,
+      endedAt: running ? null : (maxEnd ?? buf.last.at),
+    ));
+    buf.clear();
+  }
+
+  for (final r in rows) {
+    if (r is ToolRow || (r is TextRow && r.thinking)) {
+      buf.add(r);
+    } else {
+      flush();
+      out.add(r);
+    }
+  }
+  flush();
+  return out;
+}
+
+/// A one-line entry: session, turn footer, notice, error, file change, exit.
 class LineRow extends ChatRow {
   LineRow(super.seq, super.at, this.text, this.level, {this.who = '--'});
 
@@ -127,6 +214,19 @@ List<ChatRow> foldTranscript(List<ChatEntry> entries) {
   final tools = <String, ToolRow>{};
   void line(ChatEntry e, String text, Level level, {String who = '--'}) =>
       rows.add(LineRow(e.seq, e.at, text, level, who: who));
+  void closeOpen(DateTime at) {
+    for (final r in tools.values) {
+      if (r.result == null && r.endedAt == null) {
+        r.endedAt = at;
+      }
+    }
+    for (final r in texts.values) {
+      if (r.streaming) {
+        r.streaming = false;
+        r.endedAt = at;
+      }
+    }
+  }
   for (final e in entries) {
     switch (e.entry) {
       case final EntrySessionInfo x:
@@ -157,10 +257,12 @@ List<ChatRow> foldTranscript(List<ChatEntry> entries) {
           if (r.streaming || r.text.isEmpty) {
             r.text += text;
             r.streaming = true;
+            r.endedAt = null;
           }
         } else {
           r.text = text;
           r.streaming = false;
+          r.endedAt = e.at;
         }
       case final EntryToolCall x:
         final r = ToolRow(e.seq, e.at, x);
@@ -185,6 +287,7 @@ List<ChatRow> foldTranscript(List<ChatEntry> entries) {
       case EntryTurnStarted():
         break;
       case final EntryTurnSettled x:
+        closeOpen(e.at);
         final u = x.usage;
         final ctx = u.contextTokens != null && (u.contextWindow ?? 0) > 0
             ? '  ctx ${(u.contextTokens! * 100 / u.contextWindow!).round()}%'
@@ -196,13 +299,11 @@ List<ChatRow> foldTranscript(List<ChatEntry> entries) {
       case final EntryError x:
         line(e, '${x.kind.wire}: ${x.text}', Level.alarm, who: 'error');
       case final EntryCompaction x:
-        final sizes = x.tokensBefore == null || x.tokensAfter == null
-            ? ''
-            : ' ${_k(x.tokensBefore!)} -> ${_k(x.tokensAfter!)}';
-        line(e, 'context compacted$sizes${x.trigger == null ? '' : ' (${x.trigger})'}', Level.info);
+        rows.add(CompactionRow(e.seq, e.at, x));
       case final EntryNotice x:
         line(e, x.text, x.level);
       case final EntryExited x:
+        closeOpen(e.at);
         final how = x.signal != null ? 'signal ${x.signal}' : 'code ${x.code ?? '?'}';
         final tail = x.stderrTail.trim().isEmpty ? '' : '\n${x.stderrTail.trim()}';
         line(e, 'g${e.g} exited, $how$tail', x.requested ? Level.info : Level.alarm);

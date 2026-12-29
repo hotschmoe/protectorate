@@ -36,7 +36,7 @@ const tools = [_]ToolDef{
         .method = "SpawnSleeve",
         .desc = "Create and start a sleeve in a workspace",
         .required = &.{"name"},
-        .props_json = "{\"name\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"auto_select\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"new_path\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"view\":{\"enum\":[\"worktree\",\"readonly\"]},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"resleeve_to\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"task_size\":{\"enum\":[\"small\",\"medium\",\"large\"]},\"message\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"until_done\":{\"type\":\"integer\"}}",
+        .props_json = "{\"name\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"auto_select\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"new_path\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"view\":{\"enum\":[\"worktree\",\"readonly\"]},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"resleeve_to\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"task_size\":{\"enum\":[\"small\",\"medium\",\"large\"]},\"message\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"until_done\":{\"type\":\"integer\"},\"extra_args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
     },
     .{
         .name = "send_message",
@@ -57,7 +57,7 @@ const tools = [_]ToolDef{
         .method = "StartSleeve",
         .desc = "Start a stopped or parked sleeve",
         .required = &.{"sleeve_id"},
-        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"until_done\":{\"type\":\"integer\"}}",
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"until_done\":{\"type\":\"integer\"},\"extra_args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
     },
     .{
         .name = "resleeve",
@@ -78,13 +78,27 @@ const tools = [_]ToolDef{
         .method = "Interrupt",
         .desc = "Interrupt a sleeve's currently running turn",
         .required = &.{"sleeve_id"},
-        .props_json = "{\"sleeve_id\":{\"type\":\"string\"}}",
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"withdraw_queued\":{\"type\":\"boolean\"}}",
     },
     .{
         .name = "get_inbox",
         .method = "GetInbox",
         .desc = "Inspect queued messages in a sleeve's inbox",
         .props_json = "{\"sleeve_id\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "sleeve_inbox_drop",
+        .method = "DropQueued",
+        .desc = "Drop all queued messages from a sleeve's inbox and return them",
+        .required = &.{"sleeve_id"},
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "sleeve_inbox_mode",
+        .method = "SetInboxPolicy",
+        .desc = "Set a sleeve's inbox policy mode (open or replies)",
+        .required = &.{ "sleeve_id", "mode" },
+        .props_json = "{\"sleeve_id\":{\"type\":\"string\"},\"mode\":{\"enum\":[\"open\",\"replies\"]}}",
     },
     .{
         .name = "list_models",
@@ -196,14 +210,14 @@ const tools = [_]ToolDef{
         .method = "StartPreview",
         .desc = "Start a managed static directory or command LAN preview",
         .required = &.{"name"},
-        .props_json = "{\"name\":{\"type\":\"string\"},\"dir\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"https\":{\"type\":\"boolean\"},\"coop\":{\"type\":\"boolean\"},\"sleeve_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}",
+        .props_json = "{\"name\":{\"type\":\"string\"},\"dir\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"https\":{\"type\":\"boolean\"},\"coop\":{\"type\":\"boolean\"},\"app\":{\"type\":\"boolean\"},\"csp\":{\"type\":\"string\"},\"sleeve_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}",
     },
     .{
         .name = "preview_register",
         .method = "RegisterPreview",
         .desc = "Register an externally served preview URL",
         .required = &.{"name"},
-        .props_json = "{\"name\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"https\":{\"type\":\"boolean\"},\"sleeve_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}",
+        .props_json = "{\"name\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"https\":{\"type\":\"boolean\"},\"app\":{\"type\":\"boolean\"},\"csp\":{\"type\":\"string\"},\"sleeve_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}",
     },
     .{
         .name = "preview_stop",
@@ -217,6 +231,28 @@ const tools = [_]ToolDef{
         .method = "CheckPreviews",
         .desc = "Check HTTP health and latency of managed/registered previews",
         .props_json = "{\"name\":{\"type\":\"string\"}}",
+    },
+    .{ .name = "ext_list", .method = "ListExtensions", .desc = "List installed dynamic extensions", .props_json = "{}" },
+    .{
+        .name = "ext_install",
+        .method = "InstallExtension",
+        .desc = "Install a dynamic extension from a directory containing manifest.json",
+        .required = &.{ "name", "source_dir" },
+        .props_json = "{\"name\":{\"type\":\"string\"},\"source_dir\":{\"type\":\"string\"},\"start_ui\":{\"type\":\"boolean\"}}",
+    },
+    .{
+        .name = "ext_rm",
+        .method = "RemoveExtension",
+        .desc = "Remove an installed dynamic extension and stop its UI preview if active",
+        .required = &.{"name"},
+        .props_json = "{\"name\":{\"type\":\"string\"}}",
+    },
+    .{
+        .name = "ext_run",
+        .method = "RunExtension",
+        .desc = "Run an installed dynamic extension with optional JSON input",
+        .required = &.{"name"},
+        .props_json = "{\"name\":{\"type\":\"string\"},\"input\":{\"description\":\"JSON input value\"}}",
     },
     .{ .name = "list_quotas", .method = "ListQuotas", .desc = "List cached harness subscription quotas", .props_json = "{}" },
     .{
@@ -442,7 +478,20 @@ fn handle_line(
         const res = cl.call_raw(arena, td.method, args_json) catch |err| {
             return try wrap_tool_result(arena, id_json, @errorName(err), true);
         };
-        return try wrap_tool_result(arena, id_json, res.body, res.status >= 400);
+        var is_err = res.status >= 400;
+        if (!is_err and std.mem.eql(u8, td.name, "ext_run")) {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch {
+                return try wrap_tool_result(arena, id_json, res.body, true);
+            };
+            if (parsed != .object) {
+                is_err = true;
+            } else if (parsed.object.get("ok")) |ok_val| {
+                is_err = (ok_val != .bool) or !ok_val.bool;
+            } else {
+                is_err = true;
+            }
+        }
+        return try wrap_tool_result(arena, id_json, res.body, is_err);
     }
 
     return try jsonrpc_err(arena, id_val.?, -32601, "method not found");

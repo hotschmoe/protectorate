@@ -4,6 +4,23 @@ const tiger = @import("../tiger.zig");
 const schema = @import("../api/schema.zig");
 const listening_ports = @import("../listening_ports.zig");
 
+pub const default_app_csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
+const max_preview_persist_bytes: usize = 1 << 20;
+
+pub const StartResult = struct {
+    preview: schema.Preview,
+    displaced_id: ?[]const u8 = null,
+};
+
+fn validate_csp(csp: []const u8) bool {
+    if (csp.len == 0 or csp.len > 1024) return false;
+    if (std.mem.trim(u8, csp, " \t").len == 0) return false;
+    for (csp) |c| {
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
 const tls_helper_py =
     \\import http.client, http.server, mimetypes, os, ssl, sys
     \\
@@ -17,9 +34,14 @@ const tls_helper_py =
     \\key = sys.argv[4]
     \\coop = sys.argv[5] == "1"
     \\target = sys.argv[6]
+    \\csp = sys.argv[7] if len(sys.argv) > 7 else ""
     \\
     \\def add_headers(h):
     \\    h.send_header("Cache-Control", "no-store")
+    \\    h.send_header("X-Content-Type-Options", "nosniff")
+    \\    h.send_header("Referrer-Policy", "no-referrer")
+    \\    if csp:
+    \\        h.send_header("Content-Security-Policy", csp)
     \\    if coop:
     \\        h.send_header("Cross-Origin-Opener-Policy", "same-origin")
     \\        h.send_header("Cross-Origin-Embedder-Policy", "require-corp")
@@ -47,8 +69,10 @@ const tls_helper_py =
     \\                resp = conn.getresponse()
     \\                data = resp.read()
     \\                self.send_response(resp.status, resp.reason)
+    \\                skip = ("transfer-encoding", "connection", "content-length", "cache-control", "x-content-type-options", "referrer-policy")
     \\                for k, v in resp.getheaders():
-    \\                    if k.lower() in ("transfer-encoding", "connection", "content-length", "cache-control"):
+    \\                    kl = k.lower()
+    \\                    if kl in skip or (csp and kl == "content-security-policy"):
     \\                        continue
     \\                    self.send_header(k, v)
     \\                self.send_header("Content-Length", str(len(data)))
@@ -92,12 +116,15 @@ const StaticServer = struct {
     dir_path: []const u8,
     port: u16,
     coop: bool,
+    csp: ?[]const u8 = null,
     server: std.Io.net.Server,
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    active_conns: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    active_conns: usize = 0,
     thread: ?std.Thread = null,
 
-    fn create(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, port: u16, coop: bool) !*StaticServer {
+    fn create(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, port: u16, coop: bool, csp: ?[]const u8) !*StaticServer {
         const addr = try std.Io.net.IpAddress.parse("0.0.0.0", port);
         var srv = try addr.listen(io, .{ .reuse_address = true });
         errdefer srv.deinit(io);
@@ -105,16 +132,27 @@ const StaticServer = struct {
         errdefer gpa.destroy(self);
         const dir_dup = try gpa.dupe(u8, dir_path);
         errdefer gpa.free(dir_dup);
+        const csp_dup = if (csp) |c| try gpa.dupe(u8, c) else null;
+        errdefer if (csp_dup) |c| gpa.free(c);
         self.* = .{
             .gpa = gpa,
             .io = io,
             .dir_path = dir_dup,
             .port = port,
             .coop = coop,
+            .csp = csp_dup,
             .server = srv,
         };
         self.thread = try std.Thread.spawn(.{}, serve_loop, .{self});
         return self;
+    }
+
+    fn conn_done(self: *StaticServer) void {
+        self.mu.lockUncancelable(self.io);
+        tiger.assert(self.active_conns > 0);
+        self.active_conns -= 1;
+        if (self.active_conns == 0) self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
     }
 
     fn stop_and_destroy(self: *StaticServer) void {
@@ -126,10 +164,11 @@ const StaticServer = struct {
         } else |_| {}
         if (self.thread) |t| t.join();
         self.server.deinit(self.io);
-        var waited: u32 = 0;
-        while (self.active_conns.load(.acquire) > 0 and waited < 200) : (waited += 1) {
-            self.io.sleep(.fromMilliseconds(10), .awake) catch break;
-        }
+        // Wait for all active connection threads before freeing shared server state.
+        self.mu.lockUncancelable(self.io);
+        while (self.active_conns > 0) self.cond.waitUncancelable(self.io, &self.mu);
+        self.mu.unlock(self.io);
+        if (self.csp) |c| self.gpa.free(c);
         self.gpa.free(self.dir_path);
         self.gpa.destroy(self);
     }
@@ -144,33 +183,33 @@ const StaticServer = struct {
                 stream.close(self.io);
                 break;
             }
-            if (self.active_conns.load(.acquire) >= 16) {
+            self.mu.lockUncancelable(self.io);
+            if (self.stopping.load(.acquire) or self.active_conns >= 16) {
+                self.mu.unlock(self.io);
                 stream.close(self.io);
                 continue;
             }
-            _ = self.active_conns.fetchAdd(1, .acq_rel);
+            self.active_conns += 1;
+            self.mu.unlock(self.io);
             if (std.Thread.spawn(.{}, handle_conn_thread, .{ self, stream })) |t| {
                 t.detach();
             } else |_| {
-                _ = self.active_conns.fetchSub(1, .acq_rel);
                 handle_http_conn(self, stream);
+                self.conn_done();
             }
         }
     }
 };
 
 fn handle_conn_thread(srv: *StaticServer, stream: std.Io.net.Stream) void {
-    defer _ = srv.active_conns.fetchSub(1, .acq_rel);
+    defer srv.conn_done();
     handle_http_conn(srv, stream);
 }
 
 fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
     defer stream.close(srv.io);
-    if (comptime builtin.os.tag != .windows) {
-        const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
-        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
-    }
+    apply_probe_timeout(stream.socket.handle, 5);
+    const deadline_ms = std.Io.Clock.awake.now(srv.io).toMilliseconds() + 10_000;
     var rbuf: [8192]u8 = undefined;
     var wbuf: [16384]u8 = undefined;
     var r = stream.reader(srv.io, &rbuf);
@@ -181,22 +220,23 @@ fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
     var parts = std.mem.splitScalar(u8, trimmed, ' ');
     const method = parts.next() orelse return;
     const raw_target = parts.next() orelse return;
-    // Drain headers
+    // Drain headers with bounded wall-clock deadline.
     while (true) {
+        if (srv.stopping.load(.acquire) or std.Io.Clock.awake.now(srv.io).toMilliseconds() >= deadline_ms) return;
         const hline = r.interface.takeDelimiter('\n') catch break orelse break;
         if (std.mem.trimEnd(u8, hline, "\r").len == 0) break;
     }
 
     const is_head = std.mem.eql(u8, method, "HEAD");
     if (!std.mem.eql(u8, method, "GET") and !is_head) {
-        write_simple_resp(&w.interface, "405 Method Not Allowed", "method not allowed\n", srv.coop, is_head);
+        write_simple_resp(&w.interface, "405 Method Not Allowed", "method not allowed\n", srv.coop, srv.csp, is_head);
         return;
     }
 
     const path_only = if (std.mem.findScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
     var rel_buf: [1024]u8 = undefined;
     const rel = sanitize_url_path(path_only, &rel_buf) orelse {
-        write_simple_resp(&w.interface, "400 Bad Request", "bad path\n", srv.coop, is_head);
+        write_simple_resp(&w.interface, "400 Bad Request", "bad path\n", srv.coop, srv.csp, is_head);
         return;
     };
 
@@ -205,7 +245,7 @@ fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
     const a = arena_st.allocator();
 
     var dir = std.Io.Dir.cwd().openDir(srv.io, srv.dir_path, .{}) catch {
-        write_simple_resp(&w.interface, "500 Internal Server Error", "dir unavailable\n", srv.coop, is_head);
+        write_simple_resp(&w.interface, "500 Internal Server Error", "dir unavailable\n", srv.coop, srv.csp, is_head);
         return;
     };
     defer dir.close(srv.io);
@@ -214,11 +254,11 @@ fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
     var file = dir.openFile(srv.io, target_rel, .{}) catch |err| switch (err) {
         error.IsDir => blk: {
             target_rel = std.fmt.allocPrint(a, "{s}/index.html", .{target_rel}) catch {
-                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, srv.csp, is_head);
                 return;
             };
             break :blk dir.openFile(srv.io, target_rel, .{}) catch {
-                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, srv.csp, is_head);
                 return;
             };
         },
@@ -228,16 +268,16 @@ fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
                 var sub = sub_val;
                 sub.close(srv.io);
                 target_rel = std.fmt.allocPrint(a, "{s}/index.html", .{target_rel}) catch {
-                    write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                    write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, srv.csp, is_head);
                     return;
                 };
                 if (dir.openFile(srv.io, target_rel, .{})) |idx_f| {
                     // opened index.html inside subdir
-                    serve_open_file(srv.io, idx_f, target_rel, &w.interface, srv.coop, is_head);
+                    serve_open_file(srv.io, idx_f, target_rel, &w.interface, srv.coop, srv.csp, is_head, &srv.stopping, deadline_ms);
                     return;
                 } else |_| {}
             } else |_| {}
-            write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+            write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, srv.csp, is_head);
             return;
         },
     };
@@ -245,30 +285,45 @@ fn handle_http_conn(srv: *StaticServer, stream: std.Io.net.Stream) void {
         if (st.kind == .directory) {
             file.close(srv.io);
             target_rel = std.fmt.allocPrint(a, "{s}/index.html", .{target_rel}) catch {
-                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, srv.csp, is_head);
                 return;
             };
             file = dir.openFile(srv.io, target_rel, .{}) catch {
-                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, is_head);
+                write_simple_resp(&w.interface, "404 Not Found", "not found\n", srv.coop, srv.csp, is_head);
                 return;
             };
         }
     } else |_| {}
-    serve_open_file(srv.io, file, target_rel, &w.interface, srv.coop, is_head);
+    serve_open_file(srv.io, file, target_rel, &w.interface, srv.coop, srv.csp, is_head, &srv.stopping, deadline_ms);
 }
 
-fn serve_open_file(io: std.Io, file_in: std.Io.File, rel_name: []const u8, out: anytype, coop: bool, is_head: bool) void {
+fn serve_open_file(
+    io: std.Io,
+    file_in: std.Io.File,
+    rel_name: []const u8,
+    out: anytype,
+    coop: bool,
+    csp: ?[]const u8,
+    is_head: bool,
+    stopping: *const std.atomic.Value(bool),
+    deadline_ms: i64,
+) void {
     var file = file_in;
     defer file.close(io);
     const len = file.length(io) catch {
-        write_simple_resp(out, "500 Internal Server Error", "stat failed\n", coop, is_head);
+        write_simple_resp(out, "500 Internal Server Error", "stat failed\n", coop, csp, is_head);
         return;
     };
     const mime = mime_for_path(rel_name);
     out.print(
-        "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
         .{ mime, len },
     ) catch return;
+    if (csp) |c| {
+        if (c.len > 0) {
+            out.print("Content-Security-Policy: {s}\r\n", .{c}) catch return;
+        }
+    }
     if (coop) {
         out.writeAll("Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n") catch return;
     }
@@ -277,6 +332,7 @@ fn serve_open_file(io: std.Io, file_in: std.Io.File, rel_name: []const u8, out: 
         var fbuf: [16384]u8 = undefined;
         var off: u64 = 0;
         while (off < len) {
+            if (stopping.load(.acquire) or std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) break;
             const want: usize = @intCast(@min(@as(u64, fbuf.len), len - off));
             const n = file.readPositionalAll(io, fbuf[0..want], off) catch break;
             if (n == 0) break;
@@ -287,11 +343,16 @@ fn serve_open_file(io: std.Io, file_in: std.Io.File, rel_name: []const u8, out: 
     out.flush() catch {};
 }
 
-fn write_simple_resp(out: anytype, status: []const u8, body: []const u8, coop: bool, is_head: bool) void {
+fn write_simple_resp(out: anytype, status: []const u8, body: []const u8, coop: bool, csp: ?[]const u8, is_head: bool) void {
     out.print(
-        "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
         .{ status, body.len },
     ) catch return;
+    if (csp) |c| {
+        if (c.len > 0) {
+            out.print("Content-Security-Policy: {s}\r\n", .{c}) catch return;
+        }
+    }
     if (coop) {
         out.writeAll("Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n") catch return;
     }
@@ -362,6 +423,8 @@ const ManagedEntry = struct {
     app_port: ?u16 = null,
     https: bool,
     coop: bool,
+    app: bool = false,
+    csp: ?[]u8 = null,
     sleeve_id: ?[]u8 = null,
     node_id: ?[]u8 = null,
     dir: ?[]u8 = null,
@@ -388,6 +451,7 @@ const ManagedEntry = struct {
         gpa.free(self.name);
         gpa.free(self.url);
         gpa.free(self.host);
+        if (self.csp) |c| gpa.free(c);
         if (self.sleeve_id) |s| gpa.free(s);
         if (self.node_id) |n| gpa.free(n);
         if (self.dir) |d| gpa.free(d);
@@ -428,6 +492,8 @@ const ManagedEntry = struct {
             .port = self.port,
             .https = self.https,
             .coop = self.coop,
+            .app = self.app,
+            .csp = if (self.csp) |c| try arena.dupe(u8, c) else null,
             .alive = alive,
             .sleeve_id = if (self.sleeve_id) |s| try arena.dupe(u8, s) else null,
             .node_id = if (self.node_id) |n| try arena.dupe(u8, n) else null,
@@ -719,9 +785,22 @@ const ExternalPersist = struct {
     host: []const u8,
     port: u32,
     https: bool = false,
+    app: bool = false,
+    csp: ?[]const u8 = null,
     sleeve_id: ?[]const u8 = null,
     node_id: ?[]const u8 = null,
     started_at_ms: i64 = 0,
+    note: []const u8 = "",
+};
+
+const StaticAppPersist = struct {
+    name: []const u8,
+    dir: []const u8,
+    port: u32,
+    https: bool = false,
+    coop: bool = false,
+    csp: ?[]const u8 = null,
+    sleeve_id: ?[]const u8 = null,
     note: []const u8 = "",
 };
 
@@ -916,6 +995,27 @@ pub const PreviewManager = struct {
         req: schema.StartPreviewRequest,
         caller_sleeve: ?[]const u8,
     ) !schema.Preview {
+        return (try self.start_replacing(arena, env, req, caller_sleeve)).preview;
+    }
+
+    pub fn start_replacing(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        req: schema.StartPreviewRequest,
+        caller_sleeve: ?[]const u8,
+    ) !StartResult {
+        return self.start_impl(arena, env, req, caller_sleeve, true);
+    }
+
+    fn start_impl(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        req: schema.StartPreviewRequest,
+        caller_sleeve: ?[]const u8,
+        persist_static: bool,
+    ) !StartResult {
         const clean_name = std.mem.trim(u8, req.name, " \t\r\n");
         if (!is_valid_preview_name(clean_name)) return error.InvalidName;
         if (caller_sleeve) |cs| {
@@ -927,6 +1027,15 @@ pub const PreviewManager = struct {
         const has_argv = req.argv.len > 0;
         if (!has_dir and !has_argv) return error.MissingTarget;
         if (has_dir and has_argv) return error.AmbiguousTarget;
+
+        const effective_csp: ?[]const u8 = if (req.csp) |c| blk: {
+            if (!validate_csp(c)) return error.InvalidCsp;
+            if (!has_dir and !req.https) return error.InvalidCsp;
+            break :blk c;
+        } else if (has_dir and req.app)
+            default_app_csp
+        else
+            null;
 
         if (has_dir) {
             var d = std.Io.Dir.cwd().openDir(self.io, req.dir.?, .{}) catch return error.DirNotFound;
@@ -943,7 +1052,7 @@ pub const PreviewManager = struct {
         const host = self.default_host;
         const cert_paths: ?CertPaths = if (req.https) try self.ensure_tls_cert(arena, host) else null;
 
-        self.remove_by_name_locked(clean_name);
+        const displaced_id = try self.remove_by_name_locked_impl(arena, clean_name, persist_static);
 
         const public_port: u16 = try self.alloc_port_locked(req.port);
         const app_port: u16 = if (!has_dir and req.https) try self.alloc_port_locked_excluding(null, public_port) else public_port;
@@ -960,6 +1069,8 @@ pub const PreviewManager = struct {
             errdefer self.gpa.free(name_dup);
             const host_dup = try self.gpa.dupe(u8, host);
             errdefer self.gpa.free(host_dup);
+            const csp_dup = if (effective_csp) |c| try self.gpa.dupe(u8, c) else null;
+            errdefer if (csp_dup) |c| self.gpa.free(c);
             const sleeve_dup = if (effective_sleeve) |s| try self.gpa.dupe(u8, s) else null;
             errdefer if (sleeve_dup) |s| self.gpa.free(s);
             const dir_dup = if (req.dir) |d| try self.gpa.dupe(u8, d) else null;
@@ -987,6 +1098,8 @@ pub const PreviewManager = struct {
                 .app_port = if (!has_dir and req.https) app_port else null,
                 .https = req.https,
                 .coop = req.coop,
+                .app = req.app,
+                .csp = csp_dup,
                 .sleeve_id = sleeve_dup,
                 .node_id = null,
                 .dir = dir_dup,
@@ -1015,12 +1128,13 @@ pub const PreviewManager = struct {
                     cp.key,
                     req.coop,
                     req.dir.?,
+                    effective_csp,
                 );
                 if (comptime builtin.os.tag != .windows) {
                     if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
                 }
             } else {
-                entry.static_srv = try StaticServer.create(self.gpa, self.io, req.dir.?, public_port, req.coop);
+                entry.static_srv = try StaticServer.create(self.gpa, self.io, req.dir.?, public_port, req.coop, effective_csp);
             }
         } else {
             // Dynamic command mode.
@@ -1060,6 +1174,7 @@ pub const PreviewManager = struct {
                     cp.key,
                     req.coop,
                     port_str,
+                    effective_csp,
                 );
                 if (comptime builtin.os.tag != .windows) {
                     if (entry.proxy_child) |pc| entry.proxy_pgid = pc.id;
@@ -1068,7 +1183,57 @@ pub const PreviewManager = struct {
         }
 
         try self.entries.append(self.gpa, entry);
-        return try entry.to_schema_with_alive(arena, true);
+        if (persist_static and entry.kind == .static and entry.app) {
+            self.save_static_apps_locked();
+        }
+        return .{
+            .preview = try entry.to_schema_with_alive(arena, true),
+            .displaced_id = displaced_id,
+        };
+    }
+
+    pub fn restore_static_apps(self: *PreviewManager, env: *const std.process.Environ.Map) void {
+        var arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_st.deinit();
+        const a = arena_st.allocator();
+        const p = std.fs.path.join(a, &.{ self.previews_dir, "static-apps.json" }) catch return;
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, p, a, .limited(max_preview_persist_bytes)) catch |err| switch (err) {
+            error.FileNotFound => return,
+            error.StreamTooLong => {
+                std.log.warn("preview restore ignored static-apps.json exceeding {d} bytes", .{max_preview_persist_bytes});
+                return;
+            },
+            else => {
+                std.log.warn("preview restore could not read static-apps.json: {s}", .{@errorName(err)});
+                return;
+            },
+        };
+        const parsed = std.json.parseFromSliceLeaky([]StaticAppPersist, a, raw, .{ .ignore_unknown_fields = true }) catch |err| {
+            std.log.warn("preview restore skipped invalid static-apps.json: {s}", .{@errorName(err)});
+            return;
+        };
+        for (parsed) |item| {
+            if (item.csp) |c| {
+                if (!validate_csp(c)) {
+                    std.log.warn("preview restore skipped '{s}' due to invalid csp", .{item.name});
+                    continue;
+                }
+            }
+            _ = self.start_impl(a, env, .{
+                .name = item.name,
+                .dir = item.dir,
+                .port = if (item.port >= 1024 and item.port <= 65535) item.port else null,
+                .https = item.https,
+                .coop = item.coop,
+                .app = true,
+                .csp = item.csp,
+                .sleeve_id = item.sleeve_id,
+                .note = item.note,
+            }, null, false) catch |err| {
+                std.log.warn("preview restore skipped '{s}': {s}", .{ item.name, @errorName(err) });
+                continue;
+            };
+        }
     }
 
     pub fn register(
@@ -1077,6 +1242,15 @@ pub const PreviewManager = struct {
         req: schema.RegisterPreviewRequest,
         caller_sleeve: ?[]const u8,
     ) !schema.Preview {
+        return (try self.register_replacing(arena, req, caller_sleeve)).preview;
+    }
+
+    pub fn register_replacing(
+        self: *PreviewManager,
+        arena: std.mem.Allocator,
+        req: schema.RegisterPreviewRequest,
+        caller_sleeve: ?[]const u8,
+    ) !StartResult {
         const clean_name = std.mem.trim(u8, req.name, " \t\r\n");
         if (!is_valid_preview_name(clean_name)) return error.InvalidName;
         if (caller_sleeve) |cs| {
@@ -1123,10 +1297,12 @@ pub const PreviewManager = struct {
             final_url = try std.fmt.allocPrint(arena, "{s}://{s}:{d}/", .{ scheme, host, port });
         }
 
+        if (req.csp != null) return error.InvalidCsp;
+
         const effective_sleeve = caller_sleeve orelse req.sleeve_id;
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
-        {
+        const displaced_id: ?[]const u8 = blk_reg: {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
 
@@ -1159,6 +1335,8 @@ pub const PreviewManager = struct {
                     .port = port,
                     .https = https,
                     .coop = false,
+                    .app = req.app,
+                    .csp = null,
                     .sleeve_id = sleeve_dup,
                     .node_id = node_dup,
                     .dir = null,
@@ -1174,16 +1352,20 @@ pub const PreviewManager = struct {
             }
             self.next_id += 1;
 
-            self.remove_by_name_locked(clean_name);
+            const old_id = try self.remove_by_name_locked_impl(arena, clean_name, true);
             try self.entries.append(self.gpa, entry);
             self.save_externals_locked();
-        }
+            break :blk_reg old_id;
+        };
         const alive = probe_external_alive(self.io, host, port);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (self.entries.items) |e| {
             if (std.mem.eql(u8, e.name, clean_name)) {
-                return try e.to_schema_with_alive(arena, alive);
+                return .{
+                    .preview = try e.to_schema_with_alive(arena, alive),
+                    .displaced_id = displaced_id,
+                };
             }
         }
         return error.NotFound;
@@ -1206,11 +1388,13 @@ pub const PreviewManager = struct {
                 }
                 const removed_id = try arena.dupe(u8, e.id);
                 const was_ext = e.kind == .external;
+                const was_static_app = e.kind == .static and e.app;
                 _ = self.entries.orderedRemove(i);
                 e.stop_runtime(self.io);
                 e.free_fields(self.gpa);
                 self.gpa.destroy(e);
                 if (was_ext) self.save_externals_locked();
+                if (was_static_app) self.save_static_apps_locked();
                 return removed_id;
             }
         }
@@ -1226,13 +1410,24 @@ pub const PreviewManager = struct {
         return true;
     }
 
-    fn remove_by_name_locked(self: *PreviewManager, name: []const u8) void {
+    fn remove_by_name_locked_impl(
+        self: *PreviewManager,
+        arena: ?std.mem.Allocator,
+        name: []const u8,
+        persist_static: bool,
+    ) !?[]const u8 {
         var i: usize = 0;
         var removed_ext = false;
+        var removed_static_app = false;
+        var displaced_id: ?[]const u8 = null;
         while (i < self.entries.items.len) {
             const e = self.entries.items[i];
             if (std.mem.eql(u8, e.name, name)) {
+                if (arena) |a| {
+                    displaced_id = try a.dupe(u8, e.id);
+                }
                 if (e.kind == .external) removed_ext = true;
+                if (e.kind == .static and e.app) removed_static_app = true;
                 _ = self.entries.orderedRemove(i);
                 e.stop_runtime(self.io);
                 e.free_fields(self.gpa);
@@ -1242,6 +1437,8 @@ pub const PreviewManager = struct {
             }
         }
         if (removed_ext) self.save_externals_locked();
+        if (persist_static and removed_static_app) self.save_static_apps_locked();
+        return displaced_id;
     }
 
     fn port_in_use_locked(self: *const PreviewManager, port: u16) bool {
@@ -1342,6 +1539,7 @@ pub const PreviewManager = struct {
         key: []const u8,
         coop: bool,
         target: []const u8,
+        csp: ?[]const u8,
     ) !std.process.Child {
         const script_path = try std.fs.path.join(arena, &.{ self.previews_dir, "preview_server.py" });
         try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = script_path, .data = tls_helper_py });
@@ -1357,6 +1555,7 @@ pub const PreviewManager = struct {
                 key,
                 if (coop) "1" else "0",
                 target,
+                csp orelse "",
             },
             .environ_map = env,
             .stdin = .ignore,
@@ -1365,6 +1564,38 @@ pub const PreviewManager = struct {
             .pgid = if (builtin.os.tag == .windows) null else 0,
             .create_no_window = true,
         });
+    }
+
+    fn save_static_apps_locked(self: *PreviewManager) void {
+        var arena_st = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_st.deinit();
+        const a = arena_st.allocator();
+        var items: std.ArrayList(StaticAppPersist) = .empty;
+        for (self.entries.items) |e| {
+            if (e.kind != .static or !e.app) continue;
+            const d = e.dir orelse continue;
+            items.append(a, .{
+                .name = e.name,
+                .dir = d,
+                .port = e.port,
+                .https = e.https,
+                .coop = e.coop,
+                .csp = e.csp,
+                .sleeve_id = e.sleeve_id,
+                .note = e.note,
+            }) catch continue;
+        }
+        const bytes = std.json.Stringify.valueAlloc(a, items.items, .{}) catch |err| {
+            std.log.warn("preview static-apps.json encode failed: {s}", .{@errorName(err)});
+            return;
+        };
+        if (bytes.len > max_preview_persist_bytes) {
+            std.log.warn("preview static-apps.json exceeds {d} byte limit ({d}); not saved", .{ max_preview_persist_bytes, bytes.len });
+            return;
+        }
+        write_file_atomic(self.io, self.previews_dir, "static-apps.json.tmp", "static-apps.json", bytes) catch |err| {
+            std.log.warn("preview static-apps.json save failed: {s}", .{@errorName(err)});
+        };
     }
 
     fn save_externals_locked(self: *PreviewManager) void {
@@ -1381,15 +1612,25 @@ pub const PreviewManager = struct {
                 .host = e.host,
                 .port = e.port,
                 .https = e.https,
+                .app = e.app,
+                .csp = e.csp,
                 .sleeve_id = e.sleeve_id,
                 .node_id = e.node_id,
                 .started_at_ms = e.started_at_ms,
                 .note = e.note,
             }) catch continue;
         }
-        const bytes = std.json.Stringify.valueAlloc(a, items.items, .{}) catch return;
-        const p = std.fs.path.join(a, &.{ self.previews_dir, "external.json" }) catch return;
-        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = p, .data = bytes }) catch {};
+        const bytes = std.json.Stringify.valueAlloc(a, items.items, .{}) catch |err| {
+            std.log.warn("preview external.json encode failed: {s}", .{@errorName(err)});
+            return;
+        };
+        if (bytes.len > max_preview_persist_bytes) {
+            std.log.warn("preview external.json exceeds {d} byte limit ({d}); not saved", .{ max_preview_persist_bytes, bytes.len });
+            return;
+        }
+        write_file_atomic(self.io, self.previews_dir, "external.json.tmp", "external.json", bytes) catch |err| {
+            std.log.warn("preview external.json save failed: {s}", .{@errorName(err)});
+        };
     }
 
     fn load_externals(self: *PreviewManager) void {
@@ -1397,43 +1638,116 @@ pub const PreviewManager = struct {
         defer arena_st.deinit();
         const a = arena_st.allocator();
         const p = std.fs.path.join(a, &.{ self.previews_dir, "external.json" }) catch return;
-        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, p, a, .limited(1 << 20)) catch return;
-        const parsed = std.json.parseFromSliceLeaky([]ExternalPersist, a, raw, .{ .ignore_unknown_fields = true }) catch return;
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, p, a, .limited(max_preview_persist_bytes)) catch |err| switch (err) {
+            error.FileNotFound => return,
+            error.StreamTooLong => {
+                std.log.warn("preview load ignored external.json exceeding {d} bytes", .{max_preview_persist_bytes});
+                return;
+            },
+            else => {
+                std.log.warn("preview load could not read external.json: {s}", .{@errorName(err)});
+                return;
+            },
+        };
+        const parsed = std.json.parseFromSliceLeaky([]ExternalPersist, a, raw, .{ .ignore_unknown_fields = true }) catch |err| {
+            std.log.warn("preview load skipped invalid external.json: {s}", .{@errorName(err)});
+            return;
+        };
         for (parsed) |item| {
-            const entry = self.gpa.create(ManagedEntry) catch continue;
-            entry.* = .{
-                .id = self.gpa.dupe(u8, item.id) catch {
-                    self.gpa.destroy(entry);
+            if (!is_valid_preview_name(item.name) or item.port == 0 or item.port > 65535) {
+                std.log.warn("preview load skipped invalid external entry '{s}'", .{item.name});
+                continue;
+            }
+            if (item.csp) |c| {
+                if (!validate_csp(c)) {
+                    std.log.warn("preview load skipped external entry '{s}' due to invalid csp", .{item.name});
                     continue;
-                },
-                .name = self.gpa.dupe(u8, item.name) catch {
-                    self.gpa.destroy(entry);
-                    continue;
-                },
-                .kind = .external,
-                .url = self.gpa.dupe(u8, item.url) catch {
-                    self.gpa.destroy(entry);
-                    continue;
-                },
-                .host = self.gpa.dupe(u8, item.host) catch {
-                    self.gpa.destroy(entry);
-                    continue;
-                },
-                .port = item.port,
-                .https = item.https,
-                .coop = false,
-                .sleeve_id = if (item.sleeve_id) |s| self.gpa.dupe(u8, s) catch null else null,
-                .node_id = if (item.node_id) |n| self.gpa.dupe(u8, n) catch null else null,
-                .started_at_ms = item.started_at_ms,
-                .note = self.gpa.dupe(u8, item.note) catch "",
-            };
+                }
+            }
+            const entry = self.build_external_entry(item) catch continue;
             self.entries.append(self.gpa, entry) catch {
                 entry.free_fields(self.gpa);
                 self.gpa.destroy(entry);
             };
         }
     }
+
+    fn build_external_entry(self: *PreviewManager, item: ExternalPersist) !*ManagedEntry {
+        const id_dup = try self.gpa.dupe(u8, item.id);
+        errdefer self.gpa.free(id_dup);
+        const name_dup = try self.gpa.dupe(u8, item.name);
+        errdefer self.gpa.free(name_dup);
+        const url_dup = try self.gpa.dupe(u8, item.url);
+        errdefer self.gpa.free(url_dup);
+        const host_dup = try self.gpa.dupe(u8, item.host);
+        errdefer self.gpa.free(host_dup);
+        const csp_dup: ?[]u8 = if (item.csp) |c| try self.gpa.dupe(u8, c) else null;
+        errdefer if (csp_dup) |c| self.gpa.free(c);
+        const sleeve_dup: ?[]u8 = if (item.sleeve_id) |s| try self.gpa.dupe(u8, s) else null;
+        errdefer if (sleeve_dup) |s| self.gpa.free(s);
+        const node_dup: ?[]u8 = if (item.node_id) |n| try self.gpa.dupe(u8, n) else null;
+        errdefer if (node_dup) |n| self.gpa.free(n);
+        const note_dup = try self.gpa.dupe(u8, item.note);
+        errdefer self.gpa.free(note_dup);
+        const entry = try self.gpa.create(ManagedEntry);
+        entry.* = .{
+            .id = id_dup,
+            .name = name_dup,
+            .kind = .external,
+            .url = url_dup,
+            .host = host_dup,
+            .port = item.port,
+            .https = item.https,
+            .coop = false,
+            .app = item.app,
+            .csp = csp_dup,
+            .sleeve_id = sleeve_dup,
+            .node_id = node_dup,
+            .started_at_ms = item.started_at_ms,
+            .note = note_dup,
+        };
+        return entry;
+    }
 };
+
+fn write_file_atomic(
+    io: std.Io,
+    dir_path: []const u8,
+    tmp_name: []const u8,
+    final_name: []const u8,
+    data: []const u8,
+) !void {
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var f = try dir.createFile(io, tmp_name, .{ .read = true, .truncate = true });
+    var f_open = true;
+    errdefer {
+        if (f_open) f.close(io);
+        dir.deleteFile(io, tmp_name) catch {};
+    }
+    try f.writePositionalAll(io, data, 0);
+    try f.sync(io);
+    f.close(io);
+    f_open = false;
+    try std.Io.Dir.rename(dir, tmp_name, dir, final_name, io);
+    try sync_dir(dir);
+}
+
+fn sync_dir(dir: std.Io.Dir) !void {
+    if (comptime builtin.os.tag == .windows) return;
+    while (true) {
+        switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .INVAL, .ROFS, .OPNOTSUPP => return,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .DQUOT => return error.DiskQuota,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
+}
 
 fn is_valid_preview_name(name: []const u8) bool {
     if (name.len == 0 or name.len > 64) return false;

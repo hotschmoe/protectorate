@@ -455,8 +455,18 @@ class RealHub implements HubClient {
       _api.startSleeve(StartSleeveRequest(sleeveId: sleeveId, target: target));
 
   @override
-  Future<void> interrupt(String sleeveId) =>
-      _api.interrupt(SleeveRef(sleeveId: sleeveId));
+  Future<List<QueuedMessage>> interrupt(String sleeveId, {bool withdrawQueued = false}) async {
+    final res = await _api.interrupt(
+      InterruptRequest(sleeveId: sleeveId, withdrawQueued: withdrawQueued),
+    );
+    return res.withdrawn;
+  }
+
+  @override
+  Future<List<QueuedMessage>> dropQueued(String sleeveId) async {
+    final res = await _api.dropQueued(SleeveRef(sleeveId: sleeveId));
+    return res.messages;
+  }
 
   @override
   Future<void> stop(String sleeveId) =>
@@ -513,6 +523,10 @@ class RealHub implements HubClient {
     _changed();
     return res;
   }
+
+  @override
+  Future<PreviewHealthList> checkPreviews({String? name}) =>
+      _api.checkPreviews(CheckPreviewsRequest(name: name));
 
   @override
   Future<Preview> startPreview(StartPreviewRequest req) async {

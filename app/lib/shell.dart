@@ -86,12 +86,15 @@ class _ShellState extends State<Shell> {
   late Screen _screen = widget.initial;
   late String? _sleeveId = widget.initialSleeve;
   late String? _nodeId = widget.initialNode;
+  String? _selectedPreviewId;
   late String? _pendingSleeve = widget.pendingSleeve;
   late String? _pendingNode = widget.pendingNode;
   bool _userNavigated = false;
   final _scaffold = GlobalKey<ScaffoldState>();
   final _cmd = TextEditingController();
   final _cmdFocus = FocusNode();
+  final _drafts = DraftStore();
+  late final _pendingDenies = PendingDenyController(onFire: _firePendingDeny);
   bool _cmdOpen = false;
   String? _msg;
   Level _msgLevel = Level.info;
@@ -108,6 +111,7 @@ class _ShellState extends State<Shell> {
     _scheduleNotice(widget.notice);
     _sub = widget.hub.states.listen((s) {
       if (!mounted) return;
+      _pendingDenies.reconcile(s);
       setState(() {
         _state = s;
         _resolveDeepLink(s);
@@ -179,11 +183,24 @@ class _ShellState extends State<Shell> {
     if (r != null) _say(r.text, level: r.ok ? Level.info : Level.warn);
   }
 
+  void _firePendingDeny(String id) {
+    if (!mounted) return;
+    final a = _state.approval(id);
+    if (a == null || a.state != ApprovalState.pending) return;
+    unawaited(widget.hub.decide(id, Decision.deny).then((_) {
+      _say('Denied $id');
+    }).catchError((Object e) {
+      _say(e is StateError ? e.message : '$e', level: Level.alarm);
+    }));
+  }
+
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_onKey);
     unawaited(_sub.cancel());
     _msgTimer?.cancel();
+    _pendingDenies.dispose();
+    _drafts.dispose();
     _cmd.dispose();
     _cmdFocus.dispose();
     super.dispose();
@@ -241,6 +258,15 @@ class _ShellState extends State<Shell> {
         _screen = Screen.sleeve;
         _sleeveId = id;
       }
+    });
+  }
+
+  void _openPreview(String id) {
+    if (!mounted) return;
+    setState(() {
+      _userNavigated = true;
+      _selectedPreviewId = id;
+      _screen = Screen.previews;
     });
   }
 
@@ -400,7 +426,16 @@ class _ShellState extends State<Shell> {
         final id = _currentSleeve;
         if (id == null) return _say('Open a sleeve first', level: Level.warn);
         if (head == '/interrupt') {
-          unawaited(app.act(() => widget.hub.interrupt(id)));
+          if (!_drafts.beginOp(id)) {
+            return _say('Another operation is in progress for this sleeve', level: Level.warn);
+          }
+          unawaited(app.act(() async {
+            try {
+              await widget.hub.interrupt(id);
+            } finally {
+              _drafts.endOp(id);
+            }
+          }));
         } else if (head == '/stop') {
           unawaited(app.act(() => widget.hub.stop(id)));
         } else {
@@ -445,6 +480,8 @@ class _ShellState extends State<Shell> {
             hubToken: widget.hubToken,
             connect: widget.connect,
             pair: widget.pair,
+            drafts: _drafts,
+            pendingDenies: _pendingDenies,
             child: Builder(builder: (context) => _frame(context, phone, box)),
           );
           return PopScope(
@@ -477,11 +514,17 @@ class _ShellState extends State<Shell> {
       if (phone) _scaffold.currentState?.closeDrawer();
       _openSleeve(id);
     }
+    void openPreview(String id) {
+      if (phone) _scaffold.currentState?.closeDrawer();
+      _openPreview(id);
+    }
     final side = _Sidebar(
       current: _home(_screen),
       selectedSleeve: _currentSleeve,
+      selectedPreviewId: _screen == Screen.previews ? _selectedPreviewId : null,
       onNav: nav,
       onSleeve: openSleeve,
+      onPreview: openPreview,
       onCommand: () {
         if (phone) _scaffold.currentState?.closeDrawer();
         _setPalette(true);
@@ -651,7 +694,7 @@ class _ShellState extends State<Shell> {
           title: 'Previews',
           status: T('$total active (${_state.previews.length} managed, ${_state.discoveredPorts.length} discovered)',
               color: p.dim),
-          child: const PreviewsScreen(),
+          child: PreviewsScreen(selectedPreviewId: _selectedPreviewId),
         );
       case Screen.quota:
         final stale = _state.quotas.where((q) => q.reading != QuotaReading.ok).length;
@@ -748,8 +791,10 @@ class _Sidebar extends StatelessWidget {
   const _Sidebar({
     required this.current,
     required this.selectedSleeve,
+    this.selectedPreviewId,
     required this.onNav,
     required this.onSleeve,
+    required this.onPreview,
     required this.onCommand,
     required this.hubLabel,
     required this.connected,
@@ -757,8 +802,10 @@ class _Sidebar extends StatelessWidget {
 
   final Screen current;
   final String? selectedSleeve;
+  final String? selectedPreviewId;
   final void Function(Screen) onNav;
   final void Function(String) onSleeve;
+  final void Function(String) onPreview;
   final VoidCallback onCommand;
   final String hubLabel;
   final bool connected;
@@ -771,6 +818,7 @@ class _Sidebar extends StatelessWidget {
     final pending = s.pending.length;
     final unread = s.unreadEvents;
     final offline = s.nodes.where((n) => !n.online).length;
+    final pinnedApps = s.previews.where((x) => x.app).toList();
     return Container(
       decoration: BoxDecoration(
         color: p.side,
@@ -827,6 +875,12 @@ class _Sidebar extends StatelessWidget {
                 _ => null,
               },
             ),
+          if (pinnedApps.isNotEmpty)
+            _SidebarAppsSection(
+              apps: pinnedApps,
+              selectedPreviewId: selectedPreviewId,
+              onOpen: onPreview,
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 18, 12, 6),
             child: Row(children: [
@@ -840,6 +894,106 @@ class _Sidebar extends StatelessWidget {
           _HubFooter(label: hubLabel, connected: connected, onTap: () => onNav(Screen.settings)),
         ],
       ),
+    );
+  }
+}
+
+class _SidebarAppsSection extends StatefulWidget {
+  const _SidebarAppsSection({
+    required this.apps,
+    this.selectedPreviewId,
+    required this.onOpen,
+  });
+
+  final List<Preview> apps;
+  final String? selectedPreviewId;
+  final void Function(String) onOpen;
+
+  @override
+  State<_SidebarAppsSection> createState() => _SidebarAppsSectionState();
+}
+
+class _SidebarAppsSectionState extends State<_SidebarAppsSection> {
+  bool _expanded = true;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 12, 10, 4),
+          child: Hover(
+            onTap: () => setState(() => _expanded = !_expanded),
+            tooltip: _expanded ? 'Collapse Apps' : 'Expand Apps',
+            builder: (c, hot, down, focus) => Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Row(
+                children: [
+                  Icon16(
+                    _expanded ? Glyph.chevronDown : Glyph.chevronRight,
+                    color: p.faint,
+                    size: 11,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: T('Apps', size: kSmall, weight: FontWeight.w600, color: p.faint),
+                  ),
+                  T('${widget.apps.length}', size: 11, color: p.faint),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (_expanded)
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 160),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final a in widget.apps)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
+                      child: Hover(
+                        onTap: () => widget.onOpen(a.id),
+                        tooltip: '${a.name}\n${a.url}',
+                        builder: (c, hot, down, focus) {
+                          final active = a.id == widget.selectedPreviewId;
+                          return Container(
+                            height: 26,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            decoration: BoxDecoration(
+                              color: active
+                                  ? p.tint(p.accent, 0.12)
+                                  : (down ? p.press : hot ? p.hover : null),
+                              borderRadius: BorderRadius.circular(kRadius),
+                              border: focus ? Border.all(color: p.accent) : null,
+                            ),
+                            child: Row(children: [
+                              Dot(a.alive ? p.ok : p.alarm, size: 6),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: T(
+                                  a.name,
+                                  size: kSmall,
+                                  color: active || hot ? p.fg : p.dim,
+                                  weight: active ? FontWeight.w500 : FontWeight.w400,
+                                ),
+                              ),
+                              if (hot || active) Icon16(Glyph.external, color: p.faint, size: 12),
+                            ]),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

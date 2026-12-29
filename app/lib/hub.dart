@@ -49,7 +49,8 @@ abstract class HubClient {
   Future<Sleeve> spawnSleeve(SpawnSleeveRequest req);
   Future<ModelCatalog> listModels(Harness harness);
   Future<void> start(String sleeveId, {Harness? target});
-  Future<void> interrupt(String sleeveId);
+  Future<List<QueuedMessage>> interrupt(String sleeveId, {bool withdrawQueued = false});
+  Future<List<QueuedMessage>> dropQueued(String sleeveId);
   Future<void> stop(String sleeveId);
   Future<void> removeSleeve(String sleeveId);
   Future<void> resleeve(ResleeveRequest req);
@@ -58,6 +59,7 @@ abstract class HubClient {
   Future<JobLog> getJobLog(String jobId, {int offset = 0, int? limit});
   Future<Job> cancelJob(String jobId);
   Future<PreviewList> refreshPreviews();
+  Future<PreviewHealthList> checkPreviews({String? name});
   Future<Preview> startPreview(StartPreviewRequest req);
   Future<Preview> registerPreview(RegisterPreviewRequest req);
   Future<void> stopPreview(String idOrName);

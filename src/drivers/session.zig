@@ -230,6 +230,7 @@ pub const Session = struct {
         var wbuf: [4096]u8 = undefined;
         var w = stdin_f.writer(self.io, &wbuf);
         for (self.out.writes.items) |wr| {
+            tiger.assert(std.mem.findScalar(u8, wr.json_line, '\n') == null);
             try w.interface.writeAll(wr.json_line);
             try w.interface.writeByte('\n');
         }
@@ -404,6 +405,9 @@ pub const Session = struct {
         var failed = false;
         while (!self.stopping.load(.acquire)) {
             line_aw.clearRetainingCapacity();
+            // Split strictly on LF ('\n'). Unicode line/paragraph separators U+2028
+            // and U+2029 are valid JSON string characters and MUST NOT be treated as
+            // record boundaries.
             _ = r.interface.streamDelimiterLimit(&line_aw.writer, '\n', .limited(16 << 20)) catch |err| {
                 if (err == error.StreamTooLong) {
                     const evs = blk: {

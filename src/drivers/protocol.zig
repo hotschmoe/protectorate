@@ -4,6 +4,7 @@ const json_util = @import("../json_util.zig");
 
 pub const max_tool_output: usize = 16 << 10;
 pub const max_tool_input: usize = 16 << 10;
+pub const max_compaction_summary: usize = 16 << 10;
 pub const max_block: usize = 1 << 20;
 pub const truncated_marker = "\n[protectorate: block truncated at 1 MiB]";
 pub const max_token_count: u64 = 1 << 40;
@@ -181,6 +182,7 @@ pub const DriverEntry = union(enum) {
         trigger: ?[]const u8 = null,
         tokens_before: ?u64 = null,
         tokens_after: ?u64 = null,
+        summary: ?[]const u8 = null,
     },
     notice: struct {
         level: Level,
@@ -436,6 +438,10 @@ pub fn bounded_output(alloc: std.mem.Allocator, raw: []const u8) !struct { text:
         return .{ .text = try alloc.dupe(u8, raw), .truncated = false };
     }
     return .{ .text = try alloc.dupe(u8, clip_utf8(raw, max_tool_output)), .truncated = true };
+}
+
+pub fn bounded_summary(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return try alloc.dupe(u8, clip_utf8(text, max_compaction_summary));
 }
 
 pub fn summarize_alloc(alloc: std.mem.Allocator, name: []const u8, input_val: std.json.Value) ![]const u8 {
