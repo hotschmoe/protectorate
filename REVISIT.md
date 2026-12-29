@@ -279,13 +279,11 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
   limit (`error.RateLimited`). Device tokens remain plaintext in `auth.json` (mode 0600 off
   Windows). Right: per-address throttling if exposed beyond LAN/Tailscale, hashed device tokens,
   and QR scan-to-join in the app.
-- **TakeoverTerminal only stops the managed sleeve** (`src/hub/runtime.zig` `takeover_sleeve`,
-  `src/cli/commands.zig` `cmd_sleeve_attach`): the hub writes a handoff brief, posts a notice and
-  stops the incarnation, and `sleeve attach` then runs the harness's own TUI with its resume flag in
-  the caller's terminal. There is no hub-owned PTY and no hand back, and the app's Terminal view
-  (`app/lib/chat.dart`, `_TakeoverPlaceholder`) is a placeholder. The method's doc in
-  `src/api/schema.zig` still says it answers unavailable. Right: the PTY handoff of SPEC 3.3 and an
-  xterm.dart view (build stage 6).
+- **Hub-owned PTY takeover** (`src/hub/pty.zig`, `src/net/byte_ring.zig`, `src/cli/commands.zig`):
+  `TakeoverTerminal` now opens a hub-owned PTY session backed by a monotonic `ByteRing` with offset
+  replay, `ReadTerminal`, `WriteTerminal`, `ResizeTerminal`, and `CloseTerminal` (optional
+  `--resume`), and `sleeve attach` streams raw terminal I/O with clean `Ctrl-]` detach (Linux PTY
+  execution). The app's Terminal view (`app/lib/chat.dart`) can consume these RPCs directly.
 - **Web events token in the URL** (`app/lib/api/transport_web.dart`, `src/hub/http_server.zig`): a
   browser cannot set `Authorization` on a WebSocket, so the web client sends `?access_token=` on
   `/api/events`. The hub accepts `access_token` or `token` in the query of any request, where a
@@ -712,23 +710,31 @@ Each entry: where, what was done, what right looks like. The Rust-era list is in
     restarts or partial appends (M7).
   - `history_capped` reflects the global cumulative 512 MiB cap rather than a per-sleeve retention
     contract (M9).
-- **Pi Roam review & dynamic extensions phase 1 (implemented)**:
+- **Dynamic extensions, PTY takeover, history search & durable metadata (implemented)**:
   - Pi driver (`src/drivers/pi.zig`): strict `validate_extra_args` allowlist (`--tools`, `--skill`),
     waiting for `agent_settled` even when `agent_end` carries `willRetry:false` or during active
     `auto_retry_start`, UTF-8-bounded `compaction_end` `result.summary` forwarding (16 KiB cap),
     and immediate settlement on `prompt` response `data.disposition == "handled"`.
   - Inter-sleeve inbox policy (`src/core/inbox_policy.zig`, `SetInboxPolicy`, `sleeve inbox-mode`),
-    `withdraw_prompts` core event (`Interrupt` `--withdraw`), and returned message arrays from
-    `DropQueued` (`sleeve inbox --drop`) and `Interrupt --withdraw`.
-  - Dynamic extensions phase 1 (`src/core/extension_manifest.zig`, `ext list|install|rm|run`, MCP
-    `ext_*` tools) with D9-gated install/remove, SHA-256 digest re-verification (409 on tamper),
-    token-less sandboxed execution, and managed Preview UI Apps (`--app`, `--csp`, separate-origin
-    iframe headers).
-- **Dynamic extensions & PTY follow-ups (deferred)**:
-  - **Scoped callback tokens for extensions**: extensions run with no `PROTECTORATE_TOKEN` and
-    cannot yet call back into a narrow per-extension capability subset of the hub API.
-  - **`--unshare-net` on extension bwrap**: extension runs do not yet unshare the network namespace,
-    so sandboxed extensions can still open outbound connections.
-  - **Hub-owned PTY server wiring `src/net/byte_ring.zig`**: `ByteRing` (bounded monotonic byte
-    ring with wrap-around, replay, and lag-drop reporting) is implemented and covered by the VOPR
-    DST oracle, but not yet wired into a hub-owned PTY / `TakeoverTerminal` stream server.
+    `withdraw_prompts` core event (`Interrupt` `--withdraw`), returned message arrays from
+    `DropQueued` (`sleeve inbox --drop`) and `Interrupt --withdraw`, and durable restart persistence
+    for both v2 `inbox-policy.json` (modes + active FIFO 1-shot reply grants) and `sleeve-meta.json`
+    (`--pi-tools` / `--pi-skill` `extra_args`).
+  - Dynamic extensions (`src/core/extension_manifest.zig`, `src/hub/extensions.zig`, `ext
+    list|install|rm|run`, MCP `ext_*` tools) with D9-gated install/remove, SHA-256 digest
+    re-verification (409 on tamper), `--unshare-net` isolation when `network` is `false`, explicit
+    allowlisted `scopes` (`ScopesRequireNetwork` / `InvalidScope` validation, default-deny for
+    owner/envoy-only methods), ephemeral per-run `PROTECTORATE_TOKEN` + `PROTECTORATE_HUB` revoked
+    immediately on exit, `gen`/`net`/`scopes` metadata, and managed Preview UI Apps (`--app`,
+    `--csp`, separate-origin iframe headers).
+  - Hub-owned PTY takeover (`src/hub/pty.zig`, `src/net/byte_ring.zig`, `TakeoverTerminal`,
+    `ReadTerminal`, `WriteTerminal`, `ResizeTerminal`, `CloseTerminal`, `sleeve
+    takeover|attach|takeover-close`) with monotonic offset replay and raw POSIX TTY handling.
+  - History search & rebuild (`src/history/`, `RebuildHistory`, `history rebuild`, MCP
+    `history_rebuild`) with fast positional postings and CJK bigram tokenization, plus `.gitignore`-
+    aware `ListNodeFiles` (`node files`, MCP `node_files`).
+  - PTY takeover lifecycle follow-up (`src/hub/runtime.zig`, `src/core/`): a future journal-schema
+    revision adding a dedicated `takeover_paused` lifecycle state (keeping `sl.queued` in
+    `core_state` across PTY takeover) will cleanly unify post-commit driver spawn recovery and
+    Envoy mail rate-limit accounting on queue replay without touching the existing journal wire
+    format.

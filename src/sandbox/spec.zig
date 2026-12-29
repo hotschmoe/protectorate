@@ -35,6 +35,7 @@ pub const EnvVar = struct {
 pub const SandboxSpec = struct {
     workspace: []const u8,
     readonly: bool = false,
+    unshare_net: bool = false,
     host_home: ?[]const u8 = null,
     runtime_dir: ?[]const u8 = null,
     git_mounts: []const Mount = &.{},
@@ -207,6 +208,11 @@ pub fn build_bwrap_argv(
     try args.appendSlice(gpa, &.{
         "bwrap",
         "--unshare-pid",
+    });
+    if (spec.unshare_net) {
+        try args.append(gpa, "--unshare-net");
+    }
+    try args.appendSlice(gpa, &.{
         "--die-with-parent",
         "--ro-bind",
         "/",

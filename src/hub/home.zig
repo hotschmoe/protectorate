@@ -57,11 +57,22 @@ const AuthFile = struct {
     pairing_codes: []const PairingRecord = &.{},
 };
 
+pub const ExtensionPrincipal = struct {
+    name: []const u8,
+    scopes: []const []const u8,
+};
+
 pub const Principal = union(enum) {
     owner,
     envoy,
     device: []const u8,
     sleeve: []const u8,
+    extension: ExtensionPrincipal,
+};
+
+const ExtTokenEntry = struct {
+    name: []u8,
+    scopes: [][]u8,
 };
 
 pub const HubHome = struct {
@@ -83,6 +94,7 @@ pub const HubHome = struct {
     auth_path: []const u8,
     jobs_meta_path: []const u8,
     inbox_policy_path: []const u8,
+    sleeve_meta_path: []const u8,
 
     mu: std.Io.Mutex = .init,
     hub_keypair: noise.KeyPair,
@@ -95,6 +107,7 @@ pub const HubHome = struct {
     pairing_fail_head: usize = 0,
     pairing_fail_len: usize = 0,
     sleeve_tokens: std.StringHashMapUnmanaged([]const u8) = .empty,
+    extension_tokens: std.StringHashMapUnmanaged(ExtTokenEntry) = .empty,
     config: ConfigFile,
 
     pub fn resolve_path(
@@ -148,6 +161,8 @@ pub const HubHome = struct {
         errdefer gpa.free(jobs_meta_path);
         const inbox_policy_path = try std.fs.path.join(gpa, &.{ root_path, "inbox-policy.json" });
         errdefer gpa.free(inbox_policy_path);
+        const sleeve_meta_path = try std.fs.path.join(gpa, &.{ root_path, "sleeve-meta.json" });
+        errdefer gpa.free(sleeve_meta_path);
 
         for ([_][]const u8{
             "journal",
@@ -194,6 +209,7 @@ pub const HubHome = struct {
             .auth_path = auth_path,
             .jobs_meta_path = jobs_meta_path,
             .inbox_policy_path = inbox_policy_path,
+            .sleeve_meta_path = sleeve_meta_path,
             .hub_keypair = undefined,
             .owner_token = "",
             .envoy_token = "",
@@ -222,6 +238,7 @@ pub const HubHome = struct {
         self.gpa.free(self.auth_path);
         self.gpa.free(self.jobs_meta_path);
         self.gpa.free(self.inbox_policy_path);
+        self.gpa.free(self.sleeve_meta_path);
         self.gpa.free(self.owner_token);
         self.gpa.free(self.envoy_token);
         self.gpa.free(self.hub_secret_hex);
@@ -242,6 +259,12 @@ pub const HubHome = struct {
             self.gpa.free(e.value_ptr.*);
         }
         self.sleeve_tokens.deinit(self.gpa);
+        var eit = self.extension_tokens.iterator();
+        while (eit.next()) |e| {
+            self.gpa.free(e.key_ptr.*);
+            free_ext_token_entry(self.gpa, e.value_ptr.*);
+        }
+        self.extension_tokens.deinit(self.gpa);
         self.gpa.free(self.config.hub_name);
         self.gpa.free(self.config.listen_addr);
         if (self.config.proxy_listen) |pl| self.gpa.free(pl);
@@ -353,7 +376,60 @@ pub const HubHome = struct {
             const sid_dup = arena.dupe(u8, sid) catch return null;
             return .{ .sleeve = sid_dup };
         }
+        var matched_ext: ?ExtTokenEntry = null;
+        var eit = self.extension_tokens.iterator();
+        while (eit.next()) |e| {
+            if (const_time_eql(token, e.key_ptr.*)) {
+                matched_ext = e.value_ptr.*;
+            }
+        }
+        if (matched_ext) |ext| {
+            const name_dup = arena.dupe(u8, ext.name) catch return null;
+            const scopes_dup = arena.alloc([]const u8, ext.scopes.len) catch return null;
+            for (ext.scopes, 0..) |sc, i| {
+                scopes_dup[i] = arena.dupe(u8, sc) catch return null;
+            }
+            return .{ .extension = .{ .name = name_dup, .scopes = scopes_dup } };
+        }
         return null;
+    }
+
+    /// Mints an ephemeral in-memory extension callback token (never persisted to auth.json).
+    pub fn mint_extension_token(
+        self: *HubHome,
+        arena: std.mem.Allocator,
+        ext_name: []const u8,
+        scopes: []const []const u8,
+    ) ![]const u8 {
+        tiger.assert(ext_name.len > 0);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const tok = try random_token_alloc(self.gpa, self.io);
+        errdefer self.gpa.free(tok);
+        const name_dup = try self.gpa.dupe(u8, ext_name);
+        errdefer self.gpa.free(name_dup);
+        const scopes_dup = try self.gpa.alloc([]u8, scopes.len);
+        var init_n: usize = 0;
+        errdefer {
+            for (scopes_dup[0..init_n]) |s| self.gpa.free(s);
+            self.gpa.free(scopes_dup);
+        }
+        for (scopes, 0..) |sc, i| {
+            scopes_dup[i] = try self.gpa.dupe(u8, sc);
+            init_n += 1;
+        }
+        const arena_tok = try arena.dupe(u8, tok);
+        try self.extension_tokens.put(self.gpa, tok, .{ .name = name_dup, .scopes = scopes_dup });
+        return arena_tok;
+    }
+
+    pub fn revoke_extension_token(self: *HubHome, token: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.extension_tokens.fetchRemove(token)) |kv| {
+            self.gpa.free(kv.key);
+            free_ext_token_entry(self.gpa, kv.value);
+        }
     }
 
     pub fn ensure_sleeve_token(self: *HubHome, arena: std.mem.Allocator, sleeve_id: []const u8) ![]const u8 {
@@ -793,6 +869,12 @@ fn random_short_code_alloc(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
         out[i] = alphabet[raw[i] % alphabet.len];
     }
     return out;
+}
+
+fn free_ext_token_entry(gpa: std.mem.Allocator, entry: ExtTokenEntry) void {
+    gpa.free(entry.name);
+    for (entry.scopes) |s| gpa.free(s);
+    if (entry.scopes.len > 0) gpa.free(entry.scopes);
 }
 
 fn const_time_eql(a: []const u8, b: []const u8) bool {

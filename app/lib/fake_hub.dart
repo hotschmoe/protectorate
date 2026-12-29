@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'api/api.g.dart';
@@ -69,6 +70,9 @@ class FakeHub implements HubClient {
   final List<Json> _events = [];
   final List<Json> _previews = [];
   final List<Json> _discovered = [];
+  final List<ExtensionInfo> _extensions = [];
+  final Map<String, _FakeTerminal> _terminals = {};
+  int _nextTermSessionId = 1;
   int _previewSeq = 1;
   final Map<String, List<Json>> _tx = {};
   final Map<String, List<_FakeQueued>> _queues = {};
@@ -567,6 +571,262 @@ class FakeHub implements HubClient {
       historySegmentsMerged: 0,
       totalFreedBytes: 0,
     );
+  }
+
+  @override
+  Future<ExtensionList> listExtensions() async =>
+      ExtensionList(extensions: List.unmodifiable(_extensions));
+
+  @override
+  Future<ExtensionInfo> installExtension(InstallExtensionRequest req) async {
+    final name = req.name.trim();
+    if (name.isEmpty) throw StateError('Extension name is required');
+    final sourceDir = req.sourceDir.trim();
+    if (sourceDir.isEmpty) throw StateError('Source directory is required');
+    final idx = _extensions.indexWhere((e) => e.name == name);
+    final prevGen = idx >= 0 ? _extensions[idx].generation : 0;
+    final hashSeed = '$name:$sourceDir:${prevGen + 1}'.codeUnits;
+    var h = 0x811c9dc5;
+    for (final b in hashSeed) {
+      h = ((h ^ b) * 0x01000193) & 0xffffffff;
+    }
+    final sha = List.generate(8, (i) => ((h + i * 0x9e3779b9) & 0xffffffff).toRadixString(16).padLeft(8, '0')).join();
+    final info = ExtensionInfo(
+      name: name,
+      version: '0.1.${prevGen + 1}',
+      description: 'Installed from $sourceDir',
+      sha256: sha,
+      timeoutMs: 15000,
+      memoryMaxBytes: 128 * 1024 * 1024,
+      allowSleeves: false,
+      network: true,
+      scopes: const ['read_sleeves'],
+      generation: prevGen + 1,
+      uiDir: req.startUi ? '$sourceDir/ui' : null,
+      previewName: req.startUi ? name : null,
+      installedAt: DateTime.now().toUtc(),
+      installedBy: 'owner',
+    );
+    if (idx >= 0) {
+      _extensions[idx] = info;
+    } else {
+      _extensions.add(info);
+    }
+    return info;
+  }
+
+  @override
+  Future<void> removeExtension(String name) async {
+    final before = _extensions.length;
+    _extensions.removeWhere((e) => e.name == name);
+    if (_extensions.length == before) {
+      throw StateError('extension not found: $name');
+    }
+  }
+
+  @override
+  Future<RunExtensionResult> runExtension(String name, {Object? input}) async {
+    final ext = _extensions.where((e) => e.name == name).firstOrNull;
+    if (ext == null) throw StateError('extension not found: $name');
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    final out = <String, Object?>{
+      'extension': ext.name,
+      'version': ext.version,
+      'generation': ext.generation,
+      'input': input ?? const <String, Object?>{},
+      'ok': true,
+      'checked': 14,
+      'warnings': 0,
+    };
+    return RunExtensionResult(
+      ok: true,
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 42 + _rand.nextInt(90),
+      output: out,
+      rawStdout: jsonEncode(out),
+      stderr: '',
+    );
+  }
+
+  @override
+  Future<SleeveDiff> getSleeveDiff(String sleeveId, {bool statOnly = false}) async {
+    final s = _sleeve(sleeveId);
+    final branch = (s['branch'] as String?) ?? 'main';
+    final name = s['name'] as String;
+    const stat =
+        ' app/lib/theme.dart | 14 ++++++--------\n'
+        ' app/lib/chat.dart  | 28 ++++++++++++++++++++++++++++\n'
+        ' 2 files changed, 34 insertions(+), 8 deletions(-)';
+    const patch =
+        'diff --git a/app/lib/theme.dart b/app/lib/theme.dart\n'
+        'index 3f9c2a1..8d1b4e2 100644\n'
+        '--- a/app/lib/theme.dart\n'
+        '+++ b/app/lib/theme.dart\n'
+        '@@ -40,8 +40,6 @@ class Palette {\n'
+        '     bg: Color(0xFF111214),\n'
+        '     side: Color(0xFF0B0C0E),\n'
+        '-    surface: Color(0xFF16171A),\n'
+        '+    surface: Color(0xFF17181B),\n'
+        '     raised: Color(0xFF1E2024),\n'
+        '     line: Color(0xFF26282D),\n'
+        '@@ -51,4 +49,4 @@ class Palette {\n'
+        '-    accent: Color(0xFFFFB020),\n'
+        '+    accent: Color(0xFFFFB52E),\n'
+        '   );\n'
+        ' }\n';
+    return SleeveDiff(
+      sleeveId: sleeveId,
+      branch: branch,
+      head: '8d1b4e2f90a4c71e3b5d6a2f1098c4e5a7b2d3f1',
+      status: ' M app/lib/theme.dart\n M app/lib/chat.dart\n?? notes-$name.md',
+      recentCommits:
+          '8d1b4e2 refine surface contrast for dark palette\n'
+          '3f9c2a1 wire diff panel toggle into sleeve header\n'
+          '0a1e7b4 checkpoint before terminal takeover',
+      diffStat: stat,
+      diff: statOnly ? '' : patch,
+      truncated: false,
+    );
+  }
+
+  @override
+  Future<RebuildHistoryResult> rebuildHistory() async {
+    await Future<void>.delayed(const Duration(milliseconds: 220));
+    return const RebuildHistoryResult(
+      removedSegments: 4,
+      newSegments: 1,
+      indexedDocs: 128,
+      bytesFreed: 49152,
+    );
+  }
+
+  @override
+  Future<TerminalStatus> takeoverTerminal(
+    String sleeveId, {
+    int cols = 120,
+    int rows = 36,
+    bool shell = false,
+    bool replace = false,
+  }) async {
+    final s = _sleeve(sleeveId);
+    final name = s['name'] as String;
+    final existing = _terminals[sleeveId];
+    if (existing != null &&
+        !existing.exited &&
+        (!replace || existing.shell == shell)) {
+      existing.cols = cols;
+      existing.rows = rows;
+      return existing.status(sleeveId);
+    }
+    final inc = s['incarnation'] as Json?;
+    final harness = (inc?['harness'] as String?) ?? 'claude';
+    final cmd = shell ? '/bin/bash -l' : '$harness --resume fake-$sleeveId';
+    final term = _FakeTerminal(
+      sessionId: _nextTermSessionId++,
+      cols: cols,
+      rows: rows,
+      shell: shell,
+      command: cmd,
+    );
+    term.push(
+      '\x1b[1;33m[protectorate fake PTY]\x1b[0m attached to \x1b[1m$name\x1b[0m ($cmd)\r\n'
+      '\x1b[2mSize: ${cols}x$rows  Ctrl+C interrupts, Ctrl+D exits\x1b[0m\r\n'
+      '\x1b[32m$name\x1b[0m\$ ',
+    );
+    _terminals[sleeveId] = term;
+    return term.status(sleeveId);
+  }
+
+  @override
+  Future<TerminalChunk> readTerminal(
+    String sleeveId, {
+    int offset = 0,
+    int maxBytes = 65536,
+    int waitMs = 1000,
+  }) async {
+    final term = _terminals[sleeveId];
+    if (term == null) {
+      return TerminalChunk(sleeveId: sleeveId, active: false, exited: true, exitCode: 0);
+    }
+    final available = term.buffer.length - offset;
+    if (available <= 0 && term.active && !term.exited) {
+      final delay = min(waitMs.clamp(50, 1200), 300);
+      await Future<void>.delayed(Duration(milliseconds: delay));
+    }
+    final start = offset.clamp(0, term.buffer.length);
+    final end = min(term.buffer.length, start + maxBytes);
+    final slice = start < end ? term.buffer.sublist(start, end) : const <int>[];
+    return TerminalChunk(
+      sleeveId: sleeveId,
+      dataB64: slice.isEmpty ? '' : base64Encode(slice),
+      nextOffset: end,
+      dropped: 0,
+      active: term.active && !term.exited,
+      exited: term.exited,
+      exitCode: term.exitCode,
+      cols: term.cols,
+      rows: term.rows,
+    );
+  }
+
+  @override
+  Future<void> writeTerminal(String sleeveId, String dataB64) async {
+    final term = _terminals[sleeveId];
+    if (term == null || term.exited) return;
+    final raw = base64Decode(dataB64);
+    final text = utf8.decode(raw, allowMalformed: true);
+    if (text == '\x03') {
+      term.push('^C\r\n\$ ');
+    } else if (text == '\x04') {
+      term.push('^D\r\n\x1b[33mexit\x1b[0m\r\n');
+      term.exited = true;
+      term.active = false;
+      term.exitCode = 0;
+    } else if (text == '\x1b[A') {
+      term.push('\x1b[2m(history prev)\x1b[0m');
+    } else if (text == '\x1b[B') {
+      term.push('\x1b[2m(history next)\x1b[0m');
+    } else {
+      final normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+      if (normalized.contains('\n')) {
+        final cmd = normalized.replaceAll('\n', '').trim();
+        term.push('$cmd\r\n');
+        if (cmd == 'exit') {
+          term.push('\x1b[33mlogout\x1b[0m\r\n');
+          term.exited = true;
+          term.active = false;
+          term.exitCode = 0;
+        } else if (cmd.isNotEmpty) {
+          term.push('\x1b[36m[fake]\x1b[0m ran: $cmd\r\n\$ ');
+        } else {
+          term.push('\$ ');
+        }
+      } else {
+        term.push(text);
+      }
+    }
+  }
+
+  @override
+  Future<void> resizeTerminal(String sleeveId, int cols, int rows) async {
+    final term = _terminals[sleeveId];
+    if (term == null) return;
+    term.cols = cols;
+    term.rows = rows;
+  }
+
+  @override
+  Future<void> closeTerminal(String sleeveId, {bool resumeHeadless = false}) async {
+    final term = _terminals.remove(sleeveId);
+    if (term != null) {
+      term.active = false;
+      term.exited = true;
+      term.exitCode = 0;
+    }
+    if (resumeHeadless && _sleeves.any((x) => x['id'] == sleeveId)) {
+      _notice(sleeveId, 'returned from terminal takeover to headless chat');
+    }
   }
 
   @override
@@ -1586,6 +1846,39 @@ class FakeHub implements HubClient {
         'url': 'http://192.168.10.42:5173/',
       },
     ]);
+
+    _extensions.addAll([
+      ExtensionInfo(
+        name: 'lint-check',
+        version: '0.4.2',
+        description: 'Runs repository lint and schema checks in an isolated sandbox without network.',
+        sha256: '4f8d2c9a1b6e7f03c4d5e6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7',
+        timeoutMs: 30000,
+        memoryMaxBytes: 256 * 1024 * 1024,
+        allowSleeves: true,
+        network: true,
+        scopes: const ['read_sleeves', 'read_history'],
+        generation: 3,
+        installedAt: DateTime.fromMillisecondsSinceEpoch(at(10), isUtc: true),
+        installedBy: 'owner',
+      ),
+      ExtensionInfo(
+        name: 'metrics-board',
+        version: '1.1.0',
+        description: 'Publishes fleet metrics snapshots and links a live preview dashboard.',
+        sha256: '9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b',
+        timeoutMs: 15000,
+        memoryMaxBytes: 128 * 1024 * 1024,
+        allowSleeves: false,
+        network: true,
+        scopes: const ['read_nodes', 'manage_previews'],
+        generation: 1,
+        uiDir: '/srv/protectorate/ext/metrics-board/ui',
+        previewName: 'sandsim',
+        installedAt: DateTime.fromMillisecondsSinceEpoch(at(25), isUtc: true),
+        installedBy: 'owner',
+      ),
+    ]);
   }
 }
 
@@ -1606,6 +1899,42 @@ class _Stream {
   final List<String> words;
   final void Function()? then;
   int i = 0;
+}
+
+class _FakeTerminal {
+  _FakeTerminal({
+    required this.sessionId,
+    required this.cols,
+    required this.rows,
+    required this.shell,
+    required this.command,
+  });
+
+  final int sessionId;
+  int cols;
+  int rows;
+  final bool shell;
+  final String command;
+  bool active = true;
+  bool exited = false;
+  int? exitCode;
+  final List<int> buffer = [];
+
+  void push(String text) => buffer.addAll(utf8.encode(text));
+
+  TerminalStatus status(String sleeveId) => TerminalStatus(
+    sleeveId: sleeveId,
+    active: active,
+    sessionId: sessionId,
+    shell: shell,
+    cols: cols,
+    rows: rows,
+    headOffset: 0,
+    tailOffset: buffer.length,
+    exited: exited,
+    exitCode: exitCode,
+    command: command,
+  );
 }
 
 class _FakeQueued {

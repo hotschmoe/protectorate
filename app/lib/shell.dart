@@ -12,6 +12,7 @@ import 'icons.dart';
 import 'scope.dart';
 import 'screens/approvals.dart';
 import 'screens/events.dart';
+import 'screens/extensions.dart';
 import 'screens/nodes.dart';
 import 'screens/previews.dart';
 import 'screens/quota.dart';
@@ -26,6 +27,7 @@ const _nav = <(Screen, String, Glyph, String, LogicalKeyboardKey)>[
   (Screen.approvals, 'Approvals', Glyph.approvals, 'F3', LogicalKeyboardKey.f3),
   (Screen.nodes, 'Nodes', Glyph.nodes, 'F4', LogicalKeyboardKey.f4),
   (Screen.previews, 'Previews', Glyph.previews, 'F7', LogicalKeyboardKey.f7),
+  (Screen.extensions, 'Extensions', Glyph.extensions, 'F8', LogicalKeyboardKey.f8),
   (Screen.quota, 'Quota', Glyph.quota, 'F5', LogicalKeyboardKey.f5),
   (Screen.events, 'Mail and events', Glyph.events, 'F6', LogicalKeyboardKey.f6),
   (Screen.settings, 'Settings', Glyph.settings, 'F12', LogicalKeyboardKey.f12),
@@ -389,6 +391,8 @@ class _ShellState extends State<Shell> {
         _go(Screen.approvals);
       case 'p' || 'previews' || 'ports':
         _go(Screen.previews);
+      case 'ext' || 'extension' || 'extensions':
+        _go(Screen.extensions);
       case 'q' || 'quota':
         _go(Screen.quota);
       case 'ev' || 'events' || 'mail':
@@ -473,6 +477,7 @@ class _ShellState extends State<Shell> {
             go: _go,
             openSleeve: _openSleeve,
             openNode: _openNode,
+            openPreview: _openPreview,
             say: _say,
             dark: widget.dark,
             setDark: widget.setDark,
@@ -616,6 +621,7 @@ class _ShellState extends State<Shell> {
     Screen.node => _nodeId == null ? 'Node' : (_state.node(_nodeId!)?.name ?? 'Node'),
     Screen.hub => 'hub',
     Screen.previews => 'Previews',
+    Screen.extensions => 'Extensions',
     Screen.quota => 'Quota',
     Screen.events => 'Mail and events',
     Screen.settings => 'Settings',
@@ -695,6 +701,11 @@ class _ShellState extends State<Shell> {
           status: T('$total active (${_state.previews.length} managed, ${_state.discoveredPorts.length} discovered)',
               color: p.dim),
           child: PreviewsScreen(selectedPreviewId: _selectedPreviewId),
+        );
+      case Screen.extensions:
+        return const Pane(
+          title: 'Extensions',
+          child: ExtensionsScreen(),
         );
       case Screen.quota:
         final stale = _state.quotas.where((q) => q.reading != QuotaReading.ok).length;

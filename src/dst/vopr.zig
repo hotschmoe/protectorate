@@ -1,6 +1,8 @@
 const std = @import("std");
 const tiger = @import("../tiger.zig");
 const sim_storage = @import("sim_storage.zig");
+
+pub var history_sim_hook: ?*const fn (std.mem.Allocator, u64) anyerror!void = null;
 const sim_fleet = @import("sim_fleet.zig");
 const sim_http = @import("sim_http.zig");
 const sim_node = @import("sim_node.zig");
@@ -91,6 +93,12 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("FAIL storage seed={d} err={s}\nRepro: zig build dst -- --seed {d} --steps {d} --verbose{s}\n", .{ s, @errorName(err), s, steps, repro_tail });
             return 1;
         };
+        if (!net_only) {
+            if (history_sim_hook) |hook| hook(gpa, s ^ 0x9e3779b97f4a7c15) catch |err| {
+                std.debug.print("FAIL history_sim seed={d} err={s}\nRepro: zig build dst -- --seed {d} --steps {d} --verbose{s}\n", .{ s, @errorName(err), s, steps, repro_tail });
+                return 1;
+            };
+        }
         sim_fleet.run(gpa, s ^ 0x6a09e667f3bcc909, fleet_long, sizes) catch |err| {
             std.debug.print("FAIL fleet seed={d} err={s}\nRepro: zig build dst -- --seed {d} --steps {d} --verbose{s}\n", .{ s, @errorName(err), s, steps, repro_tail });
             return 1;

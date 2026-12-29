@@ -781,11 +781,8 @@ if [[ "$WT_OK" -ne 1 ]]; then
   exit 1
 fi
 
-TO_RESP="$(rpc_post "$HTTP6" "$TOK6" TakeoverTerminal "{\"sleeve_id\":\"${WT_ID}\"}")"
-if [[ "$TO_RESP" != "{}" ]]; then
-  echo "expected empty JSON object from TakeoverTerminal, got $TO_RESP" >&2
-  exit 1
-fi
+TO_RESP="$(rpc_post "$HTTP6" "$TOK6" TakeoverTerminal "{\"sleeve_id\":\"${WT_ID}\",\"shell\":true}")"
+python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["sleeve_id"]==sys.argv[1] and d["active"] is True, d' "$WT_ID" <<<"$TO_RESP"
 rpc_post "$HTTP6" "$TOK6" GetTranscript "{\"sleeve_id\":\"${WT_ID}\"}" | grep -q 'takeover'
 rpc_post "$HTTP6" "$TOK6" RemoveSleeve "{\"sleeve_id\":\"${WT_ID}\"}" >/dev/null
 for _ in $(seq 1 30); do
@@ -1060,7 +1057,8 @@ HUB8="$TMP_ROOT/hub8"
 NODE8="$TMP_ROOT/node8"
 REPO8="$TMP_ROOT/repo8"
 LOG8="$TMP_ROOT/hub8.log"
-mkdir -p "$REPO8"
+mkdir -p "$HUB8" "$REPO8"
+printf '{"preview_port_min":18100,"preview_port_max":18199}\n' > "$HUB8/config.json"
 
 "$PT" serve --home "$HUB8" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0 --no-sandbox >"$LOG8" 2>&1 &
 PID8=$!
@@ -1358,8 +1356,40 @@ grep -q 'acquire_lease' <<<"$MCP8_OUT"
 grep -q 'sleeve_diff' <<<"$MCP8_OUT"
 grep -q 'hub_prune' <<<"$MCP8_OUT"
 grep -q 'node_push' <<<"$MCP8_OUT"
+grep -q 'node_files' <<<"$MCP8_OUT"
+grep -q 'history_rebuild' <<<"$MCP8_OUT"
 grep -q 'preview_check' <<<"$MCP8_OUT"
 grep -q '"isError":false' <<<"$MCP8_OUT"
+
+# Verify node files (.gitignore filtering, sorting, --max truncation) against live node 8.
+FILES8="$TMP_ROOT/files8"
+mkdir -p "$FILES8/.git" "$FILES8/sub" "$FILES8/build"
+printf '[core]\n' > "$FILES8/.git/config"
+printf 'keep\n' > "$FILES8/keep.txt"
+printf 'pub fn a() void {}\n' > "$FILES8/sub/a.zig"
+printf 'noise\n' > "$FILES8/ignored.log"
+printf 'bin\n' > "$FILES8/build/out.bin"
+printf '*.log\nbuild/\n' > "$FILES8/.gitignore"
+FILES8_JSON="$("$PT" $U8 --json node files e2e-node-8b "$FILES8")"
+python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [e["path"] for e in d["entries"]]
+assert paths == sorted(paths), f"not sorted: {paths}"
+assert "keep.txt" in paths, paths
+assert "sub/a.zig" in paths, paths
+assert ".git/config" not in paths, paths
+assert "ignored.log" not in paths, paths
+assert "build/out.bin" not in paths, paths
+assert d.get("truncated") is False, d
+' <<<"$FILES8_JSON"
+FILES8_MAX="$("$PT" $U8 --json node files e2e-node-8b "$FILES8" --max 1)"
+python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert len(d["entries"]) == 1, d
+assert d["truncated"] is True, d
+' <<<"$FILES8_MAX"
 
 # Verify .grok history filtering excludes memtrace/ and rewind_points.jsonl.
 HIST_HOME8="$TMP_ROOT/hist_home8"
@@ -1420,10 +1450,11 @@ echo "=== E2E 9: Extensions, Preview UI Apps, Inbox Policy & Withdraw ==="
 HUB9="$TMP_ROOT/hub9"
 APP9_DIR="$TMP_ROOT/app9"
 EXT9_DIR="$TMP_ROOT/ext9"
+SCOPED9_DIR="$TMP_ROOT/scoped9"
 REPO9="$TMP_ROOT/repo9"
-MOCK_BIN9="$TMP_ROOT/mock-bin9"
+REPO9B="$TMP_ROOT/repo9b"
 LOG9="$TMP_ROOT/hub9.log"
-mkdir -p "$APP9_DIR" "$EXT9_DIR/ui" "$REPO9" "$MOCK_BIN9"
+mkdir -p "$APP9_DIR" "$EXT9_DIR/ui" "$SCOPED9_DIR" "$REPO9/.mock-bin" "$REPO9B/.mock-bin"
 
 printf '<h1>APP9_OK</h1>\n' > "$APP9_DIR/index.html"
 cat > "$EXT9_DIR/manifest.json" <<'JSON'
@@ -1437,7 +1468,7 @@ cat > "$EXT9_DIR/manifest.json" <<'JSON'
 JSON
 cat > "$EXT9_DIR/run.py" <<'PY'
 #!/usr/bin/env python3
-import json, os, sys
+import json, os, socket, sys
 line = sys.stdin.readline()
 req = json.loads(line) if line.strip() else {}
 x = req.get("x", 0)
@@ -1451,32 +1482,99 @@ if auth_path:
         auth_readable = True
     except OSError:
         auth_readable = False
-sys.stdout.write(json.dumps({"y": x + 1, "has_token": has_token, "auth_readable": auth_readable}) + "\n")
+net_ok = False
+hub_port = req.get("hub_port")
+if hub_port:
+    try:
+        s = socket.create_connection(("127.0.0.1", int(hub_port)), timeout=1.0)
+        s.close()
+        net_ok = True
+    except OSError:
+        net_ok = False
+sys.stdout.write(json.dumps({"y": x + 1, "has_token": has_token, "auth_readable": auth_readable, "net_ok": net_ok}) + "\n")
 sys.stdout.flush()
 PY
 chmod +x "$EXT9_DIR/run.py"
 printf '<h1>EXT9_UI</h1>\n' > "$EXT9_DIR/ui/index.html"
 
-cat > "$MOCK_BIN9/pi" <<'SH'
+cat > "$SCOPED9_DIR/manifest.json" <<'JSON'
+{
+  "name": "scoped9",
+  "version": "0.1.0",
+  "description": "e2e scoped callback extension",
+  "entry": ["run.py"],
+  "network": true,
+  "scopes": ["read_sleeves"]
+}
+JSON
+cat > "$SCOPED9_DIR/run.py" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+hub = os.environ.get("PROTECTORATE_HUB", "").rstrip("/")
+tok = os.environ.get("PROTECTORATE_TOKEN", "")
+def post(method):
+    req = urllib.request.Request(
+        f"{hub}/api/{method}",
+        data=b"{}",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
+out = {
+    "list_status": post("ListSleeves"),
+    "info_status": post("GetHubInfo"),
+    "install_status": post("InstallExtension"),
+    "token": tok,
+}
+sys.stdout.write(json.dumps(out) + "\n")
+sys.stdout.flush()
+PY
+chmod +x "$SCOPED9_DIR/run.py"
+
+cat > "$REPO9/.mock-bin/pi" <<'SH'
 #!/usr/bin/env bash
-exec sleep 30
+if [[ -n "${PROTECTORATE_WORKSPACE:-}" ]]; then
+  if [[ -n "${PROTECTORATE_TOKEN:-}" ]]; then
+    printf '%s' "${PROTECTORATE_TOKEN}" > "${PROTECTORATE_WORKSPACE}/.pt_tok"
+  fi
+  printf '%s\n' "$@" > "${PROTECTORATE_WORKSPACE}/.pt_args"
+fi
+exec sleep 120
 SH
-chmod +x "$MOCK_BIN9/pi"
+chmod +x "$REPO9/.mock-bin/pi"
+cp "$REPO9/.mock-bin/pi" "$REPO9B/.mock-bin/pi"
+chmod +x "$REPO9B/.mock-bin/pi"
 git -C "$REPO9" init -b main >/dev/null
 git -C "$REPO9" config user.email "e2e@protectorate.local"
 git -C "$REPO9" config user.name "Protectorate E2E"
+printf '.mock-bin/\n.pt_tok\n.pt_args\n' >> "$REPO9/.git/info/exclude"
 printf 'e2e9\n' > "$REPO9/README.md"
 git -C "$REPO9" add README.md
 git -C "$REPO9" commit -m init >/dev/null
+git -C "$REPO9B" init -b main >/dev/null
+git -C "$REPO9B" config user.email "e2e@protectorate.local"
+git -C "$REPO9B" config user.name "Protectorate E2E"
+printf '.mock-bin/\n.pt_tok\n.pt_args\n' >> "$REPO9B/.git/info/exclude"
+printf 'e2e9b\n' > "$REPO9B/README.md"
+git -C "$REPO9B" add README.md
+git -C "$REPO9B" commit -m init >/dev/null
 
 BWRAP9_OK=0
+mkdir -p "$HUB9"
+printf '{"preview_port_min":18200,"preview_port_max":18299}\n' > "$HUB9/config.json"
 HUB9_ARGS=(--home "$HUB9" --listen 127.0.0.1:0 --fleet-listen 127.0.0.1:0)
 if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc -- true >/dev/null 2>&1; then
   BWRAP9_OK=1
 else
   HUB9_ARGS+=(--no-sandbox)
 fi
-PATH="$MOCK_BIN9:$PATH" "$PT" serve "${HUB9_ARGS[@]}" >"$LOG9" 2>&1 &
+PATH="$REPO9/.mock-bin:$REPO9B/.mock-bin:$PATH" "$PT" serve "${HUB9_ARGS[@]}" >"$LOG9" 2>&1 &
 PID9=$!
 PIDS+=("$PID9")
 wait_for_listen "$LOG9"
@@ -1499,7 +1597,7 @@ grep -qi '^referrer-policy: *no-referrer' <<<"$APP9_HDR"
 "$PT" $U9 --json ext list | python3 -c 'import json,re,sys; xs=json.load(sys.stdin)["extensions"]; m=[x for x in xs if x["name"]=="echo9"]; assert len(m)==1 and re.fullmatch(r"[0-9a-f]{64}", m[0]["sha256"]), xs'
 "$PT" $U9 --json preview list | python3 -c 'import json,sys; ps=json.load(sys.stdin)["previews"]; m=[p for p in ps if p["name"]=="ext-echo9" and p.get("app") is True]; assert len(m)==1, ps'
 
-RUN9_INPUT="{\"x\":41,\"auth_path\":\"${HUB9}/auth.json\"}"
+RUN9_INPUT="{\"x\":41,\"auth_path\":\"${HUB9}/auth.json\",\"hub_port\":${HTTP9}}"
 RUN9_OUT="$("$PT" $U9 --json ext run echo9 --input "$RUN9_INPUT")"
 python3 -c '
 import json, sys
@@ -1511,7 +1609,38 @@ assert out["y"] == 42, d
 assert out["has_token"] is False, d
 if bwrap_ok:
     assert out["auth_readable"] is False, d
+    assert out["net_ok"] is False, d
 ' "$BWRAP9_OK" <<<"$RUN9_OUT"
+
+# Scoped callback extension: allowed method returns 200, denied methods return 403, token revoked on exit (401).
+"$PT" $U9 --json ext install scoped9 --dir "$SCOPED9_DIR" --no-ui | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["name"] == "scoped9" and d.get("network") is True and d.get("scopes") == ["read_sleeves"], d
+'
+SCOPED9_OUT="$("$PT" $U9 --json ext run scoped9 --input '{}')"
+SCOPED9_TOK="$(python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+out = d["output"]
+assert out["list_status"] == 200, out
+assert out["info_status"] == 403, out
+assert out["install_status"] == 403, out
+tok = out.get("token") or ""
+assert tok, out
+print(tok)
+' <<<"$SCOPED9_OUT")"
+REPLAY9_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${SCOPED9_TOK}" \
+  -d '{}' \
+  "http://127.0.0.1:${HTTP9}/api/ListSleeves")"
+if [[ "$REPLAY9_CODE" != "401" ]]; then
+  echo "expected 401 replaying revoked extension token, got $REPLAY9_CODE" >&2
+  exit 1
+fi
+"$PT" $U9 ext rm scoped9 >/dev/null
 
 # Reinstalling with --no-ui must stop and remove the prior ext-echo9 preview (H5).
 "$PT" $U9 --json ext install echo9 --dir "$EXT9_DIR" --no-ui | python3 -c 'import json,re,sys; d=json.load(sys.stdin); assert d["name"]=="echo9" and re.fullmatch(r"[0-9a-f]{64}", d["sha256"]), d'
@@ -1536,6 +1665,11 @@ fi
 
 # Sleeve inbox-mode, selective interrupt --withdraw (prompts only), and inbox --drop (remaining mail).
 "$PT" $U9 --json sleeve spawn s9 --path "$REPO9" --harness pi_local | python3 -c 'import json,sys; assert json.load(sys.stdin)["name"]=="s9"'
+for _ in $(seq 1 40); do
+  if [[ -s "$REPO9/.pt_tok" ]]; then break; fi
+  sleep 0.1
+done
+test -s "$REPO9/.pt_tok"
 "$PT" $U9 --json sleeve inbox-mode s9 replies | python3 -c 'import json,sys; assert json.load(sys.stdin)["inbox_mode"]=="replies"'
 "$PT" $U9 --json sleeve show s9 | python3 -c 'import json,sys; assert json.load(sys.stdin)["inbox_mode"]=="replies"'
 ETOK9="$("$PT" $U9 envoy token)"
@@ -1572,12 +1706,235 @@ import json, sys
 msgs = json.load(sys.stdin)["messages"]
 assert msgs == [], msgs
 '
-"$PT" $U9 sleeve rm s9 >/dev/null
-"$PT" $U9 preview stop app9 >/dev/null
 
+# Hub-owned PTY takeover: spawn shell, write, read, offset-0 replay, resize, close.
+"$PT" $U9 --json sleeve takeover s9 --shell | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["active"] is True, d
+'
+PTY_CMD_B64="$(python3 -c 'import base64; print(base64.b64encode(b"printf '\''PTY_%s_%s\\n'\'' OK 9\n").decode())')"
+rpc_post "$HTTP9" "$TOK9" WriteTerminal "{\"sleeve_id\":\"s9\",\"data_b64\":\"${PTY_CMD_B64}\"}" >/dev/null
+PTY_SEEN=0
+PTY_OFF=0
+PTY_ACC=""
+for _ in $(seq 1 40); do
+  PTY_CHUNK="$(rpc_post "$HTTP9" "$TOK9" ReadTerminal "{\"sleeve_id\":\"s9\",\"offset\":${PTY_OFF},\"max_bytes\":65536,\"wait_ms\":250}")"
+  read -r PTY_OFF PTY_ADD <<<"$(python3 -c '
+import base64, json, sys
+c = json.load(sys.stdin)
+raw = base64.b64decode(c.get("data_b64") or "").decode("utf-8", "replace")
+sys.stdout.write(str(c.get("next_offset", 0)) + " " + base64.b64encode(raw.encode()).decode())
+' <<<"$PTY_CHUNK")"
+  PTY_ACC="${PTY_ACC}$(python3 -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).decode("utf-8","replace"), end="")' "$PTY_ADD")"
+  if grep -q 'PTY_OK_9' <<<"$PTY_ACC"; then
+    PTY_SEEN=1
+    break
+  fi
+done
+if [[ "$PTY_SEEN" -ne 1 ]]; then
+  echo "did not observe PTY_OK_9 from hub PTY takeover: $PTY_ACC" >&2
+  exit 1
+fi
+PTY_REPLAY="$(rpc_post "$HTTP9" "$TOK9" ReadTerminal '{"sleeve_id":"s9","offset":0,"max_bytes":65536,"wait_ms":100}')"
+PTY_OFF="$(python3 -c '
+import base64, json, sys
+c = json.load(sys.stdin)
+raw = base64.b64decode(c.get("data_b64") or "").decode("utf-8", "replace")
+assert "PTY_OK_9" in raw, raw
+print(c.get("next_offset", 0))
+' <<<"$PTY_REPLAY")"
+rpc_post "$HTTP9" "$TOK9" ResizeTerminal '{"sleeve_id":"s9","cols":100,"rows":30}' >/dev/null
+STTY_CMD_B64="$(python3 -c 'import base64; print(base64.b64encode(b"stty size\n").decode())')"
+rpc_post "$HTTP9" "$TOK9" WriteTerminal "{\"sleeve_id\":\"s9\",\"data_b64\":\"${STTY_CMD_B64}\"}" >/dev/null
+RESIZE_SEEN=0
+RESIZE_ACC=""
+for _ in $(seq 1 40); do
+  PTY_CHUNK="$(rpc_post "$HTTP9" "$TOK9" ReadTerminal "{\"sleeve_id\":\"s9\",\"offset\":${PTY_OFF},\"max_bytes\":65536,\"wait_ms\":250}")"
+  read -r PTY_OFF PTY_ADD <<<"$(python3 -c '
+import base64, json, sys
+c = json.load(sys.stdin)
+raw = base64.b64decode(c.get("data_b64") or "").decode("utf-8", "replace")
+sys.stdout.write(str(c.get("next_offset", 0)) + " " + base64.b64encode(raw.encode()).decode())
+' <<<"$PTY_CHUNK")"
+  RESIZE_ACC="${RESIZE_ACC}$(python3 -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).decode("utf-8","replace"), end="")' "$PTY_ADD")"
+  if grep -qE '(^|[^0-9])30 100([^0-9]|$)' <<<"$RESIZE_ACC"; then
+    RESIZE_SEEN=1
+    break
+  fi
+done
+if [[ "$RESIZE_SEEN" -ne 1 ]]; then
+  echo "did not observe resized stty size '30 100' from hub PTY takeover: $RESIZE_ACC" >&2
+  exit 1
+fi
+"$PT" $U9 sleeve takeover-close s9 >/dev/null
+rpc_post "$HTTP9" "$TOK9" ReadTerminal '{"sleeve_id":"s9","offset":0,"max_bytes":1024,"wait_ms":50}' | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+assert c.get("active") is False, c
+'
+
+# History rebuild endpoint & CLI with seeded ASCII+CJK transcript durability.
+mkdir -p "$HUB9/transcripts/s9"
+cat > "$HUB9/transcripts/s9/seed.jsonl" <<'EOF'
+{"at_ms":1700000009000,"entry":{"type":"session_info","harness":"pi_local","native_id":"seed-s9-991"}}
+{"at_ms":1700000009100,"entry":{"type":"user_message","text":"REBUILD_MARKER_991 搜索引擎测试"}}
+EOF
+
+check_hist9() {
+  local port="$1"
+  local tok="$2"
+  local phase="$3"
+  local q
+  for q in "REBUILD_MARKER_991" "搜索引擎测试"; do
+    local payload
+    payload="$(python3 -c 'import json,sys; print(json.dumps({"query": sys.argv[1]}))' "$q")"
+    local ok=0
+    for _ in $(seq 1 30); do
+      local resp
+      resp="$(rpc_post "$port" "$tok" SearchHistory "$payload")"
+      if python3 -c 'import json,sys; d=json.load(sys.stdin); q=sys.argv[1]; sys.exit(0 if any(q in h.get("snippet","") for h in d.get("hits",[])) else 1)' "$q" <<<"$resp"; then
+        ok=1
+        break
+      fi
+      sleep 0.1
+    done
+    if [[ "$ok" -ne 1 ]]; then
+      echo "SearchHistory missing marker '${q}' (${phase})" >&2
+      rpc_post "$port" "$tok" SearchHistory "$payload" >&2 || true
+      exit 1
+    fi
+  done
+}
+
+check_hist9 "$HTTP9" "$TOK9" "before rebuild"
+"$PT" $U9 --json history rebuild | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for k in ("removed_segments", "new_segments", "indexed_docs", "bytes_freed"):
+    assert k in d, d
+assert d["indexed_docs"] >= 1, d
+'
+check_hist9 "$HTTP9" "$TOK9" "after rebuild"
+
+# Restart durability of --pi-tools (sleeve-meta.json) and 1-shot reply grants (inbox-policy.json v2).
+S9_ID="$("$PT" $U9 --json sleeve show s9 | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+"$PT" $U9 --json sleeve spawn s9b --path "$REPO9B" --harness pi_local --pi-tools +codemode | python3 -c 'import json,sys; assert json.load(sys.stdin)["name"]=="s9b"'
+S9B_ID="$("$PT" $U9 --json sleeve show s9b | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+for _ in $(seq 1 40); do
+  if [[ -s "$REPO9/.pt_tok" && -s "$REPO9B/.pt_tok" ]]; then break; fi
+  sleep 0.1
+done
+test -s "$REPO9/.pt_tok"
+test -s "$REPO9B/.pt_tok"
+S9_TOK="$(cat "$REPO9/.pt_tok")"
+S9B_TOK="$(cat "$REPO9B/.pt_tok")"
+grep -q '+codemode' "$HUB9/sleeve-meta.json"
+"$PT" --url "http://127.0.0.1:${HTTP9}" --token "$S9_TOK" sleeve send s9b "hello-grant" >/dev/null
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("version") == 2, d
+assert isinstance(d.get("grants"), list) and len(d["grants"]) >= 1, d
+' "$HUB9/inbox-policy.json"
+
+"$PT" $U9 preview stop app9 >/dev/null
 kill "$PID9" >/dev/null 2>&1 || true
 wait "$PID9" >/dev/null 2>&1 || true
 check_crashes "$LOG9"
+
+rm -f "$REPO9B/.pt_args" "$REPO9B/.pt_tok"
+LOG9B="$TMP_ROOT/hub9b.log"
+PATH="$REPO9/.mock-bin:$REPO9B/.mock-bin:$PATH" "$PT" serve "${HUB9_ARGS[@]}" >"$LOG9B" 2>&1 &
+PID9B=$!
+PIDS+=("$PID9B")
+wait_for_listen "$LOG9B"
+HTTP9B="$(extract_port "$(grep 'protectorate listening ' "$LOG9B" | head -n1)" http)"
+U9B="--url http://127.0.0.1:${HTTP9B} --token ${TOK9}"
+check_hist9 "$HTTP9B" "$TOK9" "after hub9b restart"
+"$PT" $U9B --json sleeve show s9 | python3 -c 'import json,sys; assert json.load(sys.stdin)["inbox_mode"]=="replies"'
+grep -q '+codemode' "$HUB9/sleeve-meta.json"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("version") == 2, d
+assert isinstance(d.get("grants"), list) and len(d["grants"]) >= 1, d
+' "$HUB9/inbox-policy.json"
+# Verify sleeve-meta.json restores --pi-tools +codemode on restarted pi_local launch.
+"$PT" $U9B sleeve start s9b >/dev/null 2>&1 || true
+for _ in $(seq 1 40); do
+  if [[ -s "$REPO9B/.pt_tok" && -s "$REPO9B/.pt_args" ]]; then break; fi
+  sleep 0.1
+done
+test -s "$REPO9B/.pt_tok"
+test -s "$REPO9B/.pt_args"
+grep -q '+codemode' "$REPO9B/.pt_args"
+S9B_TOK2="$(cat "$REPO9B/.pt_tok")"
+# Verify persisted 1-shot reply grant authorizes exactly one reply after restart.
+GRANT_OK_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${S9B_TOK2}" \
+  -d "{\"sleeve_id\":\"${S9_ID}\",\"text\":\"reply-grant-ok\"}" \
+  "http://127.0.0.1:${HTTP9B}/api/SendMessage")"
+if [[ "$GRANT_OK_CODE" != "200" ]]; then
+  echo "expected 200 on first reply using persisted grant, got $GRANT_OK_CODE" >&2
+  exit 1
+fi
+GRANT_USED_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${S9B_TOK2}" \
+  -d "{\"sleeve_id\":\"${S9_ID}\",\"text\":\"reply-grant-second\"}" \
+  "http://127.0.0.1:${HTTP9B}/api/SendMessage")"
+if [[ "$GRANT_USED_CODE" != "403" ]]; then
+  echo "expected 403 on second reply after grant consumed, got $GRANT_USED_CODE" >&2
+  exit 1
+fi
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+s9_id, s9b_id = sys.argv[2], sys.argv[3]
+assert d.get("version") == 2, d
+grants = d.get("grants")
+assert isinstance(grants, list), d
+assert not any(g.get("from") == s9b_id and g.get("to") == s9_id for g in grants), d
+assert any(g.get("from") == s9_id and g.get("to") == s9b_id for g in grants), d
+' "$HUB9/inbox-policy.json" "$S9_ID" "$S9B_ID"
+
+kill "$PID9B" >/dev/null 2>&1 || true
+wait "$PID9B" >/dev/null 2>&1 || true
+check_crashes "$LOG9B"
+
+# Third short-lived hub restart verifies consumed grant stays revoked on disk.
+rm -f "$REPO9B/.pt_args" "$REPO9B/.pt_tok"
+LOG9C="$TMP_ROOT/hub9c.log"
+PATH="$REPO9/.mock-bin:$REPO9B/.mock-bin:$PATH" "$PT" serve "${HUB9_ARGS[@]}" >"$LOG9C" 2>&1 &
+PID9C=$!
+PIDS+=("$PID9C")
+wait_for_listen "$LOG9C"
+HTTP9C="$(extract_port "$(grep 'protectorate listening ' "$LOG9C" | head -n1)" http)"
+U9C="--url http://127.0.0.1:${HTTP9C} --token ${TOK9}"
+"$PT" $U9C sleeve start s9b >/dev/null 2>&1 || true
+for _ in $(seq 1 40); do
+  if [[ -s "$REPO9B/.pt_tok" ]]; then break; fi
+  sleep 0.1
+done
+test -s "$REPO9B/.pt_tok"
+S9B_TOK3="$(cat "$REPO9B/.pt_tok")"
+GRANT_GONE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${S9B_TOK3}" \
+  -d "{\"sleeve_id\":\"${S9_ID}\",\"text\":\"reply-grant-after-restart\"}" \
+  "http://127.0.0.1:${HTTP9C}/api/SendMessage")"
+if [[ "$GRANT_GONE_CODE" != "403" ]]; then
+  echo "expected 403 on reply after grant consumed and hub9c restart, got $GRANT_GONE_CODE" >&2
+  exit 1
+fi
+"$PT" $U9C sleeve rm s9b >/dev/null
+"$PT" $U9C sleeve rm s9 >/dev/null
+
+kill "$PID9C" >/dev/null 2>&1 || true
+wait "$PID9C" >/dev/null 2>&1 || true
+check_crashes "$LOG9C"
 echo "E2E 9 PASSED"
 
 if [[ "${SKIP_PI_E2E:-0}" == "1" ]]; then

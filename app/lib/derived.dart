@@ -247,7 +247,7 @@ List<ChatRow> foldTranscript(List<ChatEntry> entries) {
       case EntryAssistantText(:final id, :final text, :final delta):
       case EntryReasoning(:final id, :final text, :final delta):
         final thinking = e.entry is EntryReasoning;
-        final key = '${thinking ? 'r' : 't'}:$id';
+        final key = '${e.g}:${thinking ? 'r' : 't'}:$id';
         final r = texts[key] ??= () {
           final n = TextRow(e.seq, e.at, id, thinking: thinking);
           rows.add(n);
@@ -266,10 +266,10 @@ List<ChatRow> foldTranscript(List<ChatEntry> entries) {
         }
       case final EntryToolCall x:
         final r = ToolRow(e.seq, e.at, x);
-        tools[x.id] = r;
+        tools['${e.g}:${x.id}'] = r;
         rows.add(r);
       case final EntryToolResult x:
-        final r = tools[x.id];
+        final r = tools['${e.g}:${x.id}'];
         if (r == null) {
           line(e, 'result for unknown tool call ${x.id}: ${x.status.wire}', Level.warn);
         } else {

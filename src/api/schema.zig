@@ -1339,10 +1339,98 @@ pub const ExtensionInfo = struct {
     timeout_ms: u64,
     memory_max_bytes: u64,
     allow_sleeves: bool = false,
+    network: bool = false,
+    scopes: []const []const u8 = &.{},
+    generation: u64 = 0,
     ui_dir: ?[]const u8 = null,
     preview_name: ?[]const u8 = null,
     installed_at_ms: TimeMs,
     installed_by: []const u8 = "owner",
+};
+
+pub const TakeoverRequest = struct {
+    sleeve_id: []const u8,
+    cols: u32 = 120,
+    rows: u32 = 36,
+    shell: bool = false,
+    replace: bool = false,
+};
+
+pub const TerminalStatus = struct {
+    sleeve_id: []const u8,
+    active: bool = false,
+    session_id: u64 = 0,
+    shell: bool = false,
+    cols: u32 = 120,
+    rows: u32 = 36,
+    head_offset: u64 = 0,
+    tail_offset: u64 = 0,
+    exited: bool = false,
+    exit_code: ?i32 = null,
+    command: []const u8 = "",
+};
+
+pub const ReadTerminalRequest = struct {
+    sleeve_id: []const u8,
+    offset: u64 = 0,
+    max_bytes: u32 = 65536,
+    wait_ms: u32 = 1000,
+};
+
+pub const TerminalChunk = struct {
+    sleeve_id: []const u8,
+    data_b64: []const u8 = "",
+    next_offset: u64 = 0,
+    dropped: u64 = 0,
+    active: bool = false,
+    exited: bool = false,
+    exit_code: ?i32 = null,
+    cols: u32 = 120,
+    rows: u32 = 36,
+};
+
+pub const WriteTerminalRequest = struct {
+    sleeve_id: []const u8,
+    data_b64: []const u8,
+};
+
+pub const ResizeTerminalRequest = struct {
+    sleeve_id: []const u8,
+    cols: u32,
+    rows: u32,
+};
+
+pub const CloseTerminalRequest = struct {
+    sleeve_id: []const u8,
+    resume_headless: bool = false,
+};
+
+pub const RebuildHistoryResult = struct {
+    removed_segments: u64 = 0,
+    new_segments: u64 = 0,
+    indexed_docs: u64 = 0,
+    bytes_freed: u64 = 0,
+};
+
+pub const ListNodeFilesRequest = struct {
+    node_id: []const u8,
+    path: []const u8 = ".",
+    max_entries: u32 = 500,
+    max_depth: u32 = 8,
+    include_hidden: bool = false,
+};
+
+pub const NodeFileEntry = struct {
+    path: []const u8,
+    kind: []const u8,
+    size: u64 = 0,
+};
+
+pub const NodeFileList = struct {
+    node_id: []const u8,
+    root: []const u8,
+    entries: []const NodeFileEntry = &.{},
+    truncated: bool = false,
 };
 
 pub const ExtensionList = struct {
@@ -2039,7 +2127,11 @@ pub const methods = [_]MethodSpec{
     .{ .name = "RemoveSleeve", .dart_name = "removeSleeve", .scope = .sleeve, .Req = SleeveRef, .Resp = Accepted, .doc = "Needs the owner's approval when Envoy asks during a turn an agent message started (D9)." },
     .{ .name = "StartSleeve", .dart_name = "startSleeve", .scope = .sleeve, .Req = StartSleeveRequest, .Resp = Accepted },
     .{ .name = "Resleeve", .dart_name = "resleeve", .scope = .sleeve, .Req = ResleeveRequest, .Resp = Accepted },
-    .{ .name = "TakeoverTerminal", .dart_name = "takeoverTerminal", .scope = .owner, .Req = SleeveRef, .Resp = Empty, .doc = "Not built yet: answers unavailable." },
+    .{ .name = "TakeoverTerminal", .dart_name = "takeoverTerminal", .scope = .owner, .Req = TakeoverRequest, .Resp = TerminalStatus },
+    .{ .name = "ReadTerminal", .dart_name = "readTerminal", .scope = .owner, .Req = ReadTerminalRequest, .Resp = TerminalChunk },
+    .{ .name = "WriteTerminal", .dart_name = "writeTerminal", .scope = .owner, .Req = WriteTerminalRequest, .Resp = Empty },
+    .{ .name = "ResizeTerminal", .dart_name = "resizeTerminal", .scope = .owner, .Req = ResizeTerminalRequest, .Resp = Empty },
+    .{ .name = "CloseTerminal", .dart_name = "closeTerminal", .scope = .owner, .Req = CloseTerminalRequest, .Resp = Empty },
     .{ .name = "GitPush", .dart_name = "gitPush", .scope = .sleeve, .Req = GitPushRequest, .Resp = GitPushResult, .doc = "Push a worktree branch, guarded by owner approval." },
     .{ .name = "ListApprovals", .dart_name = "listApprovals", .scope = .owner, .Req = ListApprovalsRequest, .Resp = ApprovalList },
     .{ .name = "Decide", .dart_name = "decide", .scope = .owner, .Req = DecideRequest, .Resp = Approval },
@@ -2094,6 +2186,8 @@ pub const methods = [_]MethodSpec{
     .{ .name = "InstallExtension", .dart_name = "installExtension", .scope = .envoy_only, .Req = InstallExtensionRequest, .Resp = ExtensionInfo },
     .{ .name = "RemoveExtension", .dart_name = "removeExtension", .scope = .envoy_only, .Req = ExtensionRef, .Resp = Empty },
     .{ .name = "RunExtension", .dart_name = "runExtension", .scope = .sleeve, .Req = RunExtensionRequest, .Resp = RunExtensionResult },
+    .{ .name = "RebuildHistory", .dart_name = "rebuildHistory", .scope = .owner, .Req = Empty, .Resp = RebuildHistoryResult, .default_empty = true },
+    .{ .name = "ListNodeFiles", .dart_name = "listNodeFiles", .scope = .sleeve, .Req = ListNodeFilesRequest, .Resp = NodeFileList },
 };
 
 pub const wire_enums = .{
@@ -2251,6 +2345,7 @@ pub const wire_records = .{
     ListApprovalsRequest,
     ListEventsRequest,
     ListJobsRequest,
+    ListNodeFilesRequest,
     ListeningPort,
     MarkEventsReadRequest,
     ModelCatalog,
@@ -2258,6 +2353,8 @@ pub const wire_records = .{
     ModelChoice,
     Node,
     NodeAdmission,
+    NodeFileEntry,
+    NodeFileList,
     NodeList,
     NodeRef,
     NodeUpdate,
@@ -2282,6 +2379,8 @@ pub const wire_records = .{
     QuotaList,
     QuotaWindow,
     ReadHistoryRequest,
+    ReadTerminalRequest,
+    RebuildHistoryResult,
     RegisterPreviewRequest,
     ReleaseLeaseRequest,
     ReleaseLeaseResult,
@@ -2290,6 +2389,7 @@ pub const wire_records = .{
     RenameNodeRequest,
     RenamedNode,
     RenewLeaseRequest,
+    ResizeTerminalRequest,
     ResleeveRequest,
     RunExtensionRequest,
     RunExtensionResult,
@@ -2308,6 +2408,9 @@ pub const wire_records = .{
     SpawnSleeveRequest,
     StartPreviewRequest,
     StartSleeveRequest,
+    TakeoverRequest,
+    TerminalChunk,
+    TerminalStatus,
     TicketInfo,
     Toolchain,
     Transcript,
@@ -2322,6 +2425,8 @@ pub const wire_records = .{
     WaitResult,
     WaitSleeveResult,
     Workspace,
+    WriteTerminalRequest,
+    CloseTerminalRequest,
 };
 
 pub fn encode_alloc(gpa: std.mem.Allocator, value: anytype) error{OutOfMemory}![]u8 {

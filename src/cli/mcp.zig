@@ -171,6 +171,13 @@ const tools = [_]ToolDef{
         .props_json = "{\"node_id\":{\"type\":\"string\"},\"local_path\":{\"type\":\"string\"},\"remote_path\":{\"type\":\"string\"},\"executable\":{\"type\":\"boolean\"}}",
     },
     .{
+        .name = "node_files",
+        .method = "ListNodeFiles",
+        .desc = "List files on a fleet node honoring .gitignore",
+        .required = &.{"node_id"},
+        .props_json = "{\"node_id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_entries\":{\"type\":\"integer\"},\"max_depth\":{\"type\":\"integer\"},\"include_hidden\":{\"type\":\"boolean\"}}",
+    },
+    .{
         .name = "acquire_lease",
         .method = "AcquireLease",
         .desc = "Acquire a shared or exclusive admission lease on a node",
@@ -203,6 +210,12 @@ const tools = [_]ToolDef{
         .method = "ReadHistory",
         .desc = "Read full history documents or session turns",
         .props_json = "{\"doc_id\":{\"type\":\"integer\"},\"session\":{\"type\":\"string\"},\"from_turn\":{\"type\":\"integer\"},\"to_turn\":{\"type\":\"integer\"},\"after_doc\":{\"type\":\"integer\"}}",
+    },
+    .{
+        .name = "history_rebuild",
+        .method = "RebuildHistory",
+        .desc = "Rebuild and compact the history search index from source logs",
+        .props_json = "{}",
     },
     .{ .name = "preview_list", .method = "ListPreviews", .desc = "List managed previews and discovered listening ports", .props_json = "{}" },
     .{

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const tiger = @import("../tiger.zig");
 const version = @import("../version.zig");
 const qr = @import("../qr.zig");
@@ -529,11 +530,51 @@ fn cmd_sleeve(
         return cmd_sleeve_resleeve(arena, init.io, cl, rest[1..]);
     }
     if (std.mem.eql(u8, act, "takeover") and rest.len >= 2) {
-        const req = try schema.encode_alloc(arena, schema.SleeveRef{ .sleeve_id = rest[1] });
-        return call_and_print(arena, init.io, cl, "TakeoverTerminal", req);
+        var req = schema.TakeoverRequest{ .sleeve_id = rest[1] };
+        var idx: usize = 2;
+        while (idx < rest.len) : (idx += 1) {
+            const a = rest[idx];
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--shell")) {
+                req.shell = true;
+            } else if (std.mem.eql(u8, a, "--cols")) {
+                const v = require_flag_val(init.io, rest, &idx, a) orelse return 2;
+                req.cols = parse_u32_flag(init.io, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--rows")) {
+                const v = require_flag_val(init.io, rest, &idx, a) orelse return 2;
+                req.rows = parse_u32_flag(init.io, a, v) orelse return 2;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(init.io, "unknown flag: {s}\n", .{a});
+                return 2;
+            } else {
+                print_err(init.io, "unexpected argument: {s}\n", .{a});
+                return 2;
+            }
+        }
+        const body = try schema.encode_alloc(arena, req);
+        return call_and_render(arena, init.io, cl, "TakeoverTerminal", body, json_out, render.print_terminal_status);
+    }
+    if (std.mem.eql(u8, act, "takeover-close") and rest.len >= 2) {
+        var req = schema.CloseTerminalRequest{ .sleeve_id = rest[1] };
+        for (rest[2..]) |a| {
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--resume")) {
+                req.resume_headless = true;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(init.io, "unknown flag: {s}\n", .{a});
+                return 2;
+            } else {
+                print_err(init.io, "unexpected argument: {s}\n", .{a});
+                return 2;
+            }
+        }
+        const body = try schema.encode_alloc(arena, req);
+        return call_and_render(arena, init.io, cl, "CloseTerminal", body, json_out, render.print_ok);
     }
     if (std.mem.eql(u8, act, "attach") and rest.len >= 2) {
-        return cmd_sleeve_attach(arena, init, cl, rest[1]);
+        return cmd_sleeve_attach(arena, init, cl, rest[1..]);
     }
     if (std.mem.eql(u8, act, "transcript") and rest.len >= 2) {
         var from_seq: ?u64 = null;
@@ -910,84 +951,360 @@ fn cmd_sleeve_wait(
     return if (wr.reached) 0 else 6;
 }
 
+const RawTermGuard = struct {
+    active: bool = false,
+    saved: if (builtin.os.tag != .windows) std.posix.termios else void =
+        if (builtin.os.tag != .windows) undefined else {},
+
+    fn enter() RawTermGuard {
+        if (comptime builtin.os.tag == .windows) {
+            return .{};
+        } else {
+            const fd = std.posix.STDIN_FILENO;
+            const orig = std.posix.tcgetattr(fd) catch return .{};
+            var raw = orig;
+            raw.iflag.BRKINT = false;
+            raw.iflag.ICRNL = false;
+            raw.iflag.INPCK = false;
+            raw.iflag.ISTRIP = false;
+            raw.iflag.IXON = false;
+            raw.oflag.OPOST = false;
+            raw.lflag.ECHO = false;
+            raw.lflag.ICANON = false;
+            raw.lflag.IEXTEN = false;
+            raw.lflag.ISIG = false;
+            raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+            raw.cc[@backingInt(std.posix.V.TIME)] = 0;
+            std.posix.tcsetattr(fd, .FLUSH, raw) catch return .{};
+            return .{ .active = true, .saved = orig };
+        }
+    }
+
+    fn restore(self: *RawTermGuard) void {
+        if (comptime builtin.os.tag == .windows) {
+            return;
+        } else {
+            if (!self.active) return;
+            std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.saved) catch {};
+            self.active = false;
+        }
+    }
+};
+
+const AttachExitReason = enum(u8) {
+    none,
+    detached,
+    child_exited,
+    transport_error,
+    decode_error,
+    stdin_error,
+    signaled,
+};
+
+fn record_exit_reason(reason_atom: *std.atomic.Value(AttachExitReason), reason: AttachExitReason) void {
+    _ = reason_atom.cmpxchgStrong(.none, reason, .acq_rel, .acquire);
+}
+
+var attach_stop_requested: std.atomic.Value(bool) = .init(false);
+var attach_signal_num: std.atomic.Value(u8) = .init(0);
+
+fn handle_attach_sig(sig: std.posix.SIG) callconv(.c) void {
+    const num: u8 = switch (sig) {
+        .INT => 2,
+        .TERM => 15,
+        else => 1,
+    };
+    attach_signal_num.store(num, .release);
+    attach_stop_requested.store(true, .release);
+}
+
+const AttachSignalGuard = struct {
+    active: bool = false,
+    prev_int: if (builtin.os.tag == .linux or builtin.os.tag == .macos) std.posix.Sigaction else void =
+        if (builtin.os.tag == .linux or builtin.os.tag == .macos) undefined else {},
+    prev_term: if (builtin.os.tag == .linux or builtin.os.tag == .macos) std.posix.Sigaction else void =
+        if (builtin.os.tag == .linux or builtin.os.tag == .macos) undefined else {},
+
+    fn install() AttachSignalGuard {
+        attach_stop_requested.store(false, .release);
+        attach_signal_num.store(0, .release);
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            const act: std.posix.Sigaction = .{
+                .handler = .{ .handler = handle_attach_sig },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            var g: AttachSignalGuard = .{ .active = true };
+            std.posix.sigaction(.INT, &act, &g.prev_int);
+            std.posix.sigaction(.TERM, &act, &g.prev_term);
+            return g;
+        }
+        return .{};
+    }
+
+    fn restore(self: *AttachSignalGuard) void {
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            if (!self.active) return;
+            std.posix.sigaction(.INT, &self.prev_int, null);
+            std.posix.sigaction(.TERM, &self.prev_term, null);
+            self.active = false;
+        }
+    }
+};
+
+const AttachStdinCtx = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cl: *const client.Client,
+    sleeve_id: []const u8,
+    stop: *std.atomic.Value(bool),
+    detached: *std.atomic.Value(bool),
+    exit_reason: *std.atomic.Value(AttachExitReason),
+};
+
+const WinReadResult = union(enum) {
+    bytes: usize,
+    wait_again,
+    eof,
+    err,
+};
+
+fn win_read_stdin(io: std.Io, out: []u8) WinReadResult {
+    if (comptime builtin.os.tag != .windows) {
+        return .eof;
+    } else {
+        const WinKeyEventRecord = extern struct {
+            bKeyDown: i32,
+            wRepeatCount: u16,
+            wVirtualKeyCode: u16,
+            wVirtualScanCode: u16,
+            uChar: extern union {
+                UnicodeChar: u16,
+                AsciiChar: u8,
+            },
+            dwControlKeyState: u32,
+        };
+        const WinInputRecord = extern struct {
+            EventType: u16,
+            Event: extern union {
+                KeyEvent: WinKeyEventRecord,
+                raw: [16]u8,
+            },
+        };
+        comptime {
+            if (@sizeOf(WinKeyEventRecord) != 16) @compileError("WinKeyEventRecord size mismatch");
+            if (@sizeOf(WinInputRecord) != 20) @compileError("WinInputRecord size mismatch");
+        }
+        const k32 = struct {
+            extern "kernel32" fn GetStdHandle(nStdHandle: u32) callconv(.winapi) ?*anyopaque;
+            extern "kernel32" fn GetConsoleMode(hConsoleHandle: *anyopaque, lpMode: *u32) callconv(.winapi) c_int;
+            extern "kernel32" fn GetFileType(hFile: *anyopaque) callconv(.winapi) u32;
+            extern "kernel32" fn WaitForSingleObject(hHandle: *anyopaque, dwMilliseconds: u32) callconv(.winapi) u32;
+            extern "kernel32" fn ReadConsoleInputA(
+                hConsoleInput: *anyopaque,
+                lpBuffer: [*]WinInputRecord,
+                nLength: u32,
+                lpNumberOfEventsRead: *u32,
+            ) callconv(.winapi) c_int;
+            extern "kernel32" fn PeekNamedPipe(
+                hNamedPipe: *anyopaque,
+                lpBuffer: ?*anyopaque,
+                nBufferSize: u32,
+                lpBytesRead: ?*u32,
+                lpTotalBytesAvail: ?*u32,
+                lpBytesLeftThisMessage: ?*u32,
+            ) callconv(.winapi) c_int;
+            extern "kernel32" fn ReadFile(
+                hFile: *anyopaque,
+                lpBuffer: [*]u8,
+                nNumberOfBytesToRead: u32,
+                lpNumberOfBytesRead: *u32,
+                lpOverlapped: ?*anyopaque,
+            ) callconv(.winapi) c_int;
+        };
+        const std_input_handle: u32 = @bitCast(@as(i32, -10));
+        const invalid_handle_value: *anyopaque = @ptrFromInt(std.math.maxInt(usize));
+        const file_type_pipe: u32 = 0x0003;
+        const wait_object_0: u32 = 0x0000_0000;
+        const wait_timeout: u32 = 0x0000_0102;
+        const key_event: u16 = 1;
+
+        const h = k32.GetStdHandle(std_input_handle) orelse return .eof;
+        if (h == invalid_handle_value) return .eof;
+
+        var mode: u32 = 0;
+        if (k32.GetConsoleMode(h, &mode) != 0) {
+            const rc = k32.WaitForSingleObject(h, 100);
+            if (rc == wait_timeout) return .wait_again;
+            if (rc != wait_object_0) return .err;
+
+            var recs: [32]WinInputRecord = undefined;
+            var read_count: u32 = 0;
+            if (k32.ReadConsoleInputA(h, recs[0..].ptr, recs.len, &read_count) == 0) return .eof;
+            var n: usize = 0;
+            for (recs[0..@min(@as(usize, read_count), recs.len)]) |rec| {
+                if (rec.EventType != key_event) continue;
+                const ke = rec.Event.KeyEvent;
+                if (ke.bKeyDown == 0) continue;
+                const ch = ke.uChar.AsciiChar;
+                if (ch == 0) continue;
+                const rep: usize = @max(@as(usize, 1), @as(usize, ke.wRepeatCount));
+                const emit = @min(rep, out.len - n);
+                if (emit == 0) break;
+                @memset(out[n .. n + emit], ch);
+                n += emit;
+            }
+            if (n == 0) return .wait_again;
+            return .{ .bytes = n };
+        }
+
+        if (k32.GetFileType(h) == file_type_pipe) {
+            var avail: u32 = 0;
+            if (k32.PeekNamedPipe(h, null, 0, null, &avail, null) == 0) return .eof;
+            if (avail == 0) {
+                io.sleep(.fromMilliseconds(50), .awake) catch {};
+                return .wait_again;
+            }
+            const to_read: u32 = @intCast(@min(@as(usize, avail), out.len));
+            var got: u32 = 0;
+            if (k32.ReadFile(h, out.ptr, to_read, &got, null) == 0) return .eof;
+            if (got == 0) return .eof;
+            return .{ .bytes = got };
+        }
+
+        const bufs = [_][]u8{out};
+        const got = std.Io.File.stdin().readStreaming(io, &bufs) catch return .err;
+        if (got == 0) return .eof;
+        return .{ .bytes = got };
+    }
+}
+
+fn attach_write_bytes(
+    arena: std.mem.Allocator,
+    cl: *const client.Client,
+    sleeve_id: []const u8,
+    raw: []const u8,
+) AttachExitReason {
+    if (raw.len == 0) return .none;
+    const b64_len = std.base64.standard.Encoder.calcSize(raw.len);
+    const b64_buf = arena.alloc(u8, b64_len) catch return .transport_error;
+    const b64 = std.base64.standard.Encoder.encode(b64_buf, raw);
+    const req = schema.encode_alloc(arena, schema.WriteTerminalRequest{
+        .sleeve_id = sleeve_id,
+        .data_b64 = b64,
+    }) catch return .transport_error;
+    const res = cl.call_raw(arena, "WriteTerminal", req) catch return .transport_error;
+    if (res.status >= 300) return .transport_error;
+    return .none;
+}
+
+fn attach_stdin_thread(ctx: *AttachStdinCtx) void {
+    var arena_st = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena_st.deinit();
+
+    var in_buf: [1024]u8 = undefined;
+    while (!ctx.stop.load(.acquire) and !attach_stop_requested.load(.acquire)) {
+        const got: usize = blk: {
+            if (comptime builtin.os.tag != .windows) {
+                var pfds = [_]std.posix.pollfd{.{
+                    .fd = std.posix.STDIN_FILENO,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfds, 100) catch {
+                    if (!ctx.stop.load(.acquire) and !attach_stop_requested.load(.acquire)) {
+                        record_exit_reason(ctx.exit_reason, .stdin_error);
+                    }
+                    ctx.stop.store(true, .release);
+                    break;
+                };
+                if (rc == 0) continue;
+                if ((pfds[0].revents & std.posix.POLL.IN) == 0) {
+                    if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                        record_exit_reason(ctx.exit_reason, .stdin_error);
+                    }
+                    ctx.stop.store(true, .release);
+                    break;
+                }
+                break :blk std.posix.read(std.posix.STDIN_FILENO, &in_buf) catch {
+                    if (!ctx.stop.load(.acquire) and !attach_stop_requested.load(.acquire)) {
+                        record_exit_reason(ctx.exit_reason, .stdin_error);
+                    }
+                    ctx.stop.store(true, .release);
+                    break;
+                };
+            } else {
+                switch (win_read_stdin(ctx.io, &in_buf)) {
+                    .wait_again => continue,
+                    .eof => {
+                        ctx.stop.store(true, .release);
+                        break;
+                    },
+                    .err => {
+                        if (!ctx.stop.load(.acquire) and !attach_stop_requested.load(.acquire)) {
+                            record_exit_reason(ctx.exit_reason, .stdin_error);
+                        }
+                        ctx.stop.store(true, .release);
+                        break;
+                    },
+                    .bytes => |n| break :blk n,
+                }
+            }
+        };
+        if (got == 0) {
+            ctx.stop.store(true, .release);
+            break;
+        }
+        _ = arena_st.reset(.retain_capacity);
+        const a = arena_st.allocator();
+        const chunk = in_buf[0..got];
+        if (std.mem.findScalar(u8, chunk, 0x1d)) |d_idx| {
+            if (d_idx > 0) {
+                const wr = attach_write_bytes(a, ctx.cl, ctx.sleeve_id, chunk[0..d_idx]);
+                if (wr != .none) record_exit_reason(ctx.exit_reason, wr);
+            }
+            record_exit_reason(ctx.exit_reason, .detached);
+            ctx.detached.store(true, .release);
+            ctx.stop.store(true, .release);
+            break;
+        }
+        const wr = attach_write_bytes(a, ctx.cl, ctx.sleeve_id, chunk);
+        if (wr != .none) {
+            record_exit_reason(ctx.exit_reason, wr);
+            ctx.stop.store(true, .release);
+            break;
+        }
+    }
+}
+
 fn cmd_sleeve_attach(
     arena: std.mem.Allocator,
     init: std.process.Init,
     cl: *const client.Client,
-    target_arg: []const u8,
+    rest: []const []const u8,
 ) !u8 {
-    const ls_res = cl.call_raw(arena, "ListSleeves", "{}") catch |err| {
-        try render.print_out(init.io, "error: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    if (ls_res.status >= 300) {
-        try render.print_error_or_raw(arena, init.io, ls_res.status, ls_res.body, false);
-        return 1;
-    }
-    const ls = schema.decode_arena(schema.SleeveList, arena, ls_res.body) catch {
-        try render.print_out(init.io, "failed to parse sleeve list\n", .{});
-        return 1;
-    };
-
-    var chosen: ?schema.Sleeve = null;
-    for (ls.sleeves) |sv| {
-        if (std.mem.eql(u8, sv.id, target_arg) or std.mem.eql(u8, sv.name, target_arg)) {
-            chosen = sv;
+    const target_arg = rest[0];
+    var shell = false;
+    for (rest[1..]) |a| {
+        if (std.mem.eql(u8, a, "--")) {
             break;
+        } else if (std.mem.eql(u8, a, "--shell")) {
+            shell = true;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            print_err(init.io, "unknown flag: {s}\n", .{a});
+            return 2;
+        } else {
+            print_err(init.io, "unexpected argument: {s}\n", .{a});
+            return 2;
         }
     }
-    const sv = chosen orelse {
-        try render.print_out(init.io, "sleeve not found: {s}\n", .{target_arg});
-        return 1;
-    };
 
-    var harness: schema.Harness = if (sv.resleeve_to.len > 0) sv.resleeve_to[0] else .claude;
-    var native_id: ?[]const u8 = null;
-    var model: ?[]const u8 = null;
-    var provider: ?[]const u8 = null;
-    var effort: ?[]const u8 = null;
-    if (sv.incarnation) |inc| {
-        harness = inc.harness;
-        if (inc.native_id) |nid| if (nid.len > 0) {
-            native_id = nid;
-        };
-        if (inc.model.len > 0) model = inc.model;
-        if (inc.provider.len > 0) provider = inc.provider;
-        if (inc.effort) |ef| if (ef.len > 0) {
-            effort = ef;
-        };
-    } else {
-        const tx_req = try schema.encode_alloc(arena, schema.GetTranscriptRequest{ .sleeve_id = sv.id });
-        if (cl.call_raw(arena, "GetTranscript", tx_req)) |tx_res| {
-            if (tx_res.status < 300) {
-                if (schema.decode_arena(schema.Transcript, arena, tx_res.body)) |tx| {
-                    var idx = tx.entries.len;
-                    while (idx > 0) {
-                        idx -= 1;
-                        switch (tx.entries[idx].entry) {
-                            .session_info => |si| {
-                                harness = si.harness;
-                                if (si.native_id.len > 0) native_id = si.native_id;
-                                if (si.model) |m| if (m.len > 0) {
-                                    model = m;
-                                };
-                                if (si.provider) |p| if (p.len > 0) {
-                                    provider = p;
-                                };
-                                if (si.effort) |ef| if (ef.len > 0) {
-                                    effort = ef;
-                                };
-                                break;
-                            },
-                            else => {},
-                        }
-                    }
-                } else |_| {}
-            }
-        } else |_| {}
-    }
-
-    const to_req = try schema.encode_alloc(arena, schema.SleeveRef{ .sleeve_id = sv.id });
+    const to_req = try schema.encode_alloc(arena, schema.TakeoverRequest{
+        .sleeve_id = target_arg,
+        .cols = 120,
+        .rows = 36,
+        .shell = shell,
+    });
     const to_res = cl.call_raw(arena, "TakeoverTerminal", to_req) catch |err| {
         try render.print_out(init.io, "takeover failed: {s}\n", .{@errorName(err)});
         return 1;
@@ -996,79 +1313,167 @@ fn cmd_sleeve_attach(
         try render.print_error_or_raw(arena, init.io, to_res.status, to_res.body, false);
         return 1;
     }
+    const status = schema.decode_arena(schema.TerminalStatus, arena, to_res.body) catch {
+        try render.print_out(init.io, "{s}\n", .{to_res.body});
+        return 1;
+    };
+    if (!status.active) {
+        try render.print_out(init.io, "terminal takeover for {s} is not active\n", .{status.sleeve_id});
+        return 1;
+    }
 
-    if (sv.lifecycle != .stopped and sv.lifecycle != .parked) {
-        const deadline_ms = std.Io.Clock.awake.now(init.io).toMilliseconds() + 5_000;
-        while (std.Io.Clock.awake.now(init.io).toMilliseconds() < deadline_ms) {
-            init.io.sleep(.fromMilliseconds(150), .awake) catch break;
-            const poll_res = cl.call_raw(arena, "ListSleeves", "{}") catch continue;
-            if (poll_res.status >= 300) continue;
-            const poll_ls = schema.decode_arena(schema.SleeveList, arena, poll_res.body) catch continue;
-            var is_stopped = false;
-            for (poll_ls.sleeves) |psv| {
-                if (std.mem.eql(u8, psv.id, sv.id)) {
-                    if (psv.lifecycle == .stopped or psv.lifecycle == .parked) is_stopped = true;
+    var offset: u64 = if (status.tail_offset > 65536) status.tail_offset - 65536 else 0;
+    var stop = std.atomic.Value(bool).init(false);
+    var detached = std.atomic.Value(bool).init(false);
+    var exit_reason = std.atomic.Value(AttachExitReason).init(.none);
+    var child_exit_code = std.atomic.Value(i32).init(0);
+    var has_child_exit_code = false;
+
+    {
+        var sig_guard = AttachSignalGuard.install();
+        defer sig_guard.restore();
+
+        var raw_guard = RawTermGuard.enter();
+        defer raw_guard.restore();
+
+        var stdin_ctx = AttachStdinCtx{
+            .gpa = init.gpa,
+            .io = init.io,
+            .cl = cl,
+            .sleeve_id = status.sleeve_id,
+            .stop = &stop,
+            .detached = &detached,
+            .exit_reason = &exit_reason,
+        };
+        const stdin_t = std.Thread.spawn(.{}, attach_stdin_thread, .{&stdin_ctx}) catch |err| {
+            try render.print_out(init.io, "failed to start stdin reader: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        defer {
+            stop.store(true, .release);
+            stdin_t.join();
+        }
+
+        var read_arena_st = std.heap.ArenaAllocator.init(init.gpa);
+        defer read_arena_st.deinit();
+        var out_buf: [8192]u8 = undefined;
+        var out_w = std.Io.File.stdout().writer(init.io, &out_buf);
+
+        while (!stop.load(.acquire) and !attach_stop_requested.load(.acquire)) {
+            _ = read_arena_st.reset(.retain_capacity);
+            const ra = read_arena_st.allocator();
+            const rd_req = schema.encode_alloc(ra, schema.ReadTerminalRequest{
+                .sleeve_id = status.sleeve_id,
+                .offset = offset,
+                .max_bytes = 65536,
+                .wait_ms = 250,
+            }) catch {
+                record_exit_reason(&exit_reason, .transport_error);
+                stop.store(true, .release);
+                break;
+            };
+            const rd_res = cl.call_raw(ra, "ReadTerminal", rd_req) catch {
+                record_exit_reason(&exit_reason, .transport_error);
+                stop.store(true, .release);
+                break;
+            };
+            if (rd_res.status >= 300) {
+                record_exit_reason(&exit_reason, .transport_error);
+                stop.store(true, .release);
+                break;
+            }
+            const chunk = schema.decode_arena(schema.TerminalChunk, ra, rd_res.body) catch {
+                record_exit_reason(&exit_reason, .decode_error);
+                stop.store(true, .release);
+                break;
+            };
+
+            // Always decode and flush trailing bytes before checking chunk.exited.
+            if (chunk.data_b64.len > 0) {
+                const dec_len = std.base64.standard.Decoder.calcSizeForSlice(chunk.data_b64) catch {
+                    record_exit_reason(&exit_reason, .decode_error);
+                    stop.store(true, .release);
                     break;
+                };
+                if (dec_len > 0) {
+                    const dec_buf = ra.alloc(u8, dec_len) catch {
+                        record_exit_reason(&exit_reason, .decode_error);
+                        stop.store(true, .release);
+                        break;
+                    };
+                    std.base64.standard.Decoder.decode(dec_buf, chunk.data_b64) catch {
+                        record_exit_reason(&exit_reason, .decode_error);
+                        stop.store(true, .release);
+                        break;
+                    };
+                    out_w.interface.writeAll(dec_buf) catch {
+                        record_exit_reason(&exit_reason, .transport_error);
+                        stop.store(true, .release);
+                        break;
+                    };
+                    out_w.interface.flush() catch {
+                        record_exit_reason(&exit_reason, .transport_error);
+                        stop.store(true, .release);
+                        break;
+                    };
                 }
             }
-            if (is_stopped) break;
+            offset = chunk.next_offset;
+
+            if (chunk.exited) {
+                if (chunk.exit_code) |ec| {
+                    child_exit_code.store(ec, .release);
+                    has_child_exit_code = true;
+                }
+                record_exit_reason(&exit_reason, .child_exited);
+                stop.store(true, .release);
+                break;
+            }
+            if (!chunk.active) {
+                stop.store(true, .release);
+                break;
+            }
         }
     }
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    switch (harness) {
-        .claude => {
-            try argv.append(arena, "claude");
-            if (native_id) |nid| try argv.appendSlice(arena, &.{ "--resume", nid });
-            if (model) |m| try argv.appendSlice(arena, &.{ "--model", m });
-            if (effort) |e| try argv.appendSlice(arena, &.{ "--effort", e });
-        },
-        .codex => {
-            try argv.append(arena, "codex");
-            if (native_id) |nid| try argv.appendSlice(arena, &.{ "resume", nid });
-            if (model) |m| try argv.appendSlice(arena, &.{ "-m", m });
-        },
-        .grok => {
-            try argv.append(arena, "grok");
-            if (model) |m| try argv.appendSlice(arena, &.{ "--model", m });
-        },
-        .pi_vendor, .pi_local => {
-            try argv.append(arena, "pi");
-            if (native_id) |nid| try argv.appendSlice(arena, &.{ "--session", nid });
-            if (model) |m| {
-                if (provider) |p| try argv.appendSlice(arena, &.{ "--provider", p });
-                try argv.appendSlice(arena, &.{ "--model", m });
-            }
-            if (effort) |e| try argv.appendSlice(arena, &.{ "--thinking", e });
-        },
-        .antigravity => {
-            try argv.append(arena, "agy");
-            if (native_id) |nid| try argv.appendSlice(arena, &.{ "--conversation", nid });
-            if (model) |m| try argv.appendSlice(arena, &.{ "--model", m });
-            if (effort) |e| try argv.appendSlice(arena, &.{ "--effort", e });
-        },
-        .unknown => try argv.append(arena, "claude"),
+    if (attach_stop_requested.load(.acquire)) {
+        record_exit_reason(&exit_reason, .signaled);
     }
 
-    try render.print_out(init.io, "attaching to {s} ({s}) via {s} in {s}\n", .{
-        sv.id,
-        sv.name,
-        @tagName(harness),
-        sv.path,
-    });
-
-    var child = std.process.spawn(init.io, .{
-        .argv = argv.items,
-        .cwd = .{ .path = sv.path },
-        .environ_map = init.environ_map,
-    }) catch |err| {
-        try render.print_out(init.io, "failed to launch {s}: {s}\n", .{ argv.items[0], @errorName(err) });
-        return 1;
-    };
-    const term = child.wait(init.io) catch return 1;
-    return switch (term) {
-        .exited => |code| @intCast(code),
-        else => 1,
+    return switch (exit_reason.load(.acquire)) {
+        .detached => blk: {
+            try render.print_out(init.io, "\n[detached from {s}; close with 'protectorate sleeve takeover-close {s}']\n", .{
+                status.sleeve_id,
+                status.sleeve_id,
+            });
+            break :blk 0;
+        },
+        .child_exited => blk: {
+            const code_opt: ?i32 = if (has_child_exit_code) child_exit_code.load(.acquire) else null;
+            try render.print_out(init.io, "\n[pty exited code={?d}]\n", .{code_opt});
+            if (code_opt) |ec| {
+                if (ec == 0) break :blk 0;
+                break :blk @intCast(@min(@as(i32, 255), @max(@as(i32, 1), ec)));
+            }
+            break :blk 0;
+        },
+        .signaled => blk: {
+            const sig = attach_signal_num.load(.acquire);
+            break :blk if (sig > 0) 128 +| sig else 1;
+        },
+        .transport_error => blk: {
+            print_err(init.io, "\n[attach failed: transport error]\n", .{});
+            break :blk 1;
+        },
+        .decode_error => blk: {
+            print_err(init.io, "\n[attach failed: decode error]\n", .{});
+            break :blk 1;
+        },
+        .stdin_error => blk: {
+            print_err(init.io, "\n[attach failed: stdin error]\n", .{});
+            break :blk 1;
+        },
+        .none => 0,
     };
 }
 
@@ -1166,6 +1571,36 @@ fn cmd_node(
     }
     if (std.mem.eql(u8, act, "update")) {
         return cmd_node_update(arena, io, cl, rest[1..], json_out);
+    }
+    if (std.mem.eql(u8, act, "files") and rest.len >= 2) {
+        var req = schema.ListNodeFilesRequest{ .node_id = rest[1] };
+        var path_set = false;
+        var idx: usize = 2;
+        while (idx < rest.len) : (idx += 1) {
+            const a = rest[idx];
+            if (std.mem.eql(u8, a, "--")) {
+                break;
+            } else if (std.mem.eql(u8, a, "--max")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                req.max_entries = parse_u32_flag(io, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--depth")) {
+                const v = require_flag_val(io, rest, &idx, a) orelse return 2;
+                req.max_depth = parse_u32_flag(io, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--hidden")) {
+                req.include_hidden = true;
+            } else if (std.mem.startsWith(u8, a, "--")) {
+                print_err(io, "unknown flag: {s}\n", .{a});
+                return 2;
+            } else if (!path_set) {
+                req.path = a;
+                path_set = true;
+            } else {
+                print_err(io, "unexpected argument: {s}\n", .{a});
+                return 2;
+            }
+        }
+        const body = try schema.encode_alloc(arena, req);
+        return call_and_render(arena, io, cl, "ListNodeFiles", body, json_out, render.print_node_files);
     }
     if (std.mem.eql(u8, act, "push") and rest.len >= 4) {
         var executable = false;
@@ -1427,6 +1862,10 @@ fn cmd_history(
     json_out: bool,
 ) !u8 {
     const act = rest[0];
+    if (std.mem.eql(u8, act, "rebuild")) {
+        if (rest.len > 1 and reject_unknown_flags(io, rest[1..]) != 0) return 2;
+        return call_and_render(arena, io, cl, "RebuildHistory", "{}", json_out, render.print_history_rebuild);
+    }
     if (std.mem.eql(u8, act, "search") and rest.len >= 2) {
         var words: std.ArrayList([]const u8) = .empty;
         var sleeves: std.ArrayList([]const u8) = .empty;
@@ -2520,19 +2959,21 @@ fn print_usage(io: std.Io) !void {
         \\  protectorate [--json] harness (update [<program>...] | login <claude|codex|grok|pi|agy> [-- <args...>])
         \\  protectorate [--json] sleeve (list | models [harness] | show <id> | spawn <name> [--harness <h|auto>] [opts] | send <id> <text> | inbox [<id>] [--drop] |
         \\                                inbox-mode <id> <open|replies> | interrupt <id> [--withdraw] | stop <id> | rm <id> | start <id> [opts] |
-        \\                                resleeve <id> --harness <h> [opts] | takeover <id> | attach <id> | transcript <id> [opts] | wait <id>... [opts] | push <id> [opts] | diff <id> [--stat] [--base <ref>])
+        \\                                resleeve <id> --harness <h> [opts] | takeover <id> [--shell] [--cols <n>] [--rows <n>] | takeover-close <id> [--resume] |
+        \\                                attach <id> [--shell] | transcript <id> [opts] | wait <id>... [opts] | push <id> [opts] | diff <id> [--stat] [--base <ref>])
         \\                    spawn/start/resleeve selection: [--model <id>] [--provider <provider>] [--effort <level>]
         \\                    spawn/start Pi options: [--pi-tools <spec>]... [--pi-skill <path>]...
         \\  protectorate [--json] mail <id> <text> [--message-file <path>] (alias for sleeve send)
         \\  protectorate [--json] node (list | show <n> | set <n> --jobs any|owner|none [--note <txt>] | join-token |
         \\                              add <reg> | approve <id> [--name <n>] [--fingerprint <fp>] | rename <n> <new> | rm <n> |
+        \\                              files <n> [path] [--max <n>] [--depth <d>] [--hidden] |
         \\                              push <n> <local> <remote> [--executable] | update [opts])
         \\  protectorate [--json] job (list [--node <n>] [--limit <k>] | get <id> | run [--wait] [--logs] [--push <local:remote>]... [opts] -- <argv...> | cancel <id> | logs <id> [opts] | artifact <id> <path> [--out <f>])
         \\  protectorate [--json] lease (list <node> | acquire <node> [opts] | renew <node> <lid> <ep> | release <node> <lid> <ep> | verify <node> <boot> <ep> | unquarantine <node>)
         \\  protectorate [--json] approval (list [--pending] | decide <id> allow|allow-once|allow-session|deny)
         \\  protectorate [--json] event (list [--from <seq>] [--limit <n>] | read <seq>)
         \\  protectorate [--json] envoy (send <text> [--as <name>] | wait [<rid>] [--timeout <s>] | read [opts] | token)
-        \\  protectorate [--json] history (search <query> [opts] | read (--doc <id> | <session>) [opts])
+        \\  protectorate [--json] history (search <query> [opts] | read (--doc <id> | <session>) [opts] | rebuild)
         \\  protectorate [--json] device (list | add <name> | pair <code> | revoke <id>)
         \\  protectorate [--json] preview (list | start <name> (--dir <dir> | -- <argv...>) [--port <n>] [--https] [--coop] [--app] [--csp <policy>] | register <name> (--url <u> | --port <n>) [--app] [--csp <policy>] | check [name] | stop <name>)
         \\  protectorate [--json] ext (list | install <name> --dir <dir> [--no-ui] | rm <name> | run <name> [--input <json> | --input-file <path>])

@@ -12,6 +12,7 @@ const u_store = @import("../update/store.zig");
 const doctor = @import("../doctor/doctor.zig");
 const claude = @import("../drivers/claude.zig");
 const drv_pi = @import("../drivers/pi.zig");
+const ext_manifest = @import("../core/extension_manifest.zig");
 const inbox_policy = @import("../core/inbox_policy.zig");
 const artifact_sink = @import("artifact_sink.zig");
 const home = @import("home.zig");
@@ -52,7 +53,7 @@ fn utf8_slice_bounds(raw: []const u8, req_off: u64, req_lim: ?u64) struct { off:
 fn sleeve_can_access(rt: *runtime.Runtime, principal: ?home.Principal, target_sid: []const u8) bool {
     const p = principal orelse return false;
     switch (p) {
-        .owner, .device, .envoy => return true,
+        .owner, .device, .envoy, .extension => return true,
         .sleeve => |caller_sid| {
             if (std.mem.eql(u8, caller_sid, target_sid)) return true;
             rt.state_mu.lockUncancelable(rt.io);
@@ -247,19 +248,26 @@ pub fn dispatch(
         return err_json(rt.gpa, .not_found, "unknown rpc method");
     };
 
-    if (scope_val != .public) {
-        const p = principal orelse return err_json(rt.gpa, .unauthenticated, "missing or invalid bearer token");
-        switch (scope_val) {
-            .owner => switch (p) {
-                .owner, .device => {},
-                else => return err_json(rt.gpa, .forbidden, "owner scope required"),
-            },
-            .envoy_only => switch (p) {
-                .envoy, .owner, .device => {},
-                else => return err_json(rt.gpa, .forbidden, "envoy scope required"),
-            },
-            .sleeve, .public => {},
+    if (principal) |p| {
+        if (p == .extension) {
+            if (!ext_manifest.scope_allows_method(p.extension.scopes, method)) {
+                return err_json(rt.gpa, .forbidden, "extension scope does not allow this method");
+            }
+        } else if (scope_val != .public) {
+            switch (scope_val) {
+                .owner => switch (p) {
+                    .owner, .device => {},
+                    else => return err_json(rt.gpa, .forbidden, "owner scope required"),
+                },
+                .envoy_only => switch (p) {
+                    .envoy, .owner, .device => {},
+                    else => return err_json(rt.gpa, .forbidden, "envoy scope required"),
+                },
+                .sleeve, .public => {},
+            }
         }
+    } else if (scope_val != .public) {
+        return err_json(rt.gpa, .unauthenticated, "missing or invalid bearer token");
     }
 
     const body = if (std.mem.trim(u8, raw_body, " \t\r\n").len == 0) "{}" else raw_body;
@@ -304,6 +312,7 @@ pub fn dispatch(
         const can_set = if (principal) |p| switch (p) {
             .owner, .device, .envoy => true,
             .sleeve => |caller_sid| std.mem.eql(u8, caller_sid, sid),
+            .extension => false,
         } else false;
         if (!can_set) return err_json(rt.gpa, .forbidden, "inbox policy access denied");
         const mode: inbox_policy.Mode = switch (req.mode) {
@@ -311,7 +320,11 @@ pub fn dispatch(
             .replies => .replies,
             .unknown => unreachable,
         };
-        try rt.set_inbox_mode(sid, mode);
+        rt.set_inbox_mode(sid, mode) catch |err| return switch (err) {
+            error.NotFound => err_json(rt.gpa, .not_found, "sleeve not found"),
+            error.InvalidState => err_json(rt.gpa, .conflict, "sleeve is removed"),
+            else => err,
+        };
         const sv = (try rt.view_sleeve(a, sid)) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
         rt.stream_hub.publish_raw(.{ .sleeve = .{ .seq = 0, .sleeve = sv } });
         return ok_json(rt.gpa, sv);
@@ -534,7 +547,7 @@ pub fn dispatch(
                     msg_from = try std.fmt.allocPrint(a, "sleeve:{s}", .{caller_name});
                     msg_kind = .mail;
                 },
-                .owner, .device => {},
+                .owner, .device, .extension => {},
             }
             const ev: event.Event = .{ .prompt_enqueued = .{
                 .sleeve_id = sid,
@@ -605,14 +618,14 @@ pub fn dispatch(
         var from: []const u8 = "owner";
         var msg_kind: model.MsgKind = .prompt;
         var msg_text: []const u8 = req.text;
-        var caller_sleeve_id: ?[]const u8 = null;
+        var caller_mail_id: ?[]const u8 = null;
         if (principal) |p| switch (p) {
             .envoy => {
                 from = "envoy";
                 msg_kind = .mail;
             },
             .sleeve => |caller_sid| {
-                caller_sleeve_id = caller_sid;
+                caller_mail_id = caller_sid;
                 var caller_name: []const u8 = caller_sid;
                 rt.state_mu.lockUncancelable(rt.io);
                 if (rt.core_state.sleeves.get(caller_sid)) |csl| {
@@ -622,6 +635,13 @@ pub fn dispatch(
                 from = try std.fmt.allocPrint(a, "sleeve:{s}", .{caller_name});
                 msg_kind = .mail;
                 msg_text = try std.fmt.allocPrint(a, "[from sleeve {s}]\n{s}", .{ caller_name, req.text });
+            },
+            .extension => |ext| {
+                const ext_from = try std.fmt.allocPrint(a, "ext:{s}", .{ext.name});
+                caller_mail_id = ext_from;
+                from = ext_from;
+                msg_kind = .agent_mail;
+                msg_text = try std.fmt.allocPrint(a, "[from extension {s}]\n{s}", .{ ext.name, req.text });
             },
             .owner, .device => {},
         };
@@ -635,8 +655,8 @@ pub fn dispatch(
             .supersede = req.supersede,
             .until_done = req.until_done,
         } };
-        if (caller_sleeve_id) |csid| {
-            rt.send_sleeve_mail(csid, sid, ev, false) catch |err| return switch (err) {
+        if (caller_mail_id) |cmid| {
+            rt.send_sleeve_mail(cmid, sid, ev, false) catch |err| return switch (err) {
                 error.ReplyGrantRequired => err_json(rt.gpa, .forbidden, "target sleeve inbox is replies-only (no reply grant)"),
                 else => map_commit_err(rt.gpa, err),
             };
@@ -701,9 +721,33 @@ pub fn dispatch(
         }
         return ok_json(rt.gpa, schema.Accepted{});
     } else if (std.mem.eql(u8, method, "TakeoverTerminal")) {
-        const req = schema.decode_arena(schema.SleeveRef, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        var req = schema.decode_arena(schema.TakeoverRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
-        rt.takeover_sleeve(a, sid) catch |err| return map_commit_err(rt.gpa, err);
+        req.sleeve_id = sid;
+        const st = rt.takeover_terminal(a, req) catch |err| return map_pty_err(rt.gpa, err);
+        return ok_json(rt.gpa, st);
+    } else if (std.mem.eql(u8, method, "ReadTerminal")) {
+        var req = schema.decode_arena(schema.ReadTerminalRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        req.sleeve_id = sid;
+        const chunk = rt.read_terminal(a, req) catch |err| return map_pty_err(rt.gpa, err);
+        return ok_json(rt.gpa, chunk);
+    } else if (std.mem.eql(u8, method, "WriteTerminal")) {
+        const req = schema.decode_arena(schema.WriteTerminalRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        rt.write_terminal(sid, req.data_b64) catch |err| return map_pty_err(rt.gpa, err);
+        return ok_json(rt.gpa, schema.Empty{});
+    } else if (std.mem.eql(u8, method, "ResizeTerminal")) {
+        var req = schema.decode_arena(schema.ResizeTerminalRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        req.sleeve_id = sid;
+        rt.resize_terminal(req) catch |err| return map_pty_err(rt.gpa, err);
+        return ok_json(rt.gpa, schema.Empty{});
+    } else if (std.mem.eql(u8, method, "CloseTerminal")) {
+        var req = schema.decode_arena(schema.CloseTerminalRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const sid = rt.resolve_sleeve_id(a, req.sleeve_id) orelse return err_json(rt.gpa, .not_found, "sleeve not found");
+        req.sleeve_id = sid;
+        rt.close_terminal(a, req) catch |err| return map_pty_err(rt.gpa, err);
         return ok_json(rt.gpa, schema.Empty{});
     } else if (std.mem.eql(u8, method, "GitPush")) {
         const req = schema.decode_arena(schema.GitPushRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
@@ -959,6 +1003,7 @@ pub fn dispatch(
             .owner, .device => "owner",
             .envoy => "envoy",
             .sleeve => "sleeve",
+            .extension => "extension",
         } else "owner";
         const req_by_copy = try rt.gpa.dupe(u8, req_by);
         errdefer if (meta_owned) rt.gpa.free(req_by_copy);
@@ -1384,6 +1429,35 @@ pub fn dispatch(
             };
         }
         return ok_json(rt.gpa, schema.HistoryRead{ .docs = docs, .more = rr.more });
+    } else if (std.mem.eql(u8, method, "RebuildHistory")) {
+        const res = rt.rebuild_history() catch |err| return err_json(rt.gpa, .internal, @errorName(err));
+        return ok_json(rt.gpa, res);
+    } else if (std.mem.eql(u8, method, "ListNodeFiles")) {
+        const req = schema.decode_arena(schema.ListNodeFilesRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
+        const nid = rt.resolve_node_id(a, req.node_id) orelse return err_json(rt.gpa, .not_found, "node not found");
+        const rep = rt.fleet_srv.list_files(a, nid, .{
+            .path = req.path,
+            .max_entries = req.max_entries,
+            .max_depth = req.max_depth,
+            .include_hidden = req.include_hidden,
+        }) catch |err| switch (err) {
+            error.NodeUpgradeRequired => return err_json(rt.gpa, .unavailable, "node does not support list_files; upgrade protectorate-node"),
+            else => return map_fleet_err(rt.gpa, err),
+        };
+        const entries = try a.alloc(schema.NodeFileEntry, rep.entries.len);
+        for (rep.entries, 0..) |e, i| {
+            entries[i] = .{
+                .path = e.path,
+                .kind = e.kind,
+                .size = e.size,
+            };
+        }
+        return ok_json(rt.gpa, schema.NodeFileList{
+            .node_id = nid,
+            .root = rep.root,
+            .entries = entries,
+            .truncated = rep.truncated,
+        });
     } else if (std.mem.eql(u8, method, "GetDoctor")) {
         var rep = try doctor.run_checks(a, rt.io, rt.env.get("HOME"));
         const hs = try a.alloc(schema.DoctorHarness, rep.harnesses.len);
@@ -1657,53 +1731,74 @@ pub fn dispatch(
         return ok_json(rt.gpa, try rt.view_previews(a));
     } else if (std.mem.eql(u8, method, "StartPreview")) {
         var req = schema.decode_arena(schema.StartPreviewRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        const caller_sleeve: ?[]const u8 = if (principal) |p| switch (p) {
+        const caller_owner: ?[]const u8 = if (principal) |p| switch (p) {
             .sleeve => |caller_sid| caller_sid,
-            else => null,
+            .extension => |ext| try std.fmt.allocPrint(a, "ext:{s}", .{ext.name}),
+            .owner, .device, .envoy => null,
         } else null;
-        if (caller_sleeve) |caller_sid| {
-            if (req.argv.len > 0) {
-                return err_json(rt.gpa, .forbidden, "sleeves may only start static --dir previews");
-            }
-            req.sleeve_id = caller_sid;
-            var ws_path: ?[]const u8 = null;
-            rt.state_mu.lockUncancelable(rt.io);
-            if (rt.core_state.sleeves.get(caller_sid)) |csl| {
-                ws_path = a.dupe(u8, csl.path) catch null;
-            }
-            rt.state_mu.unlock(rt.io);
-            const ws = ws_path orelse return err_json(rt.gpa, .not_found, "sleeve workspace not found");
-            const raw_dir = req.dir orelse return err_json(rt.gpa, .invalid, "specify --dir");
-            const joined_dir = if (std.fs.path.isAbsolute(raw_dir)) raw_dir else try std.fs.path.join(a, &.{ ws, raw_dir });
-            const real_ws = std.Io.Dir.cwd().realPathFileAlloc(rt.io, ws, a) catch return err_json(rt.gpa, .not_found, "sleeve workspace not found");
-            const real_dir = std.Io.Dir.cwd().realPathFileAlloc(rt.io, joined_dir, a) catch return err_json(rt.gpa, .not_found, "preview directory not found");
-            if (!path_within(real_dir, real_ws)) {
-                return err_json(rt.gpa, .forbidden, "preview directory must be inside sleeve workspace");
-            }
-            req.dir = real_dir;
-        } else {
-            if (principal != null and principal.? == .envoy and req.argv.len > 0) {
-                const summary = try std.mem.join(a, " ", req.argv);
-                if (rt.gate_d9(a, principal, .start_preview, summary)) |_| {} else |err| {
-                    return map_d9_err(rt.gpa, err);
+        if (principal) |p| switch (p) {
+            .sleeve => |caller_sid| {
+                if (req.argv.len > 0) {
+                    return err_json(rt.gpa, .forbidden, "sleeves may only start static --dir previews");
                 }
-            }
-            if (req.sleeve_id) |sid| {
-                if (rt.resolve_sleeve_id(a, sid)) |resolved| {
-                    req.sleeve_id = resolved;
-                    if (req.dir) |d| {
-                        if (!std.fs.path.isAbsolute(d)) {
-                            rt.state_mu.lockUncancelable(rt.io);
-                            const ws = if (rt.core_state.sleeves.get(resolved)) |sl| (a.dupe(u8, sl.path) catch null) else null;
-                            rt.state_mu.unlock(rt.io);
-                            if (ws) |w| req.dir = try std.fs.path.join(a, &.{ w, d });
+                req.sleeve_id = caller_sid;
+                var ws_path: ?[]const u8 = null;
+                rt.state_mu.lockUncancelable(rt.io);
+                if (rt.core_state.sleeves.get(caller_sid)) |csl| {
+                    ws_path = a.dupe(u8, csl.path) catch null;
+                }
+                rt.state_mu.unlock(rt.io);
+                const ws = ws_path orelse return err_json(rt.gpa, .not_found, "sleeve workspace not found");
+                const raw_dir = req.dir orelse return err_json(rt.gpa, .invalid, "specify --dir");
+                if (raw_dir.len == 0) return err_json(rt.gpa, .invalid, "specify --dir");
+                const joined_dir = if (std.fs.path.isAbsolute(raw_dir)) raw_dir else try std.fs.path.join(a, &.{ ws, raw_dir });
+                const real_ws = std.Io.Dir.cwd().realPathFileAlloc(rt.io, ws, a) catch return err_json(rt.gpa, .not_found, "sleeve workspace not found");
+                const real_dir = std.Io.Dir.cwd().realPathFileAlloc(rt.io, joined_dir, a) catch return err_json(rt.gpa, .not_found, "preview directory not found");
+                if (!path_within(real_dir, real_ws)) {
+                    return err_json(rt.gpa, .forbidden, "preview directory must be inside sleeve workspace");
+                }
+                req.dir = real_dir;
+            },
+            .extension => |ext| {
+                if (req.argv.len > 0) {
+                    return err_json(rt.gpa, .forbidden, "extensions may only start static --dir previews");
+                }
+                req.sleeve_id = caller_owner;
+                const ext_dir = rt.extensions.ext_dir_path(a, ext.name) catch return err_json(rt.gpa, .not_found, "extension directory not found");
+                const raw_dir = req.dir orelse return err_json(rt.gpa, .invalid, "specify --dir");
+                if (raw_dir.len == 0) return err_json(rt.gpa, .invalid, "specify --dir");
+                const joined_dir = if (std.fs.path.isAbsolute(raw_dir)) raw_dir else try std.fs.path.join(a, &.{ ext_dir, raw_dir });
+                const real_ext_dir = std.Io.Dir.cwd().realPathFileAlloc(rt.io, ext_dir, a) catch return err_json(rt.gpa, .not_found, "extension directory not found");
+                const real_dir = std.Io.Dir.cwd().realPathFileAlloc(rt.io, joined_dir, a) catch return err_json(rt.gpa, .not_found, "preview directory not found");
+                if (!path_within(real_dir, real_ext_dir)) {
+                    return err_json(rt.gpa, .forbidden, "preview directory must be inside extension directory");
+                }
+                req.dir = real_dir;
+            },
+            .envoy, .owner, .device => {
+                if (p == .envoy and req.argv.len > 0) {
+                    const summary = try std.mem.join(a, " ", req.argv);
+                    if (rt.gate_d9(a, principal, .start_preview, summary)) |_| {} else |err| {
+                        return map_d9_err(rt.gpa, err);
+                    }
+                }
+                if (req.sleeve_id) |sid| {
+                    if (rt.resolve_sleeve_id(a, sid)) |resolved| {
+                        req.sleeve_id = resolved;
+                        if (req.dir) |d| {
+                            if (!std.fs.path.isAbsolute(d)) {
+                                rt.state_mu.lockUncancelable(rt.io);
+                                const ws = if (rt.core_state.sleeves.get(resolved)) |sl| (a.dupe(u8, sl.path) catch null) else null;
+                                rt.state_mu.unlock(rt.io);
+                                if (ws) |w| req.dir = try std.fs.path.join(a, &.{ w, d });
+                            }
                         }
                     }
                 }
-            }
-        }
-        const res = rt.previews.start_replacing(a, rt.env, req, caller_sleeve) catch |err| return switch (err) {
-            error.OwnershipMismatch => err_json(rt.gpa, .forbidden, "preview owned by another sleeve"),
+            },
+        };
+        const res = rt.previews.start_replacing(a, rt.env, req, caller_owner) catch |err| return switch (err) {
+            error.OwnershipMismatch => err_json(rt.gpa, .forbidden, if (principal != null and principal.? == .extension) "preview owned by another caller" else "preview owned by another sleeve"),
             error.InvalidName => err_json(rt.gpa, .invalid, "invalid preview name"),
             error.InvalidCsp => err_json(rt.gpa, .invalid, "invalid Content-Security-Policy header"),
             error.MissingTarget => err_json(rt.gpa, .invalid, "specify --dir or command argv"),
@@ -1723,20 +1818,21 @@ pub fn dispatch(
         return ok_json(rt.gpa, res.preview);
     } else if (std.mem.eql(u8, method, "RegisterPreview")) {
         var req = schema.decode_arena(schema.RegisterPreviewRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        const caller_sleeve: ?[]const u8 = if (principal) |p| switch (p) {
+        const caller_owner: ?[]const u8 = if (principal) |p| switch (p) {
             .sleeve => |caller_sid| caller_sid,
-            else => null,
+            .extension => |ext| try std.fmt.allocPrint(a, "ext:{s}", .{ext.name}),
+            .owner, .device, .envoy => null,
         } else null;
-        if (caller_sleeve) |caller_sid| {
-            req.sleeve_id = caller_sid;
+        if (caller_owner) |co| {
+            req.sleeve_id = co;
         } else if (req.sleeve_id) |sid| {
             if (rt.resolve_sleeve_id(a, sid)) |resolved| req.sleeve_id = resolved;
         }
         if (req.node_id) |nid| {
             if (rt.resolve_node_id(a, nid)) |resolved| req.node_id = resolved;
         }
-        const res = rt.previews.register_replacing(a, req, caller_sleeve) catch |err| return switch (err) {
-            error.OwnershipMismatch => err_json(rt.gpa, .forbidden, "preview owned by another sleeve"),
+        const res = rt.previews.register_replacing(a, req, caller_owner) catch |err| return switch (err) {
+            error.OwnershipMismatch => err_json(rt.gpa, .forbidden, if (principal != null and principal.? == .extension) "preview owned by another caller" else "preview owned by another sleeve"),
             error.InvalidName => err_json(rt.gpa, .invalid, "invalid preview name"),
             error.InvalidCsp => err_json(rt.gpa, .invalid, "invalid Content-Security-Policy header"),
             error.InvalidUrl => err_json(rt.gpa, .invalid, "url must start with http:// or https://"),
@@ -1751,12 +1847,13 @@ pub fn dispatch(
         return ok_json(rt.gpa, res.preview);
     } else if (std.mem.eql(u8, method, "StopPreview")) {
         const req = schema.decode_arena(schema.PreviewRef, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
-        const caller_sleeve: ?[]const u8 = if (principal) |p| switch (p) {
+        const caller_owner: ?[]const u8 = if (principal) |p| switch (p) {
             .sleeve => |caller_sid| caller_sid,
-            else => null,
+            .extension => |ext| try std.fmt.allocPrint(a, "ext:{s}", .{ext.name}),
+            .owner, .device, .envoy => null,
         } else null;
-        const removed_id = (rt.previews.stop(a, req.id_or_name, caller_sleeve) catch |err| switch (err) {
-            error.OwnershipMismatch => return err_json(rt.gpa, .forbidden, "preview owned by another sleeve"),
+        const removed_id = (rt.previews.stop(a, req.id_or_name, caller_owner) catch |err| switch (err) {
+            error.OwnershipMismatch => return err_json(rt.gpa, .forbidden, if (principal != null and principal.? == .extension) "preview owned by another caller" else "preview owned by another sleeve"),
             else => return err,
         }) orelse return err_json(rt.gpa, .not_found, "preview not found");
         rt.stream_hub.publish_raw(.{ .preview_removed = .{ .seq = 0, .id = removed_id } });
@@ -1785,7 +1882,15 @@ pub fn dispatch(
         const req = schema.decode_arena(schema.InstallExtensionRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         var staged = rt.extensions.stage_and_hash(req.name, req.source_dir) catch |err| return map_ext_err(rt.gpa, err);
         defer rt.extensions.discard_staged(&staged);
-        const summary = try std.fmt.allocPrint(a, "{s}@{s} sha256:{s}", .{ staged.manifest.name, staged.manifest.version, &staged.sha256 });
+        const summary = try format_extension_approval_summary(
+            a,
+            staged.manifest.name,
+            staged.manifest.version,
+            null,
+            staged.manifest.network,
+            staged.manifest.scopes,
+            &staged.sha256,
+        );
         if (rt.gate_d9(a, principal, .install_extension, summary)) |_| {} else |err| {
             return map_d9_err(rt.gpa, err);
         }
@@ -1793,6 +1898,7 @@ pub fn dispatch(
             .envoy => "envoy",
             .owner, .device => "owner",
             .sleeve => "sleeve",
+            .extension => "extension",
         } else "owner";
         var old_preview_to_stop: ?[]const u8 = null;
         var displaced_preview_id: ?[]const u8 = null;
@@ -1877,7 +1983,15 @@ pub fn dispatch(
         const req = schema.decode_arena(schema.ExtensionRef, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const snap = (rt.extensions.get_snapshot(a, req.name) catch |err| return map_ext_err(rt.gpa, err)) orelse
             return err_json(rt.gpa, .not_found, "extension not found");
-        const summary = try std.fmt.allocPrint(a, "{s}@{s} gen:{d} sha256:{s}", .{ snap.name, snap.version, snap.generation, &snap.sha256 });
+        const summary = try format_extension_approval_summary(
+            a,
+            snap.name,
+            snap.version,
+            snap.generation,
+            snap.network,
+            snap.scopes,
+            &snap.sha256,
+        );
         if (rt.gate_d9(a, principal, .remove_extension, summary)) |_| {} else |err| {
             return map_d9_err(rt.gpa, err);
         }
@@ -1904,7 +2018,8 @@ pub fn dispatch(
     } else if (std.mem.eql(u8, method, "RunExtension")) {
         const req = schema.decode_arena(schema.RunExtensionRequest, a, body) catch return err_json(rt.gpa, .invalid, "bad request");
         const caller_is_sleeve = principal != null and principal.? == .sleeve;
-        const res = rt.extensions.run(a, rt.env, req.name, req.input, caller_is_sleeve) catch |err| return map_ext_err(rt.gpa, err);
+        const hub_url = try rt.hub_loopback_url(a);
+        const res = rt.extensions.run(a, rt.env, req.name, req.input, caller_is_sleeve, hub_url, &rt.hub_home) catch |err| return map_ext_err(rt.gpa, err);
         return ok_json(rt.gpa, res);
     } else if (std.mem.eql(u8, method, "ListDevices")) {
         const devs = try rt.hub_home.list_devices(a);
@@ -1943,7 +2058,7 @@ fn find_method_scope(name: []const u8) ?schema.Scope {
 fn map_commit_err(gpa: std.mem.Allocator, err: anyerror) !DispatchResult {
     return switch (err) {
         error.NotFound => err_json(gpa, .not_found, @errorName(err)),
-        error.DuplicateId, error.WorkspaceConflict, error.InvalidState => err_json(gpa, .conflict, @errorName(err)),
+        error.DuplicateId, error.WorkspaceConflict, error.InvalidState, error.Conflict => err_json(gpa, .conflict, @errorName(err)),
         else => err_json(gpa, .invalid, @errorName(err)),
     };
 }
@@ -1956,10 +2071,40 @@ fn map_d9_err(gpa: std.mem.Allocator, err: anyerror) !DispatchResult {
     };
 }
 
+fn format_extension_approval_summary(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    ext_version: []const u8,
+    generation: ?u64,
+    network: bool,
+    scopes: []const []const u8,
+    sha256: *const [64]u8,
+) ![]u8 {
+    const net_str: []const u8 = if (network) "true" else "false";
+    const scopes_str: []const u8 = if (scopes.len > 0)
+        try std.mem.join(arena, ",", scopes)
+    else
+        "none";
+    if (generation) |gen| {
+        return std.fmt.allocPrint(
+            arena,
+            "{s}@{s} gen:{d} net={s} scopes={s} sha256:{s}",
+            .{ name, ext_version, gen, net_str, scopes_str, sha256 },
+        );
+    }
+    return std.fmt.allocPrint(
+        arena,
+        "{s}@{s} net={s} scopes={s} sha256:{s}",
+        .{ name, ext_version, net_str, scopes_str, sha256 },
+    );
+}
+
 fn map_ext_err(gpa: std.mem.Allocator, err: anyerror) !DispatchResult {
     return switch (err) {
         error.InvalidName,
         error.InvalidManifest,
+        error.InvalidScope,
+        error.ScopesRequireNetwork,
         error.ManifestTooLarge,
         error.InvalidFileName,
         error.InvalidDigest,
@@ -1985,12 +2130,36 @@ fn map_ext_err(gpa: std.mem.Allocator, err: anyerror) !DispatchResult {
         error.DigestMismatch => err_json(gpa, .conflict, "extension digest mismatch"),
         error.Conflict => err_json(gpa, .conflict, "extension changed concurrently"),
         error.SandboxUnavailable => err_json(gpa, .unavailable, "sandbox unavailable for extension execution"),
+        error.CallbackUnavailable => err_json(gpa, .unavailable, "hub loopback callback URL unavailable"),
+        error.TooManyConcurrentRuns => err_json(gpa, .unavailable, "too many concurrent extension runs"),
         error.OutputTooLarge => err_json(gpa, .internal, "extension output exceeded limit"),
         error.InvalidOutput => err_json(gpa, .internal, "extension returned invalid output"),
         error.RegistryTooLarge => err_json(gpa, .internal, "extension registry exceeded size limit"),
         error.FenceFailed => err_json(gpa, .internal, "extension process tree failed to terminate"),
         error.GenerationOverflow => err_json(gpa, .internal, "extension generation counter exhausted"),
         error.PipeSetupFailed => err_json(gpa, .internal, "extension pipe setup failed"),
+        else => err_json(gpa, .internal, @errorName(err)),
+    };
+}
+
+fn map_pty_err(gpa: std.mem.Allocator, err: anyerror) !DispatchResult {
+    return switch (err) {
+        error.PtyUnsupported => err_json(gpa, .unavailable, "PTY takeover is not supported on this platform"),
+        error.TooManyTerminals => err_json(gpa, .unavailable, "too many active terminal sessions"),
+        error.ShuttingDown => err_json(gpa, .unavailable, "hub is shutting down"),
+        error.NotFound => err_json(gpa, .not_found, "terminal or sleeve not found"),
+        error.InvalidState => err_json(gpa, .conflict, "sleeve is removed"),
+        error.TerminalExited => err_json(gpa, .conflict, "terminal process has exited"),
+        error.Conflict => err_json(gpa, .conflict, "terminal operation already in progress"),
+        error.DriverStopTimeout => err_json(gpa, .conflict, "timed out waiting for managed driver to stop"),
+        error.PtySpawnFailed => err_json(gpa, .internal, "failed to launch terminal process"),
+        error.InvalidData,
+        error.WriteTooLarge,
+        error.InvalidSleeveId,
+        error.EmptyArgv,
+        error.InvalidGuardExe,
+        => err_json(gpa, .invalid, @errorName(err)),
+        error.WriteTimeout => err_json(gpa, .timeout, "terminal write timed out"),
         else => err_json(gpa, .internal, @errorName(err)),
     };
 }

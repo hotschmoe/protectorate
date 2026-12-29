@@ -60,7 +60,10 @@ sleeve spawn <name> (--path DIR | --new-path DIR | --parent SLEEVE [--readonly |
       [--message TEXT | --message-file FILE] [--until-done N] [--pi-tools SPEC]... [--pi-skill PATH]...
 sleeve send <sleeve> <text...> [--steer | --supersede] [--until-done N] [--message-file FILE]
 sleeve interrupt <sleeve> [--withdraw]
-sleeve stop|rm|takeover|attach <sleeve>
+sleeve stop|rm <sleeve>
+sleeve takeover <sleeve> [--shell] [--cols N] [--rows N]
+sleeve takeover-close <sleeve> [--resume]
+sleeve attach <sleeve> [--shell]
 sleeve start <sleeve> [--harness H] [--provider P] [--model M] [--effort E] [--until-done N] [--pi-tools SPEC]... [--pi-skill PATH]...
 sleeve resleeve <sleeve> --harness H [--provider P] [--model M] [--effort E]
 sleeve transcript <sleeve> [--from SEQ] [--limit N]
@@ -99,19 +102,24 @@ A sleeve is named by its id or its name.
 - **inbox-mode** sets a sleeve's inter-sleeve delivery policy (`open` or `replies`). Sleeves default
   to `open`, which accepts unsolicited mail and records a 1-shot reply grant back to the sender.
   In `replies` mode, mail is accepted only when a 1-shot reply grant from that sender exists,
-  consuming the grant and issuing a reciprocal grant.
+  consuming the grant and issuing a reciprocal grant. Both explicit modes and active FIFO 1-shot
+  grants persist across restarts in `<home>/inbox-policy.json` (version 2 schema).
 - **interrupt** stops the current turn; `--withdraw` also removes queued owner prompts (leaving
   mail and agent mail in original order) and returns the withdrawn messages (`{"withdrawn":[...]}`).
   **stop** ends the incarnation; **rm** removes the sleeve (and, for a worktree sleeve, its worktree).
 - **--pi-tools / --pi-skill** (repeatable on `spawn` and `start`) append allowlisted `--tools <spec>`
   and `--skill <path>` pairs for Pi sleeves. Other flags (such as `--session`, `--mode`, `--eval`)
-  and NUL/CR/LF values are rejected by `drivers/pi.zig` `validate_extra_args`.
+  and NUL/CR/LF values are rejected by `drivers/pi.zig` `validate_extra_args`. Configured extra args
+  persist across hub restarts in `<home>/sleeve-meta.json`.
 - **start** starts a stopped or parked sleeve, optionally on another harness. **resleeve** moves a
   sleeve to another harness and writes a handoff brief to `<home>/briefs/<sleeve>.md`.
-- **takeover** stops the managed incarnation and writes the same handoff brief, so the owner can
-  work in the harness's own terminal UI. **attach** does the takeover and then runs that harness's
-  own CLI with its resume flag in the sleeve's directory, in your terminal. There is no hub-owned
-  terminal and no hand back yet (REVISIT).
+- **takeover** stops the managed incarnation, writes the handoff brief, and opens a hub-owned PTY
+  session backed by a monotonic `ByteRing` (with offset replay, `ReadTerminal`, `WriteTerminal`, and
+  `ResizeTerminal`). Pass `--shell` to launch a shell instead of the harness CLI, and `--cols`/`--rows`
+  to set initial dimensions. **attach** opens or attaches to the hub-owned PTY, switches POSIX TTY
+  stdin into raw mode (restoring it on exit), and streams output/input until `Ctrl-]` (`0x1d`)
+  detaches or the PTY exits. **takeover-close** closes the hub PTY session (`--resume` restarts the
+  sleeve in headless mode).
 - **transcript** prints the chat: messages, tool calls and results, approvals, turns.
 - **wait** blocks until the sleeves reach a state (default `done`, which is the same as `idle`: the
   incarnation is idle with nothing queued, or the sleeve is stopped). `--any` returns when one
@@ -161,6 +169,7 @@ node add <NAME:NODE_KEY>
 node approve <auth_id> [--name NAME] [--fingerprint FP]
 node rename <node> <new-name>
 node rm <node>
+node files <node> [path] [--max N] [--depth D] [--hidden]
 node push <node> <local_path> <remote_path> [--executable]
 node update [<node>... | --all] [--version TAG] [--channel stable|dev] [--no-wait] [--cancel ROLLOUT_ID]
 ```
@@ -178,6 +187,10 @@ A node is named by its id or its name. The install steps (`join-token`, `add`, `
 - **rm** disconnects the node and marks it removed, so its key is no longer accepted. To bring the
   machine back, it runs `join` again and the owner adds and approves it again. `--force` is accepted
   and ignored. Run `protectorate-node uninstall` on a live machine first.
+- **files** lists files and directories on the node under `[path]` (default `.`), honoring
+  `.gitignore`, sorted lexicographically, and skipping hidden entries unless `--hidden` is set.
+  `--max` caps returned entries (default 500, printing `(truncated)` when hit) and `--depth` limits
+  recursion (default 8).
 - **push** transfers a local file to the node at `<remote_path>` (an absolute path without `..` or
   `.ptpart`) and returns its byte size and SHA-256. `--executable` sets the executable bit.
 - **update** asks each approved node (or the named ones) to move to the hub's own version, or to
@@ -243,14 +256,18 @@ history search <query...> [--mode all|any|phrase] [--sleeve S]... [--harness H]
       [--session ID] [--role user|assistant|tool-call|tool-error|compaction]...
       [--since 7d|MS] [--until 7d|MS] [--limit N]
 history read --doc ID | history read <session> [--from TURN] [--to TURN] [--after DOC]
+history rebuild
 ```
 
 A keyword index (BM25) over the native session logs on the hub machine (`~/.claude/projects`,
-`~/.codex/sessions`, `~/.pi/agent/sessions`, `~/.grok`) and the hub's own transcripts. It is derived
-and rebuilt from those logs; `<home>/history/` can be deleted. `--since` and `--until` take `7d`,
-`3h`, `30m`, `90s` or epoch milliseconds. `history read` returns at most 50 documents; `--after` is
-the last document id of the previous page. Any caller with a token can search and read every
-sleeve's history and transcript (REVISIT, "History and transcripts ignore the caller's reach").
+`~/.codex/sessions`, `~/.pi/agent/sessions`, `~/.grok`) and the hub's own transcripts, using fast
+positional postings and CJK bigram tokenization. It is derived and rebuilt from those logs;
+`history rebuild` compacts and rebuilds all segments on demand (printing `removed_segments`,
+`new_segments`, `indexed_docs`, and `bytes_freed`), and `<home>/history/` can be deleted. `--since`
+and `--until` take `7d`, `3h`, `30m`, `90s` or epoch milliseconds. `history read` returns at most 50
+documents; `--after` is the last document id of the previous page. Any caller with a token can search
+and read every sleeve's history and transcript (REVISIT, "History and transcripts ignore the
+caller's reach").
 
 ## Events
 
@@ -298,14 +315,24 @@ Dynamic extensions live under `<home>/extensions/<name>/` and are described by a
 - `timeout_ms` (optional, default `15000`): `100..60000`
 - `memory_max_bytes` (optional, default `256 MiB`): `16 MiB..1 GiB`
 - `allow_sleeves` (optional, default `false`)
+- `network` (optional, default `false`): when `false`, bubblewrap runs with `--unshare-net` to block
+  outbound network access; required to be `true` when `scopes` is non-empty.
+- `scopes` (optional, default `[]`): allowlisted capability subset (up to 8 unique entries from
+  `read_sleeves`, `read_nodes`, `read_history`, `read_previews`, `read_quotas`, `read_events`,
+  `read_extensions`, `send_mail`, `manage_previews`). Owner/Envoy-only methods remain default-denied
+  regardless of scopes.
 - `ui_dir` (optional): clean relative path to static UI assets; unless `--no-ui` is given, install
   auto-starts a managed `--app` preview named `ext-<name>` (and `ext rm` stops it).
 
 Install and remove are `envoy_only` (owner/Envoy scope; D9 owner-approved in vendor-agent turns).
 On install, the hub records a deterministic length-prefixed SHA-256 digest across all extension
 files; before every `ext run`, the hub re-verifies the digest and returns HTTP 409 Conflict if any
-file was modified. Extension runs execute in the sandbox without `PROTECTORATE_TOKEN` and with
-credential paths (including `<home>/auth.json`) masked when bubblewrap is active.
+file was modified. Credential paths (including `<home>/auth.json`) are masked when bubblewrap is
+active. Pure extensions (`scopes: []`) run without `PROTECTORATE_TOKEN` and with `--unshare-net`
+when `network` is `false`. Scoped extensions receive `PROTECTORATE_HUB` and a short-lived ephemeral
+per-run `PROTECTORATE_TOKEN` restricted strictly to the declared scopes and revoked immediately when
+the extension process exits. `ext list` and `ext info` output display `gen`, `net`
+(`network`/`unshare-net`), and `scopes`.
 
 ## Doctor
 
@@ -469,6 +496,8 @@ mode on it, so make it private (`chmod 700`).
 | `journal/` | the journal: every state change, in 64 MiB segments, under an exclusive file lock | yes |
 | `transcripts/` | each sleeve's chat transcript, one `.jsonl` per sleeve | yes |
 | `briefs/` | handoff briefs, `<sleeve>.md` | yes |
+| `inbox-policy.json` | inter-sleeve inbox modes and active FIFO 1-shot reply grants (v2 schema) | yes |
+| `sleeve-meta.json` | per-sleeve persistent metadata including `--pi-tools` / `--pi-skill` `extra_args` | yes |
 | `artifacts/` | node job logs and fetched artifacts | yes, if you need old job output |
 | `worktrees/` | child sleeves' git worktrees | yes: uncommitted work lives only here |
 | `envoy/` | Envoy's working directory and its `CLAUDE.md` and `AGENTS.md` | yes, if Envoy keeps files there |

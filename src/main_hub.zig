@@ -5,6 +5,7 @@ const commands = @import("cli/commands.zig");
 const hub_home = @import("hub/home.zig");
 const hub_rt = @import("hub/runtime.zig");
 const hub_http = @import("hub/http_server.zig");
+const hub_pty = @import("hub/pty.zig");
 const child_process = @import("child_process.zig");
 
 var sig_stop: std.atomic.Value(bool) = .init(false);
@@ -40,6 +41,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (raw_args.len >= 2 and std.mem.eql(u8, raw_args[1], "__sleeve_cgroup")) {
         return try s_exec.run_sleeve_cgroup(init, raw_args[2..]);
+    }
+    if (raw_args.len >= 2 and std.mem.eql(u8, raw_args[1], "__pty_exec")) {
+        return try hub_pty.run_pty_exec(init, raw_args[2..]);
     }
 
     switch (try commands.dispatch_cli(init, arena)) {

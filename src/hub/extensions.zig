@@ -7,6 +7,9 @@ const ext_manifest = @import("../core/extension_manifest.zig");
 const schema = @import("../api/schema.zig");
 const s_spec = @import("../sandbox/spec.zig");
 const s_exec = @import("../sandbox/exec.zig");
+const home = @import("home.zig");
+
+pub const max_concurrent_runs: usize = 8;
 
 const max_tree_depth: u8 = 32;
 const max_ext_entries: usize = 1024;
@@ -30,6 +33,8 @@ const RegistryEntry = struct {
     timeout_ms: u64,
     memory_max_bytes: u64,
     allow_sleeves: bool = false,
+    network: bool = false,
+    scopes: []const []const u8 = &.{},
     ui_dir: ?[]const u8 = null,
     preview_name: ?[]const u8 = null,
     installed_at_ms: i64 = 0,
@@ -45,6 +50,8 @@ const StoredEntry = struct {
     timeout_ms: u64,
     memory_max_bytes: u64,
     allow_sleeves: bool,
+    network: bool,
+    scopes: [][]u8,
     ui_dir: ?[]u8,
     preview_name: ?[]u8,
     installed_at_ms: i64,
@@ -63,6 +70,8 @@ const StoredEntry = struct {
         errdefer gpa.free(ver_dup);
         const desc_dup = try gpa.dupe(u8, staged.manifest.description);
         errdefer gpa.free(desc_dup);
+        const scopes_dup = try clone_scopes_gpa(gpa, staged.manifest.scopes);
+        errdefer free_scopes_gpa(gpa, scopes_dup);
         const ui_dup = if (staged.manifest.ui_dir) |u| try gpa.dupe(u8, u) else null;
         errdefer if (ui_dup) |u| gpa.free(u);
         const prev_dup = if (preview_name) |p| try gpa.dupe(u8, p) else null;
@@ -78,6 +87,8 @@ const StoredEntry = struct {
             .timeout_ms = staged.manifest.timeout_ms,
             .memory_max_bytes = staged.manifest.memory_max_bytes,
             .allow_sleeves = staged.manifest.allow_sleeves,
+            .network = staged.manifest.network,
+            .scopes = scopes_dup,
             .ui_dir = ui_dup,
             .preview_name = prev_dup,
             .installed_at_ms = installed_at_ms,
@@ -88,6 +99,7 @@ const StoredEntry = struct {
     fn from_registry(gpa: std.mem.Allocator, item: RegistryEntry) !StoredEntry {
         if (!ext_manifest.is_valid_name(item.name)) return error.InvalidName;
         if (!is_hex_sha256(item.sha256)) return error.InvalidDigest;
+        try ext_manifest.validate_scopes(item.scopes, item.network);
         if (item.ui_dir) |u| {
             if (!ext_manifest.is_clean_rel_path(u)) return error.InvalidManifest;
         }
@@ -100,6 +112,8 @@ const StoredEntry = struct {
         errdefer gpa.free(ver_dup);
         const desc_dup = try gpa.dupe(u8, item.description);
         errdefer gpa.free(desc_dup);
+        const scopes_dup = try clone_scopes_gpa(gpa, item.scopes);
+        errdefer free_scopes_gpa(gpa, scopes_dup);
         const ui_dup = if (item.ui_dir) |u| try gpa.dupe(u8, u) else null;
         errdefer if (ui_dup) |u| gpa.free(u);
         const prev_dup = if (item.preview_name) |p| try gpa.dupe(u8, p) else null;
@@ -116,6 +130,8 @@ const StoredEntry = struct {
             .timeout_ms = item.timeout_ms,
             .memory_max_bytes = item.memory_max_bytes,
             .allow_sleeves = item.allow_sleeves,
+            .network = item.network,
+            .scopes = scopes_dup,
             .ui_dir = ui_dup,
             .preview_name = prev_dup,
             .installed_at_ms = item.installed_at_ms,
@@ -127,6 +143,7 @@ const StoredEntry = struct {
         gpa.free(self.name);
         gpa.free(self.version);
         gpa.free(self.description);
+        free_scopes_gpa(gpa, self.scopes);
         if (self.ui_dir) |u| gpa.free(u);
         if (self.preview_name) |p| gpa.free(p);
         gpa.free(self.installed_by);
@@ -141,6 +158,9 @@ const StoredEntry = struct {
             .timeout_ms = self.timeout_ms,
             .memory_max_bytes = self.memory_max_bytes,
             .allow_sleeves = self.allow_sleeves,
+            .network = self.network,
+            .scopes = try clone_scopes_arena(arena, self.scopes),
+            .generation = self.generation,
             .ui_dir = if (self.ui_dir) |u| try arena.dupe(u8, u) else null,
             .preview_name = if (self.preview_name) |p| try arena.dupe(u8, p) else null,
             .installed_at_ms = .{ .ms = self.installed_at_ms },
@@ -178,6 +198,8 @@ pub const ExtSnapshot = struct {
     version: []u8,
     sha256: [64]u8,
     generation: u64,
+    network: bool = false,
+    scopes: []const []const u8 = &.{},
     preview_name: ?[]u8,
 };
 
@@ -211,6 +233,7 @@ pub const ExtensionManager = struct {
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     total_active_ops: usize = 0,
+    total_active_runs: usize = 0,
     next_generation: u64 = 1,
     ext_sync: std.StringHashMapUnmanaged(ExtSync) = .empty,
     entries: std.ArrayList(StoredEntry) = .empty,
@@ -262,6 +285,7 @@ pub const ExtensionManager = struct {
     pub fn deinit(self: *ExtensionManager) void {
         self.mu.lockUncancelable(self.io);
         while (self.total_active_ops > 0) self.cond.waitUncancelable(self.io, &self.mu);
+        tiger.assert(self.total_active_runs == 0);
         for (self.entries.items) |*e| e.free(self.gpa);
         self.entries.deinit(self.gpa);
         var it = self.ext_sync.keyIterator();
@@ -318,6 +342,8 @@ pub const ExtensionManager = struct {
                     .version = try arena.dupe(u8, e.version),
                     .sha256 = e.sha256,
                     .generation = e.generation,
+                    .network = e.network,
+                    .scopes = try clone_scopes_arena(arena, e.scopes),
                     .preview_name = if (e.preview_name) |p| try arena.dupe(u8, p) else null,
                 };
             }
@@ -657,6 +683,8 @@ pub const ExtensionManager = struct {
         name: []const u8,
         input_opt: ?schema.JsonValue,
         caller_is_sleeve: bool,
+        hub_url: ?[]const u8,
+        hub_home: ?*home.HubHome,
     ) !schema.RunExtensionResult {
         if (!ext_manifest.is_valid_name(name)) return error.InvalidName;
 
@@ -742,6 +770,29 @@ pub const ExtensionManager = struct {
             try env_set.append(arena, ev);
         }
 
+        // Only mint and inject callback credentials when scopes are explicitly declared.
+        var minted_tok: ?[]const u8 = null;
+        defer if (minted_tok) |tok| {
+            if (hub_home) |hh| hh.revoke_extension_token(tok);
+        };
+        if (manifest.scopes.len > 0) {
+            const hh = hub_home orelse return error.CallbackUnavailable;
+            const url = hub_url orelse return error.CallbackUnavailable;
+            if (url.len == 0) return error.CallbackUnavailable;
+            tiger.assert(manifest.network);
+            const tok = try hh.mint_extension_token(arena, manifest.name, manifest.scopes);
+            minted_tok = tok;
+            const cb_vars = [_]s_spec.EnvVar{
+                .{ .key = "PROTECTORATE_TOKEN", .value = tok },
+                .{ .key = "PROTECTORATE_HUB", .value = url },
+                .{ .key = "PROTECTORATE_URL", .value = url },
+            };
+            for (cb_vars) |ev| {
+                try clean_env.put(ev.key, ev.value);
+                try env_set.append(arena, ev);
+            }
+        }
+
         var spawn_argv: []const []const u8 = inner_argv;
         if (comptime builtin.os.tag == .linux) {
             if (!self.no_sandbox) {
@@ -765,6 +816,7 @@ pub const ExtensionManager = struct {
                 const spec: s_spec.SandboxSpec = .{
                     .workspace = real_ext_dir,
                     .readonly = true,
+                    .unshare_net = !manifest.network,
                     .masks = masks.items,
                     .env_set = env_set.items,
                     .memory_max_bytes = manifest.memory_max_bytes,
@@ -825,6 +877,8 @@ pub const ExtensionManager = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        if (self.total_active_runs >= max_concurrent_runs) return error.TooManyConcurrentRuns;
+
         while (true) {
             if (self.ext_sync.get(name)) |st| {
                 if (st.writer_active or st.pending_writers > 0) {
@@ -834,6 +888,8 @@ pub const ExtensionManager = struct {
             }
             break;
         }
+
+        if (self.total_active_runs >= max_concurrent_runs) return error.TooManyConcurrentRuns;
 
         var found: ?*const StoredEntry = null;
         for (self.entries.items) |*e| {
@@ -847,6 +903,7 @@ pub const ExtensionManager = struct {
 
         const st = try self.get_or_create_sync_locked(name);
         st.active_runs += 1;
+        self.total_active_runs += 1;
         self.total_active_ops += 1;
         return .{ .sha256 = entry.sha256, .generation = entry.generation };
     }
@@ -856,8 +913,10 @@ pub const ExtensionManager = struct {
         defer self.mu.unlock(self.io);
         const st = self.ext_sync.getPtr(name) orelse unreachable;
         tiger.assert(st.active_runs > 0);
+        tiger.assert(self.total_active_runs > 0);
         tiger.assert(self.total_active_ops > 0);
         st.active_runs -= 1;
+        self.total_active_runs -= 1;
         self.total_active_ops -= 1;
         self.gc_sync_locked(name);
         self.cond.broadcast(self.io);
@@ -968,6 +1027,8 @@ pub const ExtensionManager = struct {
                 .timeout_ms = e.timeout_ms,
                 .memory_max_bytes = e.memory_max_bytes,
                 .allow_sleeves = e.allow_sleeves,
+                .network = e.network,
+                .scopes = try clone_scopes_arena(a, e.scopes),
                 .ui_dir = e.ui_dir,
                 .preview_name = e.preview_name,
                 .installed_at_ms = e.installed_at_ms,
@@ -1901,6 +1962,35 @@ fn hex8(bytes: [8]u8) [16]u8 {
     for (bytes, 0..) |b, i| {
         out[i * 2] = chars[b >> 4];
         out[i * 2 + 1] = chars[b & 0x0f];
+    }
+    return out;
+}
+
+fn clone_scopes_gpa(gpa: std.mem.Allocator, scopes: []const []const u8) error{OutOfMemory}![][]u8 {
+    if (scopes.len == 0) return &.{};
+    const out = try gpa.alloc([]u8, scopes.len);
+    var init_n: usize = 0;
+    errdefer {
+        for (out[0..init_n]) |s| gpa.free(s);
+        gpa.free(out);
+    }
+    for (scopes, 0..) |s, i| {
+        out[i] = try gpa.dupe(u8, s);
+        init_n += 1;
+    }
+    return out;
+}
+
+fn free_scopes_gpa(gpa: std.mem.Allocator, scopes: [][]u8) void {
+    for (scopes) |s| gpa.free(s);
+    if (scopes.len > 0) gpa.free(scopes);
+}
+
+fn clone_scopes_arena(arena: std.mem.Allocator, scopes: []const []u8) error{OutOfMemory}![]const []const u8 {
+    if (scopes.len == 0) return &.{};
+    const out = try arena.alloc([]const u8, scopes.len);
+    for (scopes, 0..) |s, i| {
+        out[i] = try arena.dupe(u8, s);
     }
     return out;
 }

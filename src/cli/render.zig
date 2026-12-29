@@ -855,15 +855,20 @@ pub fn print_extension_list(arena: std.mem.Allocator, io: std.Io, body: []const 
         try print_out(io, "no extensions\n", .{});
         return;
     }
-    try print_out(io, "{s:<16} {s:<10} {s:<8} {s:<7} {s:<14} {s:<64} {s}\n", .{
-        "NAME", "VERSION", "TIMEOUT", "MEM", "UI", "SHA256", "DESCRIPTION",
+    try print_out(io, "{s:<16} {s:<10} {s:<4} {s:<12} {s:<18} {s:<8} {s:<7} {s:<14} {s:<64} {s}\n", .{
+        "NAME", "VERSION", "GEN", "NET", "SCOPES", "TIMEOUT", "MEM", "UI", "SHA256", "DESCRIPTION",
     });
     for (el.extensions) |e| {
         const mem_mib = e.memory_max_bytes / (1024 * 1024);
+        const net_s: []const u8 = if (e.network) "net=on" else "net=off";
+        const scopes_s: []const u8 = if (e.scopes.len == 0) "-" else try std.mem.join(arena, ",", e.scopes);
         const ui_s: []const u8 = e.preview_name orelse (e.ui_dir orelse "-");
-        try print_out(io, "{s:<16} {s:<10} {d:<6}ms {d:<4}MiB {s:<14} {s:<64} {s}\n", .{
+        try print_out(io, "{s:<16} {s:<10} {d:<4} {s:<12} {s:<18} {d:<6}ms {d:<4}MiB {s:<14} {s:<64} {s}\n", .{
             e.name,
             e.version,
+            e.generation,
+            net_s,
+            scopes_s,
             e.timeout_ms,
             mem_mib,
             ui_s,
@@ -875,9 +880,14 @@ pub fn print_extension_list(arena: std.mem.Allocator, io: std.Io, body: []const 
 
 pub fn print_extension_info(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
     const e = try schema.decode_arena(schema.ExtensionInfo, arena, body);
-    try print_out(io, "name={s}  version={s}  sha256={s}  timeout_ms={d}  memory_max_bytes={d}  allow_sleeves={}", .{
+    const net_s: []const u8 = if (e.network) "net=on" else "net=off";
+    const scopes_s: []const u8 = if (e.scopes.len == 0) "-" else try std.mem.join(arena, ",", e.scopes);
+    try print_out(io, "name={s}  version={s}  gen={d}  {s}  scopes={s}  sha256={s}  timeout_ms={d}  memory_max_bytes={d}  allow_sleeves={}", .{
         e.name,
         e.version,
+        e.generation,
+        net_s,
+        scopes_s,
         e.sha256,
         e.timeout_ms,
         e.memory_max_bytes,
@@ -887,6 +897,48 @@ pub fn print_extension_info(arena: std.mem.Allocator, io: std.Io, body: []const 
     if (e.preview_name) |pn| try print_out(io, "  preview={s}", .{pn});
     try print_out(io, "\n", .{});
     if (e.description.len > 0) try print_out(io, "  {s}\n", .{e.description});
+}
+
+pub fn print_history_rebuild(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const hr = try schema.decode_arena(schema.RebuildHistoryResult, arena, body);
+    try print_out(io, "removed_segments={d}  new_segments={d}  indexed_docs={d}  bytes_freed={d}\n", .{
+        hr.removed_segments,
+        hr.new_segments,
+        hr.indexed_docs,
+        hr.bytes_freed,
+    });
+}
+
+pub fn print_node_files(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const nfl = try schema.decode_arena(schema.NodeFileList, arena, body);
+    if (nfl.entries.len == 0) {
+        try print_out(io, "no files\n", .{});
+        if (nfl.truncated) try print_out(io, "(truncated)\n", .{});
+        return;
+    }
+    try print_out(io, "{s:<6} {s:>10} {s}\n", .{ "KIND", "SIZE", "PATH" });
+    for (nfl.entries) |e| {
+        try print_out(io, "{s:<6} {d:>10} {s}\n", .{ e.kind, e.size, e.path });
+    }
+    if (nfl.truncated) {
+        try print_out(io, "(truncated)\n", .{});
+    }
+}
+
+pub fn print_terminal_status(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {
+    const ts = try schema.decode_arena(schema.TerminalStatus, arena, body);
+    try print_out(io, "sleeve={s}  active={}  size={d}x{d}  head={d}  tail={d}  exited={}  exit_code={?d}", .{
+        ts.sleeve_id,
+        ts.active,
+        ts.cols,
+        ts.rows,
+        ts.head_offset,
+        ts.tail_offset,
+        ts.exited,
+        ts.exit_code,
+    });
+    if (ts.command.len > 0) try print_out(io, "  command={s}", .{ts.command});
+    try print_out(io, "\n", .{});
 }
 
 pub fn print_extension_run(arena: std.mem.Allocator, io: std.Io, body: []const u8) !void {

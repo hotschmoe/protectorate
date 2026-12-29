@@ -192,8 +192,9 @@ async function main() {
     process.exit(2);
   }
 
-  const baseTmp = process.env.TMPDIR || tmpdir();
-  const profileDir = mkdtempSync(join(baseTmp, 'pt-browse-'));
+  const rawTmp = process.env.TMPDIR || tmpdir();
+  const baseTmp = rawTmp.length > 48 && existsSync('/tmp') ? '/tmp' : rawTmp;
+  const profileDir = mkdtempSync(join(baseTmp, 'ptb-'));
   const chromeBin = findChrome();
 
   const chrome = spawn(chromeBin, [

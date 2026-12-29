@@ -482,6 +482,22 @@ fn apply_event(
                 .effort = if (effort) |value| if (value.len == 0) null else try st.dupe_str(value) else null,
                 .cause = e.cause,
             };
+            if (e.by == .owner) {
+                var new_targets: [model.max_targets]model.Harness = undefined;
+                new_targets[0] = e.harness;
+                var new_len: u8 = 1;
+                for (sl.targets[0..sl.target_len]) |t| {
+                    if (t == e.harness) continue;
+                    if (new_len >= model.max_targets) break;
+                    new_targets[new_len] = t;
+                    new_len += 1;
+                }
+                sl.targets = new_targets;
+                sl.target_len = new_len;
+                sl.preferred_model = if (launch.model_name.len > 0) try st.dupe_str(launch.model_name) else null;
+                sl.preferred_provider = if (launch.provider.len > 0) try st.dupe_str(launch.provider) else null;
+                sl.preferred_effort = if (launch.effort) |ef| (if (ef.len > 0) try st.dupe_str(ef) else null) else null;
+            }
             if (sl.inc) |*inc| {
                 inc.next_launch = launch;
                 inc.stop_requested_ms = now;

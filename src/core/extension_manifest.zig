@@ -15,6 +15,19 @@ pub const default_memory_bytes: u64 = 256 << 20;
 pub const max_memory_bytes: u64 = 1 << 30;
 pub const max_ext_files: usize = 512;
 pub const max_ext_total_bytes: u64 = 64 << 20;
+pub const max_scopes: usize = 8;
+
+pub const allowed_scopes = [_][]const u8{
+    "read_sleeves",
+    "read_nodes",
+    "read_history",
+    "read_previews",
+    "read_quotas",
+    "read_events",
+    "read_extensions",
+    "send_mail",
+    "manage_previews",
+};
 
 pub const Manifest = struct {
     name: []const u8,
@@ -24,8 +37,68 @@ pub const Manifest = struct {
     timeout_ms: u64 = default_timeout_ms,
     memory_max_bytes: u64 = default_memory_bytes,
     allow_sleeves: bool = false,
+    network: bool = false,
+    scopes: []const []const u8 = &.{},
     ui_dir: ?[]const u8 = null,
 };
+
+pub fn is_allowed_scope(scope: []const u8) bool {
+    for (allowed_scopes) |s| {
+        if (std.mem.eql(u8, s, scope)) return true;
+    }
+    return false;
+}
+
+pub fn validate_scopes(scopes: []const []const u8, network: bool) error{ InvalidScope, ScopesRequireNetwork }!void {
+    if (scopes.len > max_scopes) return error.InvalidScope;
+    for (scopes, 0..) |s, i| {
+        if (!is_allowed_scope(s)) return error.InvalidScope;
+        for (scopes[0..i]) |prev| {
+            if (std.mem.eql(u8, prev, s)) return error.InvalidScope;
+        }
+    }
+    // Fail-closed: callback scopes require explicit network access for loopback hub calls.
+    if (scopes.len > 0 and !network) return error.ScopesRequireNetwork;
+}
+
+pub fn scope_allows_method(scopes: []const []const u8, method: []const u8) bool {
+    for (scopes) |s| {
+        if (std.mem.eql(u8, s, "read_sleeves")) {
+            if (std.mem.eql(u8, method, "ListSleeves") or
+                std.mem.eql(u8, method, "GetInbox") or
+                std.mem.eql(u8, method, "GetTranscript") or
+                std.mem.eql(u8, method, "GetSleeveDiff")) return true;
+        } else if (std.mem.eql(u8, s, "read_nodes")) {
+            if (std.mem.eql(u8, method, "ListNodes") or
+                std.mem.eql(u8, method, "GetNode") or
+                std.mem.eql(u8, method, "ListNodeFiles") or
+                std.mem.eql(u8, method, "ListJobs") or
+                std.mem.eql(u8, method, "GetJob") or
+                std.mem.eql(u8, method, "GetJobLog")) return true;
+        } else if (std.mem.eql(u8, s, "read_history")) {
+            if (std.mem.eql(u8, method, "SearchHistory") or
+                std.mem.eql(u8, method, "ReadHistory")) return true;
+        } else if (std.mem.eql(u8, s, "read_previews")) {
+            if (std.mem.eql(u8, method, "ListPreviews") or
+                std.mem.eql(u8, method, "CheckPreviews")) return true;
+        } else if (std.mem.eql(u8, s, "read_quotas")) {
+            if (std.mem.eql(u8, method, "ListQuotas") or
+                std.mem.eql(u8, method, "GetHubInfo") or
+                std.mem.eql(u8, method, "GetDoctor")) return true;
+        } else if (std.mem.eql(u8, s, "read_events")) {
+            if (std.mem.eql(u8, method, "ListEvents")) return true;
+        } else if (std.mem.eql(u8, s, "read_extensions")) {
+            if (std.mem.eql(u8, method, "ListExtensions")) return true;
+        } else if (std.mem.eql(u8, s, "send_mail")) {
+            if (std.mem.eql(u8, method, "SendMessage")) return true;
+        } else if (std.mem.eql(u8, s, "manage_previews")) {
+            if (std.mem.eql(u8, method, "StartPreview") or
+                std.mem.eql(u8, method, "RegisterPreview") or
+                std.mem.eql(u8, method, "StopPreview")) return true;
+        }
+    }
+    return false;
+}
 
 pub fn is_valid_name(s: []const u8) bool {
     if (s.len == 0 or s.len > max_name_len) return false;
@@ -87,6 +160,7 @@ pub fn parse_and_validate(arena: std.mem.Allocator, raw: []const u8) !Manifest {
     if (m.memory_max_bytes < min_memory_bytes or m.memory_max_bytes > max_memory_bytes) {
         return error.InvalidManifest;
     }
+    try validate_scopes(m.scopes, m.network);
     if (m.ui_dir) |ud| {
         if (!is_clean_rel_path(ud)) return error.InvalidManifest;
     }

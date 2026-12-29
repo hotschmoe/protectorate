@@ -19,6 +19,7 @@ const upd_ver = @import("../update/version.zig");
 const qr = @import("../qr.zig");
 const schema = @import("../api/schema.zig");
 const admission = @import("../core/admission.zig");
+const ext_manifest = @import("../core/extension_manifest.zig");
 const inbox_policy = @import("../core/inbox_policy.zig");
 const byte_ring = @import("../net/byte_ring.zig");
 const q_select = @import("../quota/select.zig");
@@ -2695,8 +2696,8 @@ fn run_inbox_policy_oracle(gpa: std.mem.Allocator, seed: u64) !void {
         }
     }.find;
 
-    for (0..320) |_| {
-        const op = rng.uintLessThan(u8, 10);
+    for (0..400) |_| {
+        const op = rng.uintLessThan(u8, 11);
         switch (op) {
             0, 1 => {
                 const idx = rng.uintLessThan(usize, names.len);
@@ -2782,6 +2783,50 @@ fn run_inbox_policy_oracle(gpa: std.mem.Allocator, seed: u64) !void {
                 for (names, ref_modes) |nm, rm| {
                     tiger.assert(pol_copy.get_mode(nm) == rm);
                 }
+                tiger.assert(pol_copy.grants.items.len == ref_grants.items.len);
+                for (pol_copy.grants.items, ref_grants.items) |gg, rg| {
+                    tiger.assert(std.mem.eql(u8, gg.from, rg.from));
+                    tiger.assert(std.mem.eql(u8, gg.to, rg.to));
+                }
+            },
+            10 => {
+                // Inject malformed / unsupported version payloads and verify rejection without mutating live state.
+                var bad_arena = std.heap.ArenaAllocator.init(gpa);
+                defer bad_arena.deinit();
+                const ba = bad_arena.allocator();
+                const kind = rng.uintLessThan(u8, 4);
+                const bad_json: []const u8 = switch (kind) {
+                    0 => try std.fmt.allocPrint(ba, "{{\"version\":{d},\"modes\":{{}},\"grants\":[]}}", .{3 + rng.uintLessThan(u32, 100)}),
+                    1 => switch (rng.uintLessThan(u8, 3)) {
+                        0 => "{\"version\":\"2\",\"modes\":{},\"grants\":[]}",
+                        1 => "{\"version\":true,\"modes\":{},\"grants\":[]}",
+                        else => "{\"version\":null,\"modes\":{},\"grants\":[]}",
+                    },
+                    2 => switch (rng.uintLessThan(u8, 3)) {
+                        0 => try std.fmt.allocPrint(ba, "{{\"version\":{d}}}", .{3 + rng.uintLessThan(u32, 100)}),
+                        1 => try std.fmt.allocPrint(ba, "{{\"version\":{d},\"modes\":{{}}}}", .{3 + rng.uintLessThan(u32, 100)}),
+                        else => try std.fmt.allocPrint(ba, "{{\"version\":{d},\"grants\":[]}}", .{3 + rng.uintLessThan(u32, 100)}),
+                    },
+                    else => switch (rng.uintLessThan(u8, 4)) {
+                        0 => "{\"modes\":{}}",
+                        1 => "{\"grants\":[]}",
+                        2 => "{\"version\":2,\"modes\":[]}",
+                        else => "{\"version\":2,\"grants\":{}}",
+                    },
+                };
+                if (kind == 3) {
+                    tiger.assert(pol.load_modes_json(gpa, bad_json) == error.InvalidInboxPolicy);
+                } else {
+                    tiger.assert(pol.load_modes_json(gpa, bad_json) == error.UnsupportedVersion);
+                }
+                for (names, ref_modes) |nm, rm| {
+                    tiger.assert(pol.get_mode(nm) == rm);
+                }
+                tiger.assert(pol.grants.items.len == ref_grants.items.len);
+                for (pol.grants.items, ref_grants.items) |gg, rg| {
+                    tiger.assert(std.mem.eql(u8, gg.from, rg.from));
+                    tiger.assert(std.mem.eql(u8, gg.to, rg.to));
+                }
             },
             else => {
                 // Force grant table eviction pressure against the same reference model.
@@ -2815,6 +2860,80 @@ fn run_inbox_policy_oracle(gpa: std.mem.Allocator, seed: u64) !void {
             },
         }
     }
+
+    // Deterministic FIFO oldest-eviction burst exceeding inbox_policy.max_grants.
+    {
+        const target_idx = rng.uintLessThan(usize, names.len);
+        const target = names[target_idx];
+        try pol.set_mode(gpa, target, .open);
+        ref_modes[target_idx] = .open;
+        for (0..(inbox_policy.max_grants + 16)) |bi| {
+            var sender_buf: [40]u8 = undefined;
+            const sender = try std.fmt.bufPrint(&sender_buf, "burst-{x}-{d}", .{ seed, bi });
+            const ok = try pol.check_and_record_send(gpa, sender, target);
+            tiger.assert(ok);
+            if (find_ref_grant(ref_grants.items, target, sender)) |fi| {
+                const item = ref_grants.orderedRemove(fi);
+                try ref_grants.append(gpa, item);
+            } else {
+                if (ref_grants.items.len == inbox_policy.max_grants) {
+                    const evicted = ref_grants.orderedRemove(0);
+                    gpa.free(evicted.from);
+                    gpa.free(evicted.to);
+                }
+                const f_dup = try gpa.dupe(u8, target);
+                errdefer gpa.free(f_dup);
+                const t_dup = try gpa.dupe(u8, sender);
+                try ref_grants.append(gpa, .{ .from = f_dup, .to = t_dup });
+            }
+            tiger.assert(pol.grants.items.len == ref_grants.items.len);
+            tiger.assert(pol.grants.items.len <= inbox_policy.max_grants);
+        }
+        tiger.assert(pol.grants.items.len == inbox_policy.max_grants);
+        for (pol.grants.items, ref_grants.items) |gg, rg| {
+            tiger.assert(std.mem.eql(u8, gg.from, rg.from));
+            tiger.assert(std.mem.eql(u8, gg.to, rg.to));
+        }
+
+        // Verify v2 JSON round-trip preserves exact FIFO order at full capacity.
+        var enc_arena = std.heap.ArenaAllocator.init(gpa);
+        defer enc_arena.deinit();
+        const encoded = try pol.encode_modes_json(enc_arena.allocator());
+        var pol_full: inbox_policy.PolicyTable = .{};
+        defer pol_full.deinit(gpa);
+        try pol_full.load_modes_json(gpa, encoded);
+        tiger.assert(pol_full.grants.items.len == ref_grants.items.len);
+        for (pol_full.grants.items, ref_grants.items) |gg, rg| {
+            tiger.assert(std.mem.eql(u8, gg.from, rg.from));
+            tiger.assert(std.mem.eql(u8, gg.to, rg.to));
+        }
+    }
+
+    // Legacy v1 flat map decode check with seeded modes.
+    {
+        var v1_arena = std.heap.ArenaAllocator.init(gpa);
+        defer v1_arena.deinit();
+        const va = v1_arena.allocator();
+        var aw: std.Io.Writer.Allocating = .init(va);
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        var want_v1: [names.len]inbox_policy.Mode = undefined;
+        try jw.beginObject();
+        for (names, 0..) |nm, ni| {
+            const m: inbox_policy.Mode = if (rng.boolean()) .replies else .open;
+            want_v1[ni] = m;
+            try jw.objectField(nm);
+            try jw.write(@tagName(m));
+        }
+        try jw.endObject();
+
+        var pol_v1: inbox_policy.PolicyTable = .{};
+        defer pol_v1.deinit(gpa);
+        try pol_v1.load_modes_json(gpa, aw.written());
+        tiger.assert(pol_v1.grants.items.len == 0);
+        for (names, want_v1) |nm, wm| {
+            tiger.assert(pol_v1.get_mode(nm) == wm);
+        }
+    }
 }
 
 pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
@@ -2831,6 +2950,160 @@ pub fn run_seed(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     try run_admission_oracle(gpa, seed);
     try run_byte_ring_oracle(gpa, seed);
     try run_inbox_policy_oracle(gpa, seed);
+
+    // Seeded PRNG oracle checks for extension_manifest scope validation and default-deny.
+    {
+        var ext_prng = std.Random.DefaultPrng.init(seed ^ 0xE871_5C09);
+        const erng = ext_prng.random();
+        const forbidden_methods = [_][]const u8{
+            "InstallExtension",
+            "RemoveExtension",
+            "Decide",
+            "RevokeDevice",
+            "TakeoverTerminal",
+            "RebuildHistory",
+            "ReadTerminal",
+            "WriteTerminal",
+            "ResizeTerminal",
+            "CloseTerminal",
+            "ApproveNode",
+            "RemoveNode",
+            "SpawnSleeve",
+            "RemoveSleeve",
+            "RunJob",
+            "PushNodeFile",
+            "HubPrune",
+            "GetEnvoyToken",
+            "UnknownMethod",
+        };
+        const bad_scopes = [_][]const u8{
+            "",
+            "admin",
+            "owner",
+            "write_all",
+            "read_sleeve",
+            "install_extension",
+        };
+        const MethodScope = struct { method: []const u8, scope: []const u8 };
+        const method_scopes = [_]MethodScope{
+            .{ .method = "ListSleeves", .scope = "read_sleeves" },
+            .{ .method = "GetInbox", .scope = "read_sleeves" },
+            .{ .method = "GetTranscript", .scope = "read_sleeves" },
+            .{ .method = "GetSleeveDiff", .scope = "read_sleeves" },
+            .{ .method = "ListNodes", .scope = "read_nodes" },
+            .{ .method = "GetNode", .scope = "read_nodes" },
+            .{ .method = "ListNodeFiles", .scope = "read_nodes" },
+            .{ .method = "ListJobs", .scope = "read_nodes" },
+            .{ .method = "GetJob", .scope = "read_nodes" },
+            .{ .method = "GetJobLog", .scope = "read_nodes" },
+            .{ .method = "SearchHistory", .scope = "read_history" },
+            .{ .method = "ReadHistory", .scope = "read_history" },
+            .{ .method = "ListPreviews", .scope = "read_previews" },
+            .{ .method = "CheckPreviews", .scope = "read_previews" },
+            .{ .method = "ListQuotas", .scope = "read_quotas" },
+            .{ .method = "GetHubInfo", .scope = "read_quotas" },
+            .{ .method = "GetDoctor", .scope = "read_quotas" },
+            .{ .method = "ListEvents", .scope = "read_events" },
+            .{ .method = "ListExtensions", .scope = "read_extensions" },
+            .{ .method = "SendMessage", .scope = "send_mail" },
+            .{ .method = "StartPreview", .scope = "manage_previews" },
+            .{ .method = "RegisterPreview", .scope = "manage_previews" },
+            .{ .method = "StopPreview", .scope = "manage_previews" },
+        };
+
+        for (0..64) |_| {
+            var pool: [ext_manifest.allowed_scopes.len][]const u8 = ext_manifest.allowed_scopes;
+            var p_idx: usize = pool.len;
+            while (p_idx > 1) {
+                p_idx -= 1;
+                const j = erng.uintLessThan(usize, p_idx + 1);
+                const tmp = pool[p_idx];
+                pool[p_idx] = pool[j];
+                pool[j] = tmp;
+            }
+            const pick_n = erng.uintLessThan(usize, ext_manifest.max_scopes + 1);
+            const subset = pool[0..pick_n];
+            const net = erng.boolean();
+
+            if (subset.len > 0 and !net) {
+                const res = ext_manifest.validate_scopes(subset, false);
+                tiger.assert(res == error.ScopesRequireNetwork);
+            } else {
+                try ext_manifest.validate_scopes(subset, net);
+            }
+
+            // Duplicate scope must always fail with InvalidScope.
+            if (subset.len > 0) {
+                var dup_buf: [ext_manifest.max_scopes + 1][]const u8 = undefined;
+                for (subset, 0..) |s, si| dup_buf[si] = s;
+                dup_buf[subset.len] = subset[erng.uintLessThan(usize, subset.len)];
+                tiger.assert(ext_manifest.validate_scopes(dup_buf[0 .. subset.len + 1], true) == error.InvalidScope);
+            }
+
+            // Unknown scope must always fail with InvalidScope.
+            {
+                var unk_buf: [ext_manifest.max_scopes + 1][]const u8 = undefined;
+                for (subset, 0..) |s, si| unk_buf[si] = s;
+                unk_buf[subset.len] = bad_scopes[erng.uintLessThan(usize, bad_scopes.len)];
+                tiger.assert(ext_manifest.validate_scopes(unk_buf[0 .. subset.len + 1], true) == error.InvalidScope);
+            }
+
+            // Exceeding max_scopes must fail with InvalidScope.
+            if (ext_manifest.allowed_scopes.len > ext_manifest.max_scopes) {
+                tiger.assert(ext_manifest.validate_scopes(&pool, true) == error.InvalidScope);
+            }
+
+            // Randomized full manifest JSON parse_and_validate check.
+            {
+                var man_arena = std.heap.ArenaAllocator.init(gpa);
+                defer man_arena.deinit();
+                const ma = man_arena.allocator();
+                var aw: std.Io.Writer.Allocating = .init(ma);
+                var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                try jw.beginObject();
+                try jw.objectField("name");
+                try jw.write("ext-sim");
+                try jw.objectField("version");
+                try jw.write("1.0.0");
+                try jw.objectField("entry");
+                try jw.beginArray();
+                try jw.write("run.py");
+                try jw.endArray();
+                try jw.objectField("network");
+                try jw.write(net);
+                try jw.objectField("scopes");
+                try jw.beginArray();
+                for (subset) |s| try jw.write(s);
+                try jw.endArray();
+                try jw.endObject();
+
+                if (subset.len > 0 and !net) {
+                    tiger.assert(ext_manifest.parse_and_validate(ma, aw.written()) == error.ScopesRequireNetwork);
+                } else {
+                    const parsed = try ext_manifest.parse_and_validate(ma, aw.written());
+                    tiger.assert(parsed.network == net);
+                    tiger.assert(parsed.scopes.len == subset.len);
+                }
+            }
+
+            // Default-deny for all owner/envoy-only methods regardless of scopes.
+            for (forbidden_methods) |fm| {
+                tiger.assert(!ext_manifest.scope_allows_method(subset, fm));
+            }
+            // Exact match against reference mapping for scoped methods.
+            for (method_scopes) |ms| {
+                var has_scope = false;
+                for (subset) |s| {
+                    if (std.mem.eql(u8, s, ms.scope)) {
+                        has_scope = true;
+                        break;
+                    }
+                }
+                tiger.assert(ext_manifest.scope_allows_method(subset, ms.method) == has_scope);
+            }
+        }
+    }
+
     if (seed == 0 or (seed % 7) == 0) {
         try run_misc_oracle(gpa);
         try run_transition_gating_and_bounds_oracle(gpa);
