@@ -285,6 +285,25 @@ pub const PushFileReply = struct {
     sha256: ?[]const u8 = null,
 };
 
+pub const ListFiles = struct {
+    path: []const u8 = ".",
+    max_entries: u32 = 500,
+    max_depth: u32 = 8,
+    include_hidden: bool = false,
+};
+
+pub const FileEntry = struct {
+    path: []const u8,
+    kind: []const u8,
+    size: u64 = 0,
+};
+
+pub const ListFilesReply = struct {
+    root: []const u8,
+    entries: []const FileEntry = &.{},
+    truncated: bool = false,
+};
+
 pub const JobInfo = struct {
     job_id: []const u8,
     state: JobState,
@@ -453,6 +472,7 @@ pub const Request = union(enum) {
     list_leases: struct {},
     clear_quarantine: struct {},
     push_file: PushFile,
+    list_files: ListFiles,
 
     pub fn jsonStringify(self: Request, jw: anytype) !void {
         try jw.beginObject();

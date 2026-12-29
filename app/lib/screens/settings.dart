@@ -42,6 +42,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   HubPruneResult? _pruneResult;
   String? _pruneError;
 
+  bool _confirmRebuild = false;
+  bool _rebuilding = false;
+  RebuildHistoryResult? _rebuildResult;
+  String? _rebuildError;
+
+  bool get _maintenanceBusy => _pruning || _rebuilding;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -144,9 +151,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _pruneHub(AppScope app, {required bool dryRun}) async {
-    if (_pruning) return;
+    if (_maintenanceBusy) return;
     setState(() {
       _pruning = true;
+      _pruneResult = null;
       _pruneError = null;
     });
     try {
@@ -167,6 +175,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _pruning = false;
         });
       }
+    }
+  }
+
+  Future<void> _rebuildHistory(AppScope app) async {
+    if (_maintenanceBusy) return;
+    setState(() {
+      _confirmRebuild = false;
+      _rebuilding = true;
+      _rebuildResult = null;
+      _rebuildError = null;
+    });
+    try {
+      final res = await app.hub.rebuildHistory();
+      if (!mounted) return;
+      setState(() {
+        _rebuildResult = res;
+        _rebuilding = false;
+      });
+      app.say(
+        'Rebuilt history: ${res.removedSegments} removed, ${res.newSegments} new, '
+        '${res.indexedDocs} docs indexed (${bytes(res.bytesFreed)} freed)',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _rebuildError = e is StateError ? e.message : '$e';
+        _rebuilding = false;
+      });
     }
   }
 
@@ -359,14 +395,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             Btn(
                               _pruning ? 'Checking...' : 'Prune dry run',
                               dense: true,
-                              onTap: _pruning ? null : () => unawaited(_pruneHub(app, dryRun: true)),
+                              onTap: _maintenanceBusy ? null : () => unawaited(_pruneHub(app, dryRun: true)),
                             ),
                             Btn(
                               _pruning ? 'Pruning...' : 'Prune',
                               kind: BtnKind.danger,
                               dense: true,
-                              onTap: _pruning ? null : () => unawaited(_pruneHub(app, dryRun: false)),
+                              onTap: _maintenanceBusy ? null : () => unawaited(_pruneHub(app, dryRun: false)),
                             ),
+                            if (_confirmRebuild) ...[
+                              Btn(
+                                _rebuilding ? 'Rebuilding...' : 'Confirm rebuild',
+                                kind: BtnKind.danger,
+                                dense: true,
+                                onTap: _maintenanceBusy ? null : () => unawaited(_rebuildHistory(app)),
+                              ),
+                              Btn(
+                                'Cancel',
+                                kind: BtnKind.ghost,
+                                dense: true,
+                                onTap: _maintenanceBusy ? null : () => setState(() => _confirmRebuild = false),
+                              ),
+                            ] else
+                              Btn(
+                                _rebuilding ? 'Rebuilding...' : 'Rebuild history',
+                                dense: true,
+                                tooltip: 'Compact and reindex all history segments',
+                                onTap: _maintenanceBusy
+                                    ? null
+                                    : () => setState(() => _confirmRebuild = true),
+                              ),
                           ]),
                           if (_pruneError != null)
                             Padding(
@@ -382,6 +440,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 'clients: ${pr.clients.removedCount}, '
                                 'run dirs: ${pr.runDirs.removedCount}, '
                                 'history merged: ${pr.historySegmentsMerged})',
+                                color: p.dim,
+                                size: kSmall,
+                                maxLines: 2,
+                              ),
+                            ),
+                          if (_rebuildError != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: T(_rebuildError!, color: p.alarm, size: kSmall, maxLines: 2),
+                            ),
+                          if (_rebuildResult case final rr?)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: T(
+                                'History rebuilt: ${rr.removedSegments} removed, '
+                                '${rr.newSegments} new, ${rr.indexedDocs} docs indexed '
+                                '(${bytes(rr.bytesFreed)} freed)',
                                 color: p.dim,
                                 size: kSmall,
                                 maxLines: 2,
@@ -551,6 +626,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ('F5', 'Quota'),
                     ('F6', 'Mail and events'),
                     ('F7', 'Previews'),
+                    ('F8', 'Extensions'),
                     ('F12', 'Settings'),
                     ('Esc, Ctrl K', 'Command palette'),
                     ('Enter', 'Send; Shift+Enter breaks the line'),
@@ -596,6 +672,7 @@ const commandHelp = [
   ('n [name]', 'Nodes, or open one node'),
   ('a', 'Approvals'),
   ('p', 'Previews and ports'),
+  ('ext', 'Extensions'),
   ('q', 'Quota'),
   ('ev', 'Mail and events'),
   ('> text', 'Send text to Envoy'),

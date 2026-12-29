@@ -5,7 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'hub.dart';
 import 'api/api.g.dart';
 
-enum Screen { envoy, sleeves, approvals, nodes, previews, quota, events, settings, sleeve, node, hub }
+enum Screen { envoy, sleeves, approvals, nodes, previews, extensions, quota, events, settings, sleeve, node, hub }
 
 /// Per-sleeve composer draft state, revisioned so async send completion never clobbers newer text.
 final class DraftEntry {
@@ -147,6 +147,7 @@ class AppScope extends InheritedWidget {
     required this.go,
     required this.openSleeve,
     required this.openNode,
+    this.openPreview,
     required this.say,
     required this.dark,
     required this.setDark,
@@ -166,6 +167,7 @@ class AppScope extends InheritedWidget {
   final void Function(Screen) go;
   final void Function(String sleeveId) openSleeve;
   final void Function(String nodeId) openNode;
+  final void Function(String previewId)? openPreview;
   final void Function(String text, {Level level}) say;
   final bool dark;
   final void Function(bool) setDark;
@@ -208,5 +210,6 @@ class AppScope extends InheritedWidget {
       old.connected != connected ||
       old.hubError != hubError ||
       old.drafts != drafts ||
-      old.pendingDenies != pendingDenies;
+      old.pendingDenies != pendingDenies ||
+      old.openPreview != openPreview;
 }

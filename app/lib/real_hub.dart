@@ -562,6 +562,78 @@ class RealHub implements HubClient {
       _api.hubPrune(HubPruneRequest(dryRun: dryRun, compactHistory: compactHistory));
 
   @override
+  Future<ExtensionList> listExtensions() => _api.listExtensions();
+
+  @override
+  Future<ExtensionInfo> installExtension(InstallExtensionRequest req) =>
+      _api.installExtension(req);
+
+  @override
+  Future<void> removeExtension(String name) async {
+    await _api.removeExtension(ExtensionRef(name: name));
+  }
+
+  @override
+  Future<RunExtensionResult> runExtension(String name, {Object? input}) =>
+      _api.runExtension(RunExtensionRequest(name: name, input: input));
+
+  @override
+  Future<SleeveDiff> getSleeveDiff(String sleeveId, {bool statOnly = false}) =>
+      _api.getSleeveDiff(SleeveDiffRequest(sleeveId: sleeveId, statOnly: statOnly));
+
+  @override
+  Future<RebuildHistoryResult> rebuildHistory() => _api.rebuildHistory();
+
+  @override
+  Future<TerminalStatus> takeoverTerminal(
+    String sleeveId, {
+    int cols = 120,
+    int rows = 36,
+    bool shell = false,
+    bool replace = false,
+  }) => _api.takeoverTerminal(
+    TakeoverRequest(
+      sleeveId: sleeveId,
+      cols: cols,
+      rows: rows,
+      shell: shell,
+      replace: replace,
+    ),
+  );
+
+  @override
+  Future<TerminalChunk> readTerminal(
+    String sleeveId, {
+    int offset = 0,
+    int maxBytes = 65536,
+    int waitMs = 1000,
+  }) => _api.readTerminal(
+    ReadTerminalRequest(
+      sleeveId: sleeveId,
+      offset: offset,
+      maxBytes: maxBytes,
+      waitMs: waitMs,
+    ),
+  );
+
+  @override
+  Future<void> writeTerminal(String sleeveId, String dataB64) async {
+    await _api.writeTerminal(WriteTerminalRequest(sleeveId: sleeveId, dataB64: dataB64));
+  }
+
+  @override
+  Future<void> resizeTerminal(String sleeveId, int cols, int rows) async {
+    await _api.resizeTerminal(ResizeTerminalRequest(sleeveId: sleeveId, cols: cols, rows: rows));
+  }
+
+  @override
+  Future<void> closeTerminal(String sleeveId, {bool resumeHeadless = false}) async {
+    await _api.closeTerminal(
+      CloseTerminalRequest(sleeveId: sleeveId, resumeHeadless: resumeHeadless),
+    );
+  }
+
+  @override
   Future<void> markEventsRead() async {
     final cur = _pendingState ?? _state;
     final events = cur.events;

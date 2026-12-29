@@ -440,6 +440,48 @@ pub const FleetServer = struct {
         };
     }
 
+    fn contains_ascii_icase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (needle.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
+        return false;
+    }
+
+    fn is_unknown_request_error(payload: []const u8) bool {
+        var scratch: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&scratch);
+        const er = msg.decode_arena(msg.ErrorReply, fba.allocator(), payload) catch return false;
+        if (er.code == .unknown_request) return true;
+        if (er.code == .invalid) {
+            if (std.mem.eql(u8, er.message, "bad request json") or
+                contains_ascii_icase(er.message, "unknown request") or
+                contains_ascii_icase(er.message, "unknown field") or
+                contains_ascii_icase(er.message, "unknownfield"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn list_files(
+        self: *FleetServer,
+        arena: std.mem.Allocator,
+        node_id: []const u8,
+        req: msg.ListFiles,
+    ) !msg.ListFilesReply {
+        var reply = try self.call(node_id, .{ .list_files = req }, 30_000, 0, false);
+        defer reply.deinit();
+        if (reply.kind == .err) {
+            if (is_unknown_request_error(reply.payload)) return error.NodeUpgradeRequired;
+            return map_remote_error(reply.payload);
+        }
+        return try msg.decode_arena(msg.ListFilesReply, arena, reply.payload);
+    }
+
     pub fn build_join_token(arena: std.mem.Allocator, hub_pub: [32]u8, addrs: []const []const u8) ![]u8 {
         const chars = "0123456789abcdef";
         var hex: [64]u8 = undefined;

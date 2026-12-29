@@ -11,9 +11,39 @@ pub const seg_header_len: usize = 64;
 pub const seg_footer_len: usize = 16;
 
 pub const snippet_max_bytes: usize = 240;
+pub const max_section_bytes: usize = 128 << 20;
+pub const max_segment_bytes: u64 = 128 << 20;
 pub const bm25_k1: f64 = 1.2;
 pub const bm25_b: f64 = 0.75;
 pub const brief_max_terms: usize = 12;
+
+pub const SegmentHeader = struct {
+    nstr: usize,
+    ndocs: usize,
+    nterms: usize,
+    syms_off: u64,
+    syms_len: u64,
+    docs_off: u64,
+    docs_len: u64,
+    dict_off: u64,
+    dict_len: u64,
+    post_off: u64,
+    post_len: u64,
+    text_off: u64,
+    text_len: u64,
+    file_len: u64,
+};
+
+pub const QueryTermMatch = struct {
+    term: []const u8,
+    entry: PostEntry,
+};
+
+pub const StringsAndDocs = struct {
+    strings: [][]const u8,
+    docs: []SegMeta,
+    total_doc_len: u64,
+};
 
 pub const SegMeta = struct {
     id: u64,
@@ -127,7 +157,7 @@ fn put_u32(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {
 }
 
 fn harness_to_code(h: ?extract.Harness) u64 {
-    return if (h) |hv| @as(u64, @intFromEnum(hv)) + 1 else 0;
+    return if (h) |hv| @as(u64, @backingInt(hv)) + 1 else 0;
 }
 
 fn code_to_harness(c: u64) !?extract.Harness {
@@ -200,6 +230,7 @@ pub fn encode_segment(gpa: std.mem.Allocator, docs_in: []const SegmentInputDoc) 
         }
     };
 
+    if (docs_in.len > max_segment_bytes) return error.SegmentTooLarge;
     var prev_id: ?u64 = null;
     for (docs_in, 0..) |d, di| {
         const doc_idx: u32 = @intCast(di);
@@ -218,6 +249,7 @@ pub fn encode_segment(gpa: std.mem.Allocator, docs_in: []const SegmentInputDoc) 
             acc.base_pos += fnpos + 1;
         }
 
+        if (d.text.len > max_segment_bytes -| s_texts.items.len) return error.SegmentTooLarge;
         const text_len: u32 = @intCast(d.text.len);
         try s_texts.appendSlice(gpa, d.text);
 
@@ -237,12 +269,13 @@ pub fn encode_segment(gpa: std.mem.Allocator, docs_in: []const SegmentInputDoc) 
         try put_uvar(gpa, &s_docs, s_source + 1);
         try put_uvar(gpa, &s_docs, if (s_tool) |v| v + 1 else 0);
         try put_uvar(gpa, &s_docs, harness_to_code(d.harness));
-        try put_uvar(gpa, &s_docs, @intFromEnum(d.role));
+        try put_uvar(gpa, &s_docs, @backingInt(d.role));
         try put_uvar(gpa, &s_docs, d.files.len);
         for (d.files) |f| {
             const sf = try syms.intern(gpa, f);
             try put_uvar(gpa, &s_docs, sf + 1);
         }
+        if (s_docs.items.len > max_segment_bytes) return error.SegmentTooLarge;
         // Note: if npos == 0 with non-empty text, max(npos,1) keeps len valid for bounds.
         if (npos == 0 and d.text.len > 0) {
             const k = "empty";
@@ -255,6 +288,7 @@ pub fn encode_segment(gpa: std.mem.Allocator, docs_in: []const SegmentInputDoc) 
     for (syms.list.items) |s| {
         try put_uvar(gpa, &s_syms, s.len);
         try s_syms.appendSlice(gpa, s);
+        if (s_syms.items.len > max_segment_bytes) return error.SegmentTooLarge;
     }
 
     var sorted_terms: std.ArrayList([]const u8) = .empty;
@@ -314,6 +348,7 @@ pub fn encode_segment(gpa: std.mem.Allocator, docs_in: []const SegmentInputDoc) 
                 try put_u32(gpa, &s_post, pv);
                 prev_p = p;
             }
+            if (s_post.items.len > max_segment_bytes) return error.SegmentTooLarge;
             idx = j;
         }
 
@@ -322,12 +357,22 @@ pub fn encode_segment(gpa: std.mem.Allocator, docs_in: []const SegmentInputDoc) 
         try s_dict.appendSlice(gpa, t);
         try put_u32(gpa, &s_dict, df);
         try put_u32(gpa, &s_dict, plen);
+        if (s_dict.items.len > max_segment_bytes) return error.SegmentTooLarge;
     }
 
-    const total_body: usize = seg_header_len + s_syms.items.len + s_docs.items.len + s_dict.items.len + s_post.items.len + s_texts.items.len;
+    var total_body: u64 = seg_header_len;
+    total_body = std.math.add(u64, total_body, s_syms.items.len) catch return error.SegmentTooLarge;
+    total_body = std.math.add(u64, total_body, s_docs.items.len) catch return error.SegmentTooLarge;
+    total_body = std.math.add(u64, total_body, s_dict.items.len) catch return error.SegmentTooLarge;
+    total_body = std.math.add(u64, total_body, s_post.items.len) catch return error.SegmentTooLarge;
+    total_body = std.math.add(u64, total_body, s_texts.items.len) catch return error.SegmentTooLarge;
+    const total_size = std.math.add(u64, total_body, seg_footer_len) catch return error.SegmentTooLarge;
+    if (total_size > max_segment_bytes) return error.SegmentTooLarge;
+    const total_body_usize: usize = @intCast(total_body);
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, total_body + seg_footer_len);
+    try out.ensureTotalCapacity(gpa, total_body_usize + seg_footer_len);
 
     var hdr: [seg_header_len]u8 = @splat(0);
     @memcpy(hdr[0..8], seg_magic);
@@ -355,6 +400,7 @@ pub fn encode_segment(gpa: std.mem.Allocator, docs_in: []const SegmentInputDoc) 
     @memcpy(ftr[12..16], footer_magic);
     out.appendSliceAssumeCapacity(&ftr);
 
+    tiger.assert(out.items.len <= max_segment_bytes);
     return out.toOwnedSlice(gpa);
 }
 
@@ -445,8 +491,319 @@ pub fn peek_doc_count(hdr: *const [seg_header_len]u8) !u32 {
     return std.mem.readInt(u32, hdr[16..20], .little);
 }
 
+pub fn read_section_positional(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    off: u64,
+    len: u64,
+    max_bytes: usize,
+) ![]u8 {
+    if (len > max_bytes) return error.CorruptSegment;
+    const n: usize = @intCast(len);
+    const buf = try alloc.alloc(u8, n);
+    errdefer alloc.free(buf);
+    if (n == 0) return buf;
+    const got = try file.readPositionalAll(io, buf, off);
+    if (got != n) return error.CorruptSegment;
+    return buf;
+}
+
+pub fn read_header_positional(io: std.Io, file: std.Io.File) !SegmentHeader {
+    const st = try file.stat(io);
+    const file_len = st.size;
+    if (file_len < seg_header_len + seg_footer_len or file_len > max_segment_bytes) return error.CorruptSegment;
+    const body = file_len - seg_footer_len;
+
+    var hdr: [seg_header_len]u8 = undefined;
+    const hdr_got = try file.readPositionalAll(io, &hdr, 0);
+    if (hdr_got != seg_header_len) return error.CorruptSegment;
+    if (!std.mem.eql(u8, hdr[0..8], seg_magic)) return error.CorruptSegment;
+    if (std.mem.readInt(u32, hdr[8..12], .little) != seg_version) return error.CorruptSegment;
+
+    const nstr = std.mem.readInt(u32, hdr[12..16], .little);
+    const ndocs = std.mem.readInt(u32, hdr[16..20], .little);
+    const nterms = std.mem.readInt(u32, hdr[20..24], .little);
+
+    var offs: [5]u64 = undefined;
+    var lens: [5]u64 = undefined;
+    var at: u64 = seg_header_len;
+    for (0..5) |k| {
+        const l = std.mem.readInt(u64, hdr[24 + 8 * k ..][0..8], .little);
+        const end = std.math.add(u64, at, l) catch return error.CorruptSegment;
+        if (end > body) return error.CorruptSegment;
+        offs[k] = at;
+        lens[k] = l;
+        at = end;
+    }
+    if (at != body) return error.CorruptSegment;
+    if (nstr > lens[0] or ndocs > lens[1] or nterms > lens[2]) return error.CorruptSegment;
+
+    var ftr: [seg_footer_len]u8 = undefined;
+    const ftr_got = try file.readPositionalAll(io, &ftr, body);
+    if (ftr_got != seg_footer_len) return error.CorruptSegment;
+    if (!std.mem.eql(u8, ftr[12..16], footer_magic)) return error.CorruptSegment;
+    if (std.mem.readInt(u64, ftr[0..8], .little) != body) return error.CorruptSegment;
+
+    return .{
+        .nstr = nstr,
+        .ndocs = ndocs,
+        .nterms = nterms,
+        .syms_off = offs[0],
+        .syms_len = lens[0],
+        .docs_off = offs[1],
+        .docs_len = lens[1],
+        .dict_off = offs[2],
+        .dict_len = lens[2],
+        .post_off = offs[3],
+        .post_len = lens[3],
+        .text_off = offs[4],
+        .text_len = lens[4],
+        .file_len = file_len,
+    };
+}
+
+pub fn verify_segment_crc_streaming(io: std.Io, file: std.Io.File, hdr: SegmentHeader) !void {
+    if (hdr.file_len < seg_header_len + seg_footer_len or hdr.file_len > max_segment_bytes) {
+        return error.CorruptSegment;
+    }
+    const body = hdr.file_len - seg_footer_len;
+    var crc = Crc32c.init();
+    var buf: [64 * 1024]u8 = undefined;
+    var off: u64 = 0;
+    while (off < body) {
+        const rem = body - off;
+        const want: usize = @intCast(@min(rem, buf.len));
+        const got = try file.readPositionalAll(io, buf[0..want], off);
+        if (got != want) return error.CorruptSegment;
+        crc.update(buf[0..got]);
+        off += got;
+    }
+    var crc_bytes: [4]u8 = undefined;
+    const ftr_got = try file.readPositionalAll(io, &crc_bytes, body + 8);
+    if (ftr_got != crc_bytes.len) return error.CorruptSegment;
+    const expected = std.mem.readInt(u32, &crc_bytes, .little);
+    if (crc.final() != expected) return error.CorruptSegment;
+}
+
+/// Scans only section s2 for exact matches to `want_terms` (unsorted or duplicate entries allowed).
+/// Returns a slice aligned 1-to-1 with `want_terms`, exiting early once all target terms are passed.
+pub fn scan_dict_for_terms(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    hdr: SegmentHeader,
+    want_terms: []const []const u8,
+) ![]?PostEntry {
+    const out = try arena.alloc(?PostEntry, want_terms.len);
+    @memset(out, null);
+    if (want_terms.len == 0) return out;
+    if (hdr.file_len < seg_header_len + seg_footer_len) return error.CorruptSegment;
+    const body = hdr.file_len - seg_footer_len;
+    const dict_end = std.math.add(u64, hdr.dict_off, hdr.dict_len) catch return error.CorruptSegment;
+    if (dict_end > body) return error.CorruptSegment;
+
+    if (hdr.nterms == 0) {
+        if (hdr.dict_len != 0 or hdr.post_len != 0) return error.CorruptSegment;
+        return out;
+    }
+
+    const order = try arena.alloc(usize, want_terms.len);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, order, want_terms, struct {
+        fn less(terms: []const []const u8, a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, terms[a], terms[b]);
+        }
+    }.less);
+
+    var cursor: usize = 0;
+    while (cursor < order.len and want_terms[order[cursor]].len == 0) : (cursor += 1) {}
+    if (cursor >= order.len) return out;
+
+    const s2 = try read_section_positional(arena, io, file, hdr.dict_off, hdr.dict_len, max_section_bytes);
+    if (hdr.nterms > s2.len) return error.CorruptSegment;
+
+    var r2 = Reader{ .b = s2 };
+    var post_off: u64 = 0;
+    var prev_term: ?[]const u8 = null;
+    var ti: usize = 0;
+    while (ti < hdr.nterms) : (ti += 1) {
+        const tlen = try r2.var_u64();
+        if (tlen == 0 or tlen > s2.len) return error.CorruptSegment;
+        const tb = try r2.bytes(@intCast(tlen));
+        if (!std.unicode.utf8ValidateSlice(tb)) return error.CorruptSegment;
+        if (prev_term) |pt| {
+            if (!std.mem.lessThan(u8, pt, tb)) return error.CorruptSegment;
+        }
+        prev_term = tb;
+        const df = try r2.u32_val();
+        const plen = try r2.u32_val();
+        if (df == 0) return error.CorruptSegment;
+        const post_end = std.math.add(u64, post_off, plen) catch return error.CorruptSegment;
+        if (post_end > hdr.post_len) return error.CorruptSegment;
+
+        while (cursor < order.len and std.mem.order(u8, want_terms[order[cursor]], tb) == .lt) : (cursor += 1) {}
+        if (cursor < order.len and std.mem.eql(u8, want_terms[order[cursor]], tb)) {
+            const entry = PostEntry{ .off = post_off, .len = plen, .df = df };
+            while (cursor < order.len and std.mem.eql(u8, want_terms[order[cursor]], tb)) : (cursor += 1) {
+                out[order[cursor]] = entry;
+            }
+        }
+        post_off = post_end;
+        if (cursor >= order.len) break;
+    }
+    if (cursor < order.len and (!r2.done() or post_off != hdr.post_len)) {
+        return error.CorruptSegment;
+    }
+    return out;
+}
+
+pub fn decode_strings_and_docs(
+    gpa: std.mem.Allocator,
+    s0: []const u8,
+    s1: []const u8,
+    hdr: SegmentHeader,
+) !StringsAndDocs {
+    if (s0.len != hdr.syms_len or s1.len != hdr.docs_len) return error.CorruptSegment;
+    if (hdr.nstr > std.math.maxInt(u32) or hdr.ndocs > std.math.maxInt(u32)) return error.CorruptSegment;
+    if (hdr.nstr > s0.len or hdr.ndocs > s1.len) return error.CorruptSegment;
+
+    const nstr_u32: u32 = @intCast(hdr.nstr);
+    var strings = try std.ArrayList([]const u8).initCapacity(gpa, hdr.nstr);
+    errdefer {
+        for (strings.items) |s| gpa.free(s);
+        strings.deinit(gpa);
+    }
+    var r0 = Reader{ .b = s0 };
+    for (0..hdr.nstr) |_| {
+        const slen = try r0.var_u64();
+        if (slen > s0.len) return error.CorruptSegment;
+        const s = try r0.bytes(@intCast(slen));
+        if (!std.unicode.utf8ValidateSlice(s)) return error.CorruptSegment;
+        strings.appendAssumeCapacity(try gpa.dupe(u8, s));
+    }
+    if (!r0.done()) return error.CorruptSegment;
+
+    var docs = try std.ArrayList(SegMeta).initCapacity(gpa, hdr.ndocs);
+    errdefer {
+        for (docs.items) |d| gpa.free(d.file_syms);
+        docs.deinit(gpa);
+    }
+    var r1 = Reader{ .b = s1 };
+    var text_off: u64 = 0;
+    var total_doc_len: u64 = 0;
+    for (0..hdr.ndocs) |_| {
+        const delta = try r1.var_u64();
+        const id = if (docs.items.len == 0) delta else blk: {
+            if (delta == 0) return error.CorruptSegment;
+            break :blk std.math.add(u64, docs.items[docs.items.len - 1].id, delta) catch return error.CorruptSegment;
+        };
+        const time_ms = try r1.var_u64();
+        const offset = try r1.var_u64();
+        const turn = try r1.u32_val();
+        const doc_len = try r1.u32_val();
+        const text_len = try r1.u32_val();
+        const text_end = std.math.add(u64, text_off, text_len) catch return error.CorruptSegment;
+        if (text_end > hdr.text_len) return error.CorruptSegment;
+        const session_sym = (try r1.sym(nstr_u32, false)).?;
+        const sleeve_sym = try r1.sym(nstr_u32, true);
+        const source_sym = (try r1.sym(nstr_u32, false)).?;
+        const tool_sym = try r1.sym(nstr_u32, true);
+        const harness = try code_to_harness(try r1.var_u64());
+        const role = extract.Role.from_code(try r1.var_u64()) orelse return error.CorruptSegment;
+        const nfiles_u64 = try r1.var_u64();
+        if (nfiles_u64 > r1.b.len - r1.i) return error.CorruptSegment;
+        const nfiles: usize = @intCast(nfiles_u64);
+        const files = try gpa.alloc(u32, nfiles);
+        errdefer gpa.free(files);
+        for (0..nfiles) |fi| {
+            files[fi] = (try r1.sym(nstr_u32, false)).?;
+        }
+        total_doc_len = std.math.add(u64, total_doc_len, doc_len) catch return error.CorruptSegment;
+        docs.appendAssumeCapacity(.{
+            .id = id,
+            .time_ms = time_ms,
+            .offset = offset,
+            .turn = turn,
+            .len = doc_len,
+            .text_off = text_off,
+            .text_len = text_len,
+            .session_sym = session_sym,
+            .sleeve_sym = sleeve_sym,
+            .source_sym = source_sym,
+            .tool_sym = tool_sym,
+            .harness = harness,
+            .role = role,
+            .file_syms = files,
+        });
+        text_off = text_end;
+    }
+    if (!r1.done() or text_off != hdr.text_len) return error.CorruptSegment;
+
+    return .{
+        .strings = try strings.toOwnedSlice(gpa),
+        .docs = try docs.toOwnedSlice(gpa),
+        .total_doc_len = total_doc_len,
+    };
+}
+
+pub fn free_strings_and_docs(gpa: std.mem.Allocator, sd: *StringsAndDocs) void {
+    for (sd.strings) |s| gpa.free(s);
+    gpa.free(sd.strings);
+    for (sd.docs) |d| gpa.free(d.file_syms);
+    gpa.free(sd.docs);
+}
+
+pub fn read_doc_text_positional(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    hdr: SegmentHeader,
+    text_off: u64,
+    text_len: u32,
+) ![]u8 {
+    if (hdr.file_len < seg_header_len + seg_footer_len) return error.CorruptSegment;
+    const body = hdr.file_len - seg_footer_len;
+    const text_end = std.math.add(u64, text_off, text_len) catch return error.CorruptSegment;
+    if (text_end > hdr.text_len) return error.CorruptSegment;
+    const file_off = std.math.add(u64, hdr.text_off, text_off) catch return error.CorruptSegment;
+    const file_end = std.math.add(u64, file_off, text_len) catch return error.CorruptSegment;
+    if (file_end > body) return error.CorruptSegment;
+    const buf = try read_section_positional(gpa, io, file, file_off, text_len, max_section_bytes);
+    errdefer gpa.free(buf);
+    if (!std.unicode.utf8ValidateSlice(buf)) return error.CorruptSegment;
+    return buf;
+}
+
+pub fn decode_matching_postings(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    hdr: SegmentHeader,
+    entry: PostEntry,
+) ![]PostingHit {
+    if (hdr.file_len < seg_header_len + seg_footer_len) return error.CorruptSegment;
+    if (hdr.ndocs > std.math.maxInt(u32)) return error.CorruptSegment;
+    if (entry.df == 0) return error.CorruptSegment;
+    const body = hdr.file_len - seg_footer_len;
+    const post_end = std.math.add(u64, entry.off, entry.len) catch return error.CorruptSegment;
+    if (post_end > hdr.post_len) return error.CorruptSegment;
+    const file_off = std.math.add(u64, hdr.post_off, entry.off) catch return error.CorruptSegment;
+    const file_end = std.math.add(u64, file_off, entry.len) catch return error.CorruptSegment;
+    if (file_end > body) return error.CorruptSegment;
+    const raw = try read_section_positional(gpa, io, file, file_off, entry.len, max_section_bytes);
+    defer gpa.free(raw);
+    const hits = try walk_postings(gpa, raw, @intCast(hdr.ndocs));
+    errdefer {
+        for (hits) |h| gpa.free(h.positions);
+        gpa.free(hits);
+    }
+    if (hits.len != entry.df) return error.CorruptSegment;
+    return hits;
+}
+
 pub fn decode_segment(gpa: std.mem.Allocator, b: []const u8) !Segment {
-    if (b.len < seg_header_len + seg_footer_len) return error.CorruptSegment;
+    if (b.len < seg_header_len + seg_footer_len or b.len > max_segment_bytes) return error.CorruptSegment;
     const body = b.len - seg_footer_len;
     if (!std.mem.eql(u8, b[b.len - 4 ..], footer_magic)) return error.CorruptSegment;
     if (std.mem.readInt(u64, b[body..][0..8], .little) != body) return error.CorruptSegment;
@@ -625,59 +982,104 @@ pub const SearchHit = struct {
     highlights: []const HighlightSpan,
 };
 
-pub fn parse_query_terms(arena: std.mem.Allocator, text: []const u8, mode: QueryMode) ![]const []const []const u8 {
-    var out: std.ArrayList([]const []const u8) = .empty;
-    var quote_idx: usize = 0;
-    var chunks = std.mem.splitScalar(u8, text, '"');
+pub const QWord = struct {
+    term: []const u8,
+    offset: u32,
+};
+
+pub fn parse_query_terms(arena: std.mem.Allocator, text: []const u8, mode: QueryMode) ![]const []const QWord {
+    const RawWord = struct { term: []const u8, pos: u32 };
     const RunAcc = struct {
         arena: std.mem.Allocator,
-        runs: *std.ArrayList(std.ArrayList([]const u8)),
+        runs: *std.ArrayList(std.ArrayList(RawWord)),
         fn cb(ctx: @This(), tok: token.Tok) anyerror!void {
             if (tok.whole) return;
             while (ctx.runs.items.len <= tok.run) {
                 try ctx.runs.append(ctx.arena, .empty);
             }
-            try ctx.runs.items[tok.run].append(ctx.arena, try ctx.arena.dupe(u8, tok.term));
+            try ctx.runs.items[tok.run].append(ctx.arena, .{
+                .term = try ctx.arena.dupe(u8, tok.term),
+                .pos = tok.pos,
+            });
         }
     };
 
+    if (mode == .phrase) {
+        var runs: std.ArrayList(std.ArrayList(RawWord)) = .empty;
+        const acc = RunAcc{ .arena = arena, .runs = &runs };
+        _ = try token.tokenize(text, acc, RunAcc.cb);
+
+        var phrase: std.ArrayList(QWord) = .empty;
+        var base_pos: ?u32 = null;
+        for (runs.items) |r| {
+            for (r.items) |w| {
+                const bp = base_pos orelse blk: {
+                    base_pos = w.pos;
+                    break :blk w.pos;
+                };
+                tiger.assert(w.pos >= bp);
+                try phrase.append(arena, .{
+                    .term = w.term,
+                    .offset = w.pos - bp,
+                });
+            }
+        }
+        if (phrase.items.len == 0) return &.{};
+        const single = try arena.alloc([]const QWord, 1);
+        single[0] = phrase.items;
+        return single;
+    }
+
+    var out: std.ArrayList([]const QWord) = .empty;
+    var quote_idx: usize = 0;
+    var chunks = std.mem.splitScalar(u8, text, '"');
     while (chunks.next()) |chunk| : (quote_idx += 1) {
         const quoted = (quote_idx % 2) == 1;
-        var runs: std.ArrayList(std.ArrayList([]const u8)) = .empty;
+        var runs: std.ArrayList(std.ArrayList(RawWord)) = .empty;
         const acc = RunAcc{ .arena = arena, .runs = &runs };
         _ = try token.tokenize(chunk, acc, RunAcc.cb);
 
         if (quoted) {
-            var phrase: std.ArrayList([]const u8) = .empty;
+            var phrase: std.ArrayList(QWord) = .empty;
+            var base_pos: ?u32 = null;
             for (runs.items) |r| {
-                for (r.items) |w| try phrase.append(arena, w);
+                for (r.items) |w| {
+                    const bp = base_pos orelse blk: {
+                        base_pos = w.pos;
+                        break :blk w.pos;
+                    };
+                    tiger.assert(w.pos >= bp);
+                    try phrase.append(arena, .{
+                        .term = w.term,
+                        .offset = w.pos - bp,
+                    });
+                }
             }
             if (phrase.items.len > 0) try out.append(arena, phrase.items);
         } else {
             for (runs.items) |r| {
-                if (r.items.len > 0) try out.append(arena, r.items);
+                if (r.items.len == 0) continue;
+                const bp = r.items[0].pos;
+                const qwords = try arena.alloc(QWord, r.items.len);
+                for (r.items, 0..) |w, wi| {
+                    tiger.assert(w.pos >= bp);
+                    qwords[wi] = .{
+                        .term = w.term,
+                        .offset = w.pos - bp,
+                    };
+                }
+                try out.append(arena, qwords);
             }
         }
-    }
-
-    if (mode == .phrase) {
-        var all_words: std.ArrayList([]const u8) = .empty;
-        for (out.items) |q| {
-            for (q) |w| try all_words.append(arena, w);
-        }
-        if (all_words.items.len == 0) return &.{};
-        const single = try arena.alloc([]const []const u8, 1);
-        single[0] = all_words.items;
-        return single;
     }
 
     return out.items;
 }
 
-pub fn pass_filters(seg: *const Segment, m: SegMeta, f: Filters) bool {
+pub fn pass_filters_meta(strings: []const []const u8, m: SegMeta, f: Filters) bool {
     if (f.sleeves.len > 0) {
         const s_sym = m.sleeve_sym orelse return false;
-        const sl_name = seg.sym(s_sym);
+        const sl_name = strings[s_sym];
         var ok = false;
         for (f.sleeves) |want| {
             if (std.mem.eql(u8, sl_name, want)) {
@@ -688,7 +1090,7 @@ pub fn pass_filters(seg: *const Segment, m: SegMeta, f: Filters) bool {
         if (!ok) return false;
     }
     if (f.session) |want_sess| {
-        if (!std.mem.eql(u8, seg.sym(m.session_sym), want_sess)) return false;
+        if (!std.mem.eql(u8, strings[m.session_sym], want_sess)) return false;
     }
     if (f.harness) |h| {
         if (m.harness != h) return false;
@@ -712,45 +1114,44 @@ pub fn pass_filters(seg: *const Segment, m: SegMeta, f: Filters) bool {
     return true;
 }
 
+pub fn pass_filters(seg: *const Segment, m: SegMeta, f: Filters) bool {
+    return pass_filters_meta(seg.strings, m, f);
+}
+
 pub const DocTf = struct { doc_idx: u32, tf: u32 };
 
-pub fn match_qterm_in_seg(
+pub fn match_qterm_from_postings(
     arena: std.mem.Allocator,
-    seg: *const Segment,
-    qterm: []const []const u8,
+    term_hits: []const ?[]const PostingHit,
+    offsets: []const u32,
 ) ![]const DocTf {
+    tiger.assert(term_hits.len == offsets.len);
+    if (term_hits.len == 0) return &.{};
+    const first_hits = term_hits[0] orelse return &.{};
+    if (first_hits.len == 0) return &.{};
     var res: std.ArrayList(DocTf) = .empty;
-    if (qterm.len == 0) return &.{};
-    if (qterm.len == 1) {
-        const pe = seg.find_term(qterm[0]) orelse return &.{};
-        const phits = try walk_postings(arena, seg.postings_slice(pe), @intCast(seg.docs.len));
-        for (phits) |ph| {
+    if (term_hits.len == 1) {
+        for (first_hits) |ph| {
             try res.append(arena, .{ .doc_idx = ph.doc_idx, .tf = @intCast(ph.positions.len) });
         }
         return res.items;
     }
-
-    const first_pe = seg.find_term(qterm[0]) orelse return &.{};
-    const first_hits = try walk_postings(arena, seg.postings_slice(first_pe), @intCast(seg.docs.len));
-    if (first_hits.len == 0) return &.{};
-
-    var part_hits = try arena.alloc([]const PostingHit, qterm.len);
-    part_hits[0] = first_hits;
-    for (qterm[1..], 1..) |term, k| {
-        const pe = seg.find_term(term) orelse return &.{};
-        part_hits[k] = try walk_postings(arena, seg.postings_slice(pe), @intCast(seg.docs.len));
+    for (term_hits[1..]) |opt| {
+        if (opt == null) return &.{};
     }
-
+    const base_off = offsets[0];
     for (first_hits) |fh| {
         var matched_count: u32 = 0;
         for (fh.positions) |p0| {
             var all_ok = true;
-            for (1..qterm.len) |k| {
-                const want: u32 = std.math.add(u32, p0, @intCast(k)) catch {
+            for (1..term_hits.len) |k| {
+                tiger.assert(offsets[k] >= base_off);
+                const rel = offsets[k] - base_off;
+                const want: u32 = std.math.add(u32, p0, rel) catch {
                     all_ok = false;
                     break;
                 };
-                if (!has_doc_pos(part_hits[k], fh.doc_idx, want)) {
+                if (!has_doc_pos(term_hits[k].?, fh.doc_idx, want)) {
                     all_ok = false;
                     break;
                 }
@@ -762,6 +1163,28 @@ pub fn match_qterm_in_seg(
         }
     }
     return res.items;
+}
+
+pub fn match_qterm_in_seg(
+    arena: std.mem.Allocator,
+    seg: *const Segment,
+    qterm: []const QWord,
+) ![]const DocTf {
+    if (qterm.len == 0) return &.{};
+    const first_pe = seg.find_term(qterm[0].term) orelse return &.{};
+    const first_hits = try walk_postings(arena, seg.postings_slice(first_pe), @intCast(seg.docs.len));
+    if (first_hits.len == 0) return &.{};
+
+    var part_hits = try arena.alloc(?[]const PostingHit, qterm.len);
+    var offsets = try arena.alloc(u32, qterm.len);
+    part_hits[0] = first_hits;
+    offsets[0] = qterm[0].offset;
+    for (qterm[1..], 1..) |qw, k| {
+        const pe = seg.find_term(qw.term) orelse return &.{};
+        part_hits[k] = try walk_postings(arena, seg.postings_slice(pe), @intCast(seg.docs.len));
+        offsets[k] = qw.offset;
+    }
+    return match_qterm_from_postings(arena, part_hits, offsets);
 }
 
 fn has_doc_pos(hits: []const PostingHit, doc_idx: u32, want_pos: u32) bool {
@@ -1003,7 +1426,7 @@ pub fn bm25_search(
     const out_n = @min(limit, ranked.items.len);
     var words: std.ArrayList([]const u8) = .empty;
     for (qterms) |qt| {
-        for (qt) |w| try words.append(arena, w);
+        for (qt) |w| try words.append(arena, w.term);
     }
 
     var hits = try arena.alloc(SearchHit, out_n);

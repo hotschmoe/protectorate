@@ -64,6 +64,28 @@ abstract class HubClient {
   Future<Preview> registerPreview(RegisterPreviewRequest req);
   Future<void> stopPreview(String idOrName);
   Future<HubPruneResult> hubPrune({bool dryRun = false, bool compactHistory = true});
+  Future<ExtensionList> listExtensions();
+  Future<ExtensionInfo> installExtension(InstallExtensionRequest req);
+  Future<void> removeExtension(String name);
+  Future<RunExtensionResult> runExtension(String name, {Object? input});
+  Future<SleeveDiff> getSleeveDiff(String sleeveId, {bool statOnly = false});
+  Future<RebuildHistoryResult> rebuildHistory();
+  Future<TerminalStatus> takeoverTerminal(
+    String sleeveId, {
+    int cols = 120,
+    int rows = 36,
+    bool shell = false,
+    bool replace = false,
+  });
+  Future<TerminalChunk> readTerminal(
+    String sleeveId, {
+    int offset = 0,
+    int maxBytes = 65536,
+    int waitMs = 1000,
+  });
+  Future<void> writeTerminal(String sleeveId, String dataB64);
+  Future<void> resizeTerminal(String sleeveId, int cols, int rows);
+  Future<void> closeTerminal(String sleeveId, {bool resumeHeadless = false});
   Future<void> markEventsRead();
 
   void close();

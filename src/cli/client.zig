@@ -3,6 +3,11 @@ const builtin = @import("builtin");
 const tiger = @import("../tiger.zig");
 const schema = @import("../api/schema.zig");
 
+fn non_empty(val: ?[]const u8) ?[]const u8 {
+    const s = val orelse return null;
+    return if (s.len > 0) s else null;
+}
+
 fn resolve_home_path(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, override: ?[]const u8) ![]u8 {
     if (override) |o| return gpa.dupe(u8, o);
     if (env.get("PROTECTORATE_HOME")) |e| return gpa.dupe(u8, e);
@@ -50,7 +55,9 @@ pub const Client = struct {
         defer arena_st.deinit();
         const a = arena_st.allocator();
 
-        var resolved_url: ?[]const u8 = opts.url orelse env.get("PROTECTORATE_URL");
+        var resolved_url: ?[]const u8 = non_empty(opts.url) orelse
+            non_empty(env.get("PROTECTORATE_URL")) orelse
+            non_empty(env.get("PROTECTORATE_HUB"));
         var resolved_tok: ?[]const u8 = opts.token orelse env.get("PROTECTORATE_TOKEN");
         if (resolved_tok == null) {
             if (opts.token_file) |tf| {
@@ -117,6 +124,18 @@ pub const Client = struct {
         if (std.mem.eql(u8, method, "InstallExtension") or std.mem.eql(u8, method, "RemoveExtension")) {
             return 330;
         }
+        if (std.mem.eql(u8, method, "RebuildHistory")) {
+            return 180;
+        }
+        if (std.mem.eql(u8, method, "ListNodeFiles")) {
+            return 45;
+        }
+        if (std.mem.eql(u8, method, "TakeoverTerminal") or
+            std.mem.eql(u8, method, "ReadTerminal") or
+            std.mem.eql(u8, method, "CloseTerminal"))
+        {
+            return 30;
+        }
         const long_methods = [_][]const u8{
             "Wait",
             "EnvoyWait",
@@ -126,7 +145,6 @@ pub const Client = struct {
             "UpdateHub",
             "UpdateNodes",
             "UpdateHarnesses",
-            "TakeoverTerminal",
             "GetDoctor",
             "AcquireLease",
             "GitPush",
@@ -141,7 +159,30 @@ pub const Client = struct {
     }
 
     fn apply_socket_timeout(fd: std.Io.net.Socket.Handle, secs: i64) void {
-        if (comptime builtin.os.tag == .windows) return;
+        if (comptime builtin.os.tag == .windows) {
+            const win_ws = struct {
+                extern "ws2_32" fn setsockopt(
+                    s: usize,
+                    level: c_int,
+                    optname: c_int,
+                    optval: *const anyopaque,
+                    optlen: c_int,
+                ) callconv(.winapi) c_int;
+            };
+            const sock: usize = switch (@typeInfo(std.Io.net.Socket.Handle)) {
+                .pointer => @intFromPtr(fd),
+                .int => @intCast(fd),
+                else => return,
+            };
+            const sol_socket: c_int = 0xffff;
+            const so_sndtimeo: c_int = 0x1005;
+            const so_rcvtimeo: c_int = 0x1006;
+            const ms_i64 = secs *| 1000;
+            const ms: u32 = @intCast(@min(@as(i64, std.math.maxInt(u32)), @max(@as(i64, 1), ms_i64)));
+            _ = win_ws.setsockopt(sock, sol_socket, so_rcvtimeo, @ptrCast(&ms), @sizeOf(u32));
+            _ = win_ws.setsockopt(sock, sol_socket, so_sndtimeo, @ptrCast(&ms), @sizeOf(u32));
+            return;
+        }
         const tv: std.posix.timeval = .{
             .sec = @intCast(secs),
             .usec = 0,
@@ -212,7 +253,7 @@ pub const Client = struct {
         };
 
         return .{
-            .status = @intFromEnum(response.head.status),
+            .status = @backingInt(response.head.status),
             .body = try arena.dupe(u8, out.written()),
         };
     }

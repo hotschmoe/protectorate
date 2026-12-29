@@ -756,6 +756,142 @@ pub const Runner = struct {
         };
     }
 
+    pub fn list_files(self: *Runner, arena: std.mem.Allocator, req: msg.ListFiles) !msg.ListFilesReply {
+        if (req.path.len == 0 or req.path.len > 4096) return error.InvalidPath;
+        if (std.mem.findScalar(u8, req.path, 0) != null) return error.InvalidPath;
+        if (!std.fs.path.isAbsolute(req.path)) {
+            var segs = std.mem.tokenizeAny(u8, req.path, "/\\");
+            while (segs.next()) |seg| {
+                if (std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+            }
+        }
+
+        const real_root = try std.Io.Dir.cwd().realPathFileAlloc(self.io, req.path, arena);
+        var root_dir = try std.Io.Dir.cwd().openDir(self.io, real_root, .{ .iterate = true });
+        defer root_dir.close(self.io);
+
+        const max_depth: usize = @intCast(@max(@as(u32, 1), @min(req.max_depth, @as(u32, list_files_max_depth_cap))));
+        const max_entries: usize = @intCast(@max(@as(u32, 1), @min(req.max_entries, @as(u32, list_files_max_entries_cap))));
+
+        var entries: std.ArrayList(msg.FileEntry) = .empty;
+        var stack: std.ArrayList(ListDirFrame) = .empty;
+        try stack.append(arena, .{
+            .rel_prefix = "",
+            .depth = 0,
+            .rules = null,
+        });
+
+        var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var visited_dirs: usize = 1;
+        var examined: usize = 0;
+        var approx_bytes: usize = json_escaped_len(real_root) + 256;
+        var truncated = approx_bytes > list_files_reply_budget;
+        var stop = truncated;
+
+        while (stack.items.len > 0 and !stop) {
+            const frame = stack.pop().?;
+            const is_root = frame.rel_prefix.len == 0;
+            var owned_dir: ?std.Io.Dir = null;
+            defer if (owned_dir) |*d| d.close(self.io);
+
+            const cur_dir = if (is_root) root_dir else blk: {
+                const opened = open_rel_dir_nofollow(self.io, root_dir, frame.rel_prefix) catch {
+                    truncated = true;
+                    continue;
+                };
+                owned_dir = opened;
+                break :blk owned_dir.?;
+            };
+
+            const gi = try read_gitignore(arena, self.io, cur_dir, frame.rel_prefix, frame.rules);
+            if (gi.truncated) truncated = true;
+            const active_rules = gi.rules;
+
+            var iter = cur_dir.iterate();
+            while (true) {
+                const maybe_entry = iter.next(self.io) catch {
+                    truncated = true;
+                    break;
+                };
+                const entry = maybe_entry orelse break;
+
+                if (examined >= list_files_max_examined_entries) {
+                    truncated = true;
+                    stop = true;
+                    break;
+                }
+                examined += 1;
+
+                if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+                if (!req.include_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
+                if (entry.kind == .directory and is_default_ignored_dir(entry.name)) continue;
+
+                const kind_str: []const u8 = switch (entry.kind) {
+                    .file => "file",
+                    .directory => "dir",
+                    .sym_link => "symlink",
+                    else => continue,
+                };
+
+                const rel_path = build_rel_path(&rel_buf, frame.rel_prefix, entry.name) orelse {
+                    truncated = true;
+                    continue;
+                };
+
+                if (is_gitignored(active_rules, rel_path, entry.kind == .directory)) continue;
+
+                const entry_cost = json_escaped_len(rel_path) + json_escaped_len(kind_str) + 64;
+                if (entries.items.len >= max_entries or approx_bytes +| entry_cost > list_files_reply_budget) {
+                    truncated = true;
+                    stop = true;
+                    break;
+                }
+
+                const size: u64 = if (entry.kind == .file) blk: {
+                    const st = cur_dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch {
+                        truncated = true;
+                        break :blk 0;
+                    };
+                    break :blk st.size;
+                } else 0;
+
+                const rel_dup = try arena.dupe(u8, rel_path);
+                try entries.append(arena, .{
+                    .path = rel_dup,
+                    .kind = kind_str,
+                    .size = size,
+                });
+                approx_bytes +|= entry_cost;
+
+                if (entry.kind == .directory and frame.depth + 1 < max_depth) {
+                    if (visited_dirs >= list_files_max_visited_dirs) {
+                        truncated = true;
+                        stop = true;
+                        break;
+                    }
+                    visited_dirs += 1;
+                    try stack.append(arena, .{
+                        .rel_prefix = rel_dup,
+                        .depth = frame.depth + 1,
+                        .rules = active_rules,
+                    });
+                }
+            }
+        }
+
+        std.mem.sort(msg.FileEntry, entries.items, {}, struct {
+            fn less(_: void, a: msg.FileEntry, b: msg.FileEntry) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.less);
+
+        return .{
+            .root = real_root,
+            .entries = entries.items,
+            .truncated = truncated,
+        };
+    }
+
     fn ensure_supervisor(self: *Runner) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1431,4 +1567,434 @@ fn collect_artifacts(job: *JobEntry) void {
         };
         job.mu.unlock(job.io);
     }
+}
+
+const list_files_max_depth_cap: usize = 16;
+const list_files_max_entries_cap: usize = 2000;
+const list_files_max_visited_dirs: usize = 4096;
+const list_files_max_examined_entries: usize = 32_768;
+const list_files_gitignore_max_bytes: usize = 64 * 1024;
+const list_files_gitignore_max_rules: usize = 256;
+const list_files_reply_budget: usize = limits.fleet_control_reply_max - 64 * 1024;
+const max_glob_pattern_len: usize = 256;
+const max_glob_text_len: usize = 1024;
+const max_glob_steps: usize = 4096;
+
+const GitignoreRule = struct {
+    pattern: []const u8,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+};
+
+const RuleNode = struct {
+    parent: ?*const RuleNode,
+    base_rel: []const u8,
+    rules: []const GitignoreRule,
+};
+
+const ListDirFrame = struct {
+    rel_prefix: []const u8,
+    depth: usize,
+    rules: ?*const RuleNode,
+};
+
+fn is_default_ignored_dir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or
+        std.mem.eql(u8, name, "node_modules") or
+        std.mem.eql(u8, name, ".zig-cache") or
+        std.mem.eql(u8, name, "zig-out") or
+        std.mem.eql(u8, name, "target") or
+        std.mem.eql(u8, name, ".dart_tool") or
+        std.mem.eql(u8, name, "__pycache__");
+}
+
+fn json_escaped_len(s: []const u8) usize {
+    var len: usize = 2;
+    for (s) |c| {
+        len += switch (c) {
+            '"', '\\', 0x08, 0x0c, '\n', '\r', '\t' => 2,
+            0x00...0x07, 0x0b, 0x0e...0x1f => 6,
+            else => 1,
+        };
+    }
+    return len;
+}
+
+fn build_rel_path(buf: []u8, prefix: []const u8, name: []const u8) ?[]const u8 {
+    const need_slash: usize = if (prefix.len == 0) 0 else 1;
+    const total = prefix.len +| need_slash +| name.len;
+    if (total > buf.len) return null;
+    if (prefix.len > 0) {
+        @memcpy(buf[0..prefix.len], prefix);
+        buf[prefix.len] = '/';
+    }
+    const name_dst = buf[prefix.len + need_slash .. total];
+    @memcpy(name_dst, name);
+    if (comptime builtin.os.tag == .windows) {
+        for (name_dst) |*c| {
+            if (c.* == '\\') c.* = '/';
+        }
+    }
+    return buf[0..total];
+}
+
+fn open_rel_dir_nofollow(io: std.Io, root_dir: std.Io.Dir, rel_prefix: []const u8) !std.Io.Dir {
+    var it = std.mem.tokenizeScalar(u8, rel_prefix, '/');
+    var cur = root_dir;
+    var owned = false;
+    errdefer if (owned) cur.close(io);
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.InvalidPath;
+        }
+        const is_last = it.peek() == null;
+        const next = try cur.openDir(io, seg, .{
+            .iterate = is_last,
+            .follow_symlinks = false,
+        });
+        if (owned) cur.close(io);
+        cur = next;
+        owned = true;
+    }
+    if (!owned) return error.InvalidPath;
+    return cur;
+}
+
+const GitignoreReadResult = struct {
+    rules: ?*const RuleNode,
+    truncated: bool,
+};
+
+fn read_gitignore(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    base_rel: []const u8,
+    parent_rules: ?*const RuleNode,
+) !GitignoreReadResult {
+    var f = dir.openFile(io, ".gitignore", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .{ .rules = parent_rules, .truncated = false },
+        else => return .{ .rules = parent_rules, .truncated = true },
+    };
+    defer f.close(io);
+    const st = f.stat(io) catch return .{ .rules = parent_rules, .truncated = true };
+    if (st.kind != .file) return .{ .rules = parent_rules, .truncated = true };
+    var gi_truncated = st.size > @as(u64, list_files_gitignore_max_bytes);
+    const to_read: usize = @intCast(@min(st.size, @as(u64, list_files_gitignore_max_bytes)));
+    if (to_read == 0) return .{ .rules = parent_rules, .truncated = false };
+    const buf = try arena.alloc(u8, to_read);
+    const n = f.readPositionalAll(io, buf, 0) catch return .{ .rules = parent_rules, .truncated = true };
+    if (n < to_read) gi_truncated = true;
+    var content = buf[0..n];
+    if (gi_truncated) {
+        if (std.mem.findScalarLast(u8, content, '\n')) |nl| {
+            content = content[0..nl];
+        } else {
+            return .{ .rules = parent_rules, .truncated = true };
+        }
+    }
+    const parsed = try parse_gitignore(arena, content);
+    if (parsed.truncated) gi_truncated = true;
+    if (parsed.rules.len == 0) return .{ .rules = parent_rules, .truncated = gi_truncated };
+    const node = try arena.create(RuleNode);
+    node.* = .{
+        .parent = parent_rules,
+        .base_rel = base_rel,
+        .rules = parsed.rules,
+    };
+    return .{ .rules = node, .truncated = gi_truncated };
+}
+
+const ParsedGitignore = struct {
+    rules: []const GitignoreRule,
+    truncated: bool,
+};
+
+fn parse_gitignore(arena: std.mem.Allocator, raw: []const u8) !ParsedGitignore {
+    var rules: std.ArrayList(GitignoreRule) = .empty;
+    var truncated = false;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        var line = raw_line;
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        while (line.len > 0 and line[line.len - 1] == ' ') {
+            if (line.len >= 2 and line[line.len - 2] == '\\') break;
+            line = line[0 .. line.len - 1];
+        }
+        if (line.len == 0 or line[0] == '#') continue;
+
+        if (rules.items.len >= list_files_gitignore_max_rules) {
+            truncated = true;
+            break;
+        }
+
+        var negated = false;
+        if (line[0] == '!') {
+            negated = true;
+            line = line[1..];
+            if (line.len == 0) continue;
+        }
+        if (line.len >= 2 and line[0] == '\\' and (line[1] == '#' or line[1] == '!')) {
+            line = line[1..];
+        }
+
+        var dir_only = false;
+        if (line[line.len - 1] == '/') {
+            dir_only = true;
+            while (line.len > 0 and line[line.len - 1] == '/') line = line[0 .. line.len - 1];
+            if (line.len == 0) continue;
+        }
+
+        var anchored = false;
+        if (line[0] == '/') {
+            anchored = true;
+            while (line.len > 0 and line[0] == '/') line = line[1..];
+            if (line.len == 0) continue;
+        } else if (std.mem.findScalar(u8, line, '/') != null) {
+            anchored = true;
+        }
+
+        try rules.append(arena, .{
+            .pattern = line,
+            .negated = negated,
+            .dir_only = dir_only,
+            .anchored = anchored,
+        });
+    }
+    return .{ .rules = rules.items, .truncated = truncated };
+}
+
+fn is_gitignored(rules_opt: ?*const RuleNode, rel_path: []const u8, is_dir: bool) bool {
+    var chain: [list_files_max_depth_cap + 2]*const RuleNode = undefined;
+    var count: usize = 0;
+    var cur = rules_opt;
+    while (cur) |node| {
+        if (count >= chain.len) break;
+        chain[count] = node;
+        count += 1;
+        cur = node.parent;
+    }
+    if (count == 0) return false;
+
+    var ignored = false;
+    var idx = count;
+    while (idx > 0) {
+        idx -= 1;
+        const node = chain[idx];
+        const sub_rel = if (node.base_rel.len == 0)
+            rel_path
+        else blk: {
+            if (!std.mem.startsWith(u8, rel_path, node.base_rel)) continue;
+            if (rel_path.len <= node.base_rel.len or rel_path[node.base_rel.len] != '/') continue;
+            break :blk rel_path[node.base_rel.len + 1 ..];
+        };
+        const base_name = if (std.mem.findScalarLast(u8, sub_rel, '/')) |slash|
+            sub_rel[slash + 1 ..]
+        else
+            sub_rel;
+
+        for (node.rules) |rule| {
+            if (rule.dir_only and !is_dir) continue;
+            const target = if (rule.anchored) sub_rel else base_name;
+            if (gitignore_glob_match(rule.pattern, target)) {
+                ignored = !rule.negated;
+            }
+        }
+    }
+    return ignored;
+}
+
+const GlobClass = struct {
+    end: usize,
+    negated: bool,
+    content: []const u8,
+};
+
+fn parse_glob_class(pat: []const u8, start: usize) ?GlobClass {
+    tiger.assert(start < pat.len and pat[start] == '[');
+    var i = start + 1;
+    if (i >= pat.len) return null;
+    var negated = false;
+    if (pat[i] == '!' or pat[i] == '^') {
+        negated = true;
+        i += 1;
+        if (i >= pat.len) return null;
+    }
+    const content_start = i;
+    if (pat[i] == ']') i += 1;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i] == '\\' and i + 1 < pat.len) {
+            i += 1;
+            continue;
+        }
+        if (pat[i] == ']') {
+            return .{
+                .end = i + 1,
+                .negated = negated,
+                .content = pat[content_start..i],
+            };
+        }
+    }
+    return null;
+}
+
+fn match_glob_class(content: []const u8, negated: bool, ch: u8) bool {
+    if (ch == '/') return false;
+    var matched = false;
+    var i: usize = 0;
+    while (i < content.len) {
+        const lo: u8 = if (content[i] == '\\' and i + 1 < content.len) blk: {
+            const c = content[i + 1];
+            i += 2;
+            break :blk c;
+        } else blk: {
+            const c = content[i];
+            i += 1;
+            break :blk c;
+        };
+        if (i + 1 < content.len and content[i] == '-') {
+            const hi: u8 = if (content[i + 1] == '\\' and i + 2 < content.len) blk: {
+                const c = content[i + 2];
+                i += 3;
+                break :blk c;
+            } else blk: {
+                const c = content[i + 1];
+                i += 2;
+                break :blk c;
+            };
+            if (lo <= hi and ch >= lo and ch <= hi) matched = true;
+        } else if (ch == lo) {
+            matched = true;
+        }
+    }
+    return if (negated) !matched else matched;
+}
+
+fn gitignore_glob_match(pat: []const u8, text: []const u8) bool {
+    if (pat.len > max_glob_pattern_len or text.len > max_glob_text_len) return false;
+
+    var dp: [2][max_glob_text_len + 1]bool = .{
+        @splat(false),
+        @splat(false),
+    };
+    var cur_idx: usize = 0;
+    dp[cur_idx][0] = true;
+
+    var pi: usize = 0;
+    var steps: usize = 0;
+    while (pi < pat.len) {
+        const next_idx: usize = 1 - cur_idx;
+        const cur = dp[cur_idx][0 .. text.len + 1];
+        const next = dp[next_idx][0 .. text.len + 1];
+        @memset(next, false);
+
+        if (pi + 1 < pat.len and pat[pi] == '*' and pat[pi + 1] == '*') {
+            var next_pi = pi + 2;
+            while (next_pi < pat.len and pat[next_pi] == '*') : (next_pi += 1) {}
+            if (next_pi < pat.len and pat[next_pi] == '/') {
+                // `**/` matches zero or more complete path components ending in '/'.
+                var active = false;
+                for (0..text.len + 1) |ti| {
+                    if (cur[ti]) {
+                        steps += 1;
+                        if (steps > max_glob_steps) return false;
+                        active = true;
+                        next[ti] = true;
+                    }
+                    if (active and ti < text.len and text[ti] == '/') {
+                        next[ti + 1] = true;
+                    }
+                }
+                pi = next_pi + 1;
+            } else {
+                // `**` matches zero or more bytes including '/'.
+                var active = false;
+                for (0..text.len + 1) |ti| {
+                    if (cur[ti]) {
+                        steps += 1;
+                        if (steps > max_glob_steps) return false;
+                        active = true;
+                    }
+                    if (active) next[ti] = true;
+                }
+                pi = next_pi;
+            }
+        } else if (pat[pi] == '*') {
+            // Single `*` matches zero or more non-'/' bytes without clobbering `**` state.
+            var active = false;
+            for (0..text.len + 1) |ti| {
+                if (cur[ti]) {
+                    steps += 1;
+                    if (steps > max_glob_steps) return false;
+                    active = true;
+                }
+                if (active) next[ti] = true;
+                if (ti < text.len and text[ti] == '/') active = false;
+            }
+            pi += 1;
+        } else if (pat[pi] == '?') {
+            for (0..text.len) |ti| {
+                if (!cur[ti]) continue;
+                steps += 1;
+                if (steps > max_glob_steps) return false;
+                if (text[ti] != '/') next[ti + 1] = true;
+            }
+            pi += 1;
+        } else if (pat[pi] == '\\') {
+            const lit: u8 = if (pi + 1 < pat.len) blk: {
+                const c = pat[pi + 1];
+                pi += 2;
+                break :blk c;
+            } else blk: {
+                pi += 1;
+                break :blk '\\';
+            };
+            for (0..text.len) |ti| {
+                if (!cur[ti]) continue;
+                steps += 1;
+                if (steps > max_glob_steps) return false;
+                if (text[ti] == lit) next[ti + 1] = true;
+            }
+        } else if (pat[pi] == '[') {
+            if (parse_glob_class(pat, pi)) |cls| {
+                for (0..text.len) |ti| {
+                    if (!cur[ti]) continue;
+                    steps += 1;
+                    if (steps > max_glob_steps) return false;
+                    if (match_glob_class(cls.content, cls.negated, text[ti])) next[ti + 1] = true;
+                }
+                pi = cls.end;
+            } else {
+                for (0..text.len) |ti| {
+                    if (!cur[ti]) continue;
+                    steps += 1;
+                    if (steps > max_glob_steps) return false;
+                    if (text[ti] == '[') next[ti + 1] = true;
+                }
+                pi += 1;
+            }
+        } else {
+            const lit = pat[pi];
+            for (0..text.len) |ti| {
+                if (!cur[ti]) continue;
+                steps += 1;
+                if (steps > max_glob_steps) return false;
+                if (text[ti] == lit) next[ti + 1] = true;
+            }
+            pi += 1;
+        }
+
+        var any = false;
+        for (next) |ok| {
+            if (ok) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return false;
+        cur_idx = next_idx;
+    }
+
+    return dp[cur_idx][text.len];
 }

@@ -2871,6 +2871,9 @@ final class ExtensionInfo {
     required this.timeoutMs,
     required this.memoryMaxBytes,
     this.allowSleeves = false,
+    this.network = false,
+    this.scopes = const <String>[],
+    this.generation = 0,
     this.uiDir,
     this.previewName,
     required this.installedAt,
@@ -2887,6 +2890,9 @@ final class ExtensionInfo {
       timeoutMs: _int(j['timeout_ms'], 'ExtensionInfo.timeout_ms'),
       memoryMaxBytes: _int(j['memory_max_bytes'], 'ExtensionInfo.memory_max_bytes'),
       allowSleeves: _or(j['allow_sleeves'], false, (e0) => _bool(e0, 'ExtensionInfo.allow_sleeves')),
+      network: _or(j['network'], false, (e0) => _bool(e0, 'ExtensionInfo.network')),
+      scopes: _or(j['scopes'], const <String>[], (e0) => _list(e0, 'ExtensionInfo.scopes', (e0) => _string(e0, 'ExtensionInfo.scopes'))),
+      generation: _or(j['generation'], 0, (e0) => _int(e0, 'ExtensionInfo.generation')),
       uiDir: _opt(j['ui_dir'], (e0) => _string(e0, 'ExtensionInfo.ui_dir')),
       previewName: _opt(j['preview_name'], (e0) => _string(e0, 'ExtensionInfo.preview_name')),
       installedAt: _time(j['installed_at_ms'], 'ExtensionInfo.installed_at_ms'),
@@ -2908,6 +2914,12 @@ final class ExtensionInfo {
 
   final bool allowSleeves;
 
+  final bool network;
+
+  final List<String> scopes;
+
+  final int generation;
+
   final String? uiDir;
 
   final String? previewName;
@@ -2924,6 +2936,9 @@ final class ExtensionInfo {
     'timeout_ms': timeoutMs,
     'memory_max_bytes': memoryMaxBytes,
     'allow_sleeves': allowSleeves,
+    'network': network,
+    'scopes': scopes,
+    'generation': generation,
     if (uiDir case final v?) 'ui_dir': v,
     if (previewName case final v?) 'preview_name': v,
     'installed_at_ms': installedAt.millisecondsSinceEpoch,
@@ -4592,6 +4607,45 @@ final class ListJobsRequest {
   };
 }
 
+final class ListNodeFilesRequest {
+  const ListNodeFilesRequest({
+    required this.nodeId,
+    this.path = '.',
+    this.maxEntries = 500,
+    this.maxDepth = 8,
+    this.includeHidden = false,
+  });
+
+  factory ListNodeFilesRequest.fromJson(Object? json) {
+    final j = _object(json, 'ListNodeFilesRequest');
+    return ListNodeFilesRequest(
+      nodeId: _string(j['node_id'], 'ListNodeFilesRequest.node_id'),
+      path: _or(j['path'], '.', (e0) => _string(e0, 'ListNodeFilesRequest.path')),
+      maxEntries: _or(j['max_entries'], 500, (e0) => _int(e0, 'ListNodeFilesRequest.max_entries')),
+      maxDepth: _or(j['max_depth'], 8, (e0) => _int(e0, 'ListNodeFilesRequest.max_depth')),
+      includeHidden: _or(j['include_hidden'], false, (e0) => _bool(e0, 'ListNodeFilesRequest.include_hidden')),
+    );
+  }
+
+  final String nodeId;
+
+  final String path;
+
+  final int maxEntries;
+
+  final int maxDepth;
+
+  final bool includeHidden;
+
+  Map<String, Object?> toJson() => {
+    'node_id': nodeId,
+    'path': path,
+    'max_entries': maxEntries,
+    'max_depth': maxDepth,
+    'include_hidden': includeHidden,
+  };
+}
+
 final class ListeningPort {
   const ListeningPort({
     required this.port,
@@ -4882,6 +4936,69 @@ final class NodeAdmission {
     if (quarantined case final v?) 'quarantined': v,
     'grants': [for (final e in grants) e.toJson()],
     'queue': [for (final e in queue) e.toJson()],
+  };
+}
+
+final class NodeFileEntry {
+  const NodeFileEntry({
+    required this.path,
+    required this.kind,
+    this.size = 0,
+  });
+
+  factory NodeFileEntry.fromJson(Object? json) {
+    final j = _object(json, 'NodeFileEntry');
+    return NodeFileEntry(
+      path: _string(j['path'], 'NodeFileEntry.path'),
+      kind: _string(j['kind'], 'NodeFileEntry.kind'),
+      size: _or(j['size'], 0, (e0) => _int(e0, 'NodeFileEntry.size')),
+    );
+  }
+
+  final String path;
+
+  final String kind;
+
+  final int size;
+
+  Map<String, Object?> toJson() => {
+    'path': path,
+    'kind': kind,
+    'size': size,
+  };
+}
+
+final class NodeFileList {
+  const NodeFileList({
+    required this.nodeId,
+    required this.root,
+    this.entries = const <NodeFileEntry>[],
+    this.truncated = false,
+  });
+
+  factory NodeFileList.fromJson(Object? json) {
+    final j = _object(json, 'NodeFileList');
+    return NodeFileList(
+      nodeId: _string(j['node_id'], 'NodeFileList.node_id'),
+      root: _string(j['root'], 'NodeFileList.root'),
+      entries: _or(j['entries'], const <NodeFileEntry>[], (e0) => _list(e0, 'NodeFileList.entries', NodeFileEntry.fromJson)),
+      truncated: _or(j['truncated'], false, (e0) => _bool(e0, 'NodeFileList.truncated')),
+    );
+  }
+
+  final String nodeId;
+
+  final String root;
+
+  final List<NodeFileEntry> entries;
+
+  final bool truncated;
+
+  Map<String, Object?> toJson() => {
+    'node_id': nodeId,
+    'root': root,
+    'entries': [for (final e in entries) e.toJson()],
+    'truncated': truncated,
   };
 }
 
@@ -5746,6 +5863,74 @@ final class ReadHistoryRequest {
   };
 }
 
+final class ReadTerminalRequest {
+  const ReadTerminalRequest({
+    required this.sleeveId,
+    this.offset = 0,
+    this.maxBytes = 65536,
+    this.waitMs = 1000,
+  });
+
+  factory ReadTerminalRequest.fromJson(Object? json) {
+    final j = _object(json, 'ReadTerminalRequest');
+    return ReadTerminalRequest(
+      sleeveId: _string(j['sleeve_id'], 'ReadTerminalRequest.sleeve_id'),
+      offset: _or(j['offset'], 0, (e0) => _int(e0, 'ReadTerminalRequest.offset')),
+      maxBytes: _or(j['max_bytes'], 65536, (e0) => _int(e0, 'ReadTerminalRequest.max_bytes')),
+      waitMs: _or(j['wait_ms'], 1000, (e0) => _int(e0, 'ReadTerminalRequest.wait_ms')),
+    );
+  }
+
+  final String sleeveId;
+
+  final int offset;
+
+  final int maxBytes;
+
+  final int waitMs;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'offset': offset,
+    'max_bytes': maxBytes,
+    'wait_ms': waitMs,
+  };
+}
+
+final class RebuildHistoryResult {
+  const RebuildHistoryResult({
+    this.removedSegments = 0,
+    this.newSegments = 0,
+    this.indexedDocs = 0,
+    this.bytesFreed = 0,
+  });
+
+  factory RebuildHistoryResult.fromJson(Object? json) {
+    final j = _object(json, 'RebuildHistoryResult');
+    return RebuildHistoryResult(
+      removedSegments: _or(j['removed_segments'], 0, (e0) => _int(e0, 'RebuildHistoryResult.removed_segments')),
+      newSegments: _or(j['new_segments'], 0, (e0) => _int(e0, 'RebuildHistoryResult.new_segments')),
+      indexedDocs: _or(j['indexed_docs'], 0, (e0) => _int(e0, 'RebuildHistoryResult.indexed_docs')),
+      bytesFreed: _or(j['bytes_freed'], 0, (e0) => _int(e0, 'RebuildHistoryResult.bytes_freed')),
+    );
+  }
+
+  final int removedSegments;
+
+  final int newSegments;
+
+  final int indexedDocs;
+
+  final int bytesFreed;
+
+  Map<String, Object?> toJson() => {
+    'removed_segments': removedSegments,
+    'new_segments': newSegments,
+    'indexed_docs': indexedDocs,
+    'bytes_freed': bytesFreed,
+  };
+}
+
 final class RegisterPreviewRequest {
   const RegisterPreviewRequest({
     required this.name,
@@ -6010,6 +6195,35 @@ final class RenewLeaseRequest {
     'node_id': nodeId,
     'lease_id': leaseId,
     'epoch': epoch,
+  };
+}
+
+final class ResizeTerminalRequest {
+  const ResizeTerminalRequest({
+    required this.sleeveId,
+    required this.cols,
+    required this.rows,
+  });
+
+  factory ResizeTerminalRequest.fromJson(Object? json) {
+    final j = _object(json, 'ResizeTerminalRequest');
+    return ResizeTerminalRequest(
+      sleeveId: _string(j['sleeve_id'], 'ResizeTerminalRequest.sleeve_id'),
+      cols: _int(j['cols'], 'ResizeTerminalRequest.cols'),
+      rows: _int(j['rows'], 'ResizeTerminalRequest.rows'),
+    );
+  }
+
+  final String sleeveId;
+
+  final int cols;
+
+  final int rows;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'cols': cols,
+    'rows': rows,
   };
 }
 
@@ -6905,6 +7119,173 @@ final class StartSleeveRequest {
   };
 }
 
+final class TakeoverRequest {
+  const TakeoverRequest({
+    required this.sleeveId,
+    this.cols = 120,
+    this.rows = 36,
+    this.shell = false,
+    this.replace = false,
+  });
+
+  factory TakeoverRequest.fromJson(Object? json) {
+    final j = _object(json, 'TakeoverRequest');
+    return TakeoverRequest(
+      sleeveId: _string(j['sleeve_id'], 'TakeoverRequest.sleeve_id'),
+      cols: _or(j['cols'], 120, (e0) => _int(e0, 'TakeoverRequest.cols')),
+      rows: _or(j['rows'], 36, (e0) => _int(e0, 'TakeoverRequest.rows')),
+      shell: _or(j['shell'], false, (e0) => _bool(e0, 'TakeoverRequest.shell')),
+      replace: _or(j['replace'], false, (e0) => _bool(e0, 'TakeoverRequest.replace')),
+    );
+  }
+
+  final String sleeveId;
+
+  final int cols;
+
+  final int rows;
+
+  final bool shell;
+
+  final bool replace;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'cols': cols,
+    'rows': rows,
+    'shell': shell,
+    'replace': replace,
+  };
+}
+
+final class TerminalChunk {
+  const TerminalChunk({
+    required this.sleeveId,
+    this.dataB64 = '',
+    this.nextOffset = 0,
+    this.dropped = 0,
+    this.active = false,
+    this.exited = false,
+    this.exitCode,
+    this.cols = 120,
+    this.rows = 36,
+  });
+
+  factory TerminalChunk.fromJson(Object? json) {
+    final j = _object(json, 'TerminalChunk');
+    return TerminalChunk(
+      sleeveId: _string(j['sleeve_id'], 'TerminalChunk.sleeve_id'),
+      dataB64: _or(j['data_b64'], '', (e0) => _string(e0, 'TerminalChunk.data_b64')),
+      nextOffset: _or(j['next_offset'], 0, (e0) => _int(e0, 'TerminalChunk.next_offset')),
+      dropped: _or(j['dropped'], 0, (e0) => _int(e0, 'TerminalChunk.dropped')),
+      active: _or(j['active'], false, (e0) => _bool(e0, 'TerminalChunk.active')),
+      exited: _or(j['exited'], false, (e0) => _bool(e0, 'TerminalChunk.exited')),
+      exitCode: _opt(j['exit_code'], (e0) => _int(e0, 'TerminalChunk.exit_code')),
+      cols: _or(j['cols'], 120, (e0) => _int(e0, 'TerminalChunk.cols')),
+      rows: _or(j['rows'], 36, (e0) => _int(e0, 'TerminalChunk.rows')),
+    );
+  }
+
+  final String sleeveId;
+
+  final String dataB64;
+
+  final int nextOffset;
+
+  final int dropped;
+
+  final bool active;
+
+  final bool exited;
+
+  final int? exitCode;
+
+  final int cols;
+
+  final int rows;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'data_b64': dataB64,
+    'next_offset': nextOffset,
+    'dropped': dropped,
+    'active': active,
+    'exited': exited,
+    if (exitCode case final v?) 'exit_code': v,
+    'cols': cols,
+    'rows': rows,
+  };
+}
+
+final class TerminalStatus {
+  const TerminalStatus({
+    required this.sleeveId,
+    this.active = false,
+    this.sessionId = 0,
+    this.shell = false,
+    this.cols = 120,
+    this.rows = 36,
+    this.headOffset = 0,
+    this.tailOffset = 0,
+    this.exited = false,
+    this.exitCode,
+    this.command = '',
+  });
+
+  factory TerminalStatus.fromJson(Object? json) {
+    final j = _object(json, 'TerminalStatus');
+    return TerminalStatus(
+      sleeveId: _string(j['sleeve_id'], 'TerminalStatus.sleeve_id'),
+      active: _or(j['active'], false, (e0) => _bool(e0, 'TerminalStatus.active')),
+      sessionId: _or(j['session_id'], 0, (e0) => _int(e0, 'TerminalStatus.session_id')),
+      shell: _or(j['shell'], false, (e0) => _bool(e0, 'TerminalStatus.shell')),
+      cols: _or(j['cols'], 120, (e0) => _int(e0, 'TerminalStatus.cols')),
+      rows: _or(j['rows'], 36, (e0) => _int(e0, 'TerminalStatus.rows')),
+      headOffset: _or(j['head_offset'], 0, (e0) => _int(e0, 'TerminalStatus.head_offset')),
+      tailOffset: _or(j['tail_offset'], 0, (e0) => _int(e0, 'TerminalStatus.tail_offset')),
+      exited: _or(j['exited'], false, (e0) => _bool(e0, 'TerminalStatus.exited')),
+      exitCode: _opt(j['exit_code'], (e0) => _int(e0, 'TerminalStatus.exit_code')),
+      command: _or(j['command'], '', (e0) => _string(e0, 'TerminalStatus.command')),
+    );
+  }
+
+  final String sleeveId;
+
+  final bool active;
+
+  final int sessionId;
+
+  final bool shell;
+
+  final int cols;
+
+  final int rows;
+
+  final int headOffset;
+
+  final int tailOffset;
+
+  final bool exited;
+
+  final int? exitCode;
+
+  final String command;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'active': active,
+    'session_id': sessionId,
+    'shell': shell,
+    'cols': cols,
+    'rows': rows,
+    'head_offset': headOffset,
+    'tail_offset': tailOffset,
+    'exited': exited,
+    if (exitCode case final v?) 'exit_code': v,
+    'command': command,
+  };
+}
+
 final class TicketInfo {
   const TicketInfo({
     required this.ticketId,
@@ -7396,6 +7777,54 @@ final class Workspace {
   };
 }
 
+final class WriteTerminalRequest {
+  const WriteTerminalRequest({
+    required this.sleeveId,
+    required this.dataB64,
+  });
+
+  factory WriteTerminalRequest.fromJson(Object? json) {
+    final j = _object(json, 'WriteTerminalRequest');
+    return WriteTerminalRequest(
+      sleeveId: _string(j['sleeve_id'], 'WriteTerminalRequest.sleeve_id'),
+      dataB64: _string(j['data_b64'], 'WriteTerminalRequest.data_b64'),
+    );
+  }
+
+  final String sleeveId;
+
+  final String dataB64;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'data_b64': dataB64,
+  };
+}
+
+final class CloseTerminalRequest {
+  const CloseTerminalRequest({
+    required this.sleeveId,
+    this.resumeHeadless = false,
+  });
+
+  factory CloseTerminalRequest.fromJson(Object? json) {
+    final j = _object(json, 'CloseTerminalRequest');
+    return CloseTerminalRequest(
+      sleeveId: _string(j['sleeve_id'], 'CloseTerminalRequest.sleeve_id'),
+      resumeHeadless: _or(j['resume_headless'], false, (e0) => _bool(e0, 'CloseTerminalRequest.resume_headless')),
+    );
+  }
+
+  final String sleeveId;
+
+  final bool resumeHeadless;
+
+  Map<String, Object?> toJson() => {
+    'sleeve_id': sleeveId,
+    'resume_headless': resumeHeadless,
+  };
+}
+
 final class ApiException implements Exception {
   const ApiException(this.status, this.code, this.message);
 
@@ -7508,8 +7937,24 @@ final class HubApi {
       _call('Resleeve', request.toJson(), Accepted.fromJson);
 
   /// `POST /api/TakeoverTerminal`, scope `owner`.
-  Future<Empty> takeoverTerminal(SleeveRef request) =>
-      _call('TakeoverTerminal', request.toJson(), Empty.fromJson);
+  Future<TerminalStatus> takeoverTerminal(TakeoverRequest request) =>
+      _call('TakeoverTerminal', request.toJson(), TerminalStatus.fromJson);
+
+  /// `POST /api/ReadTerminal`, scope `owner`.
+  Future<TerminalChunk> readTerminal(ReadTerminalRequest request) =>
+      _call('ReadTerminal', request.toJson(), TerminalChunk.fromJson);
+
+  /// `POST /api/WriteTerminal`, scope `owner`.
+  Future<Empty> writeTerminal(WriteTerminalRequest request) =>
+      _call('WriteTerminal', request.toJson(), Empty.fromJson);
+
+  /// `POST /api/ResizeTerminal`, scope `owner`.
+  Future<Empty> resizeTerminal(ResizeTerminalRequest request) =>
+      _call('ResizeTerminal', request.toJson(), Empty.fromJson);
+
+  /// `POST /api/CloseTerminal`, scope `owner`.
+  Future<Empty> closeTerminal(CloseTerminalRequest request) =>
+      _call('CloseTerminal', request.toJson(), Empty.fromJson);
 
   /// `POST /api/GitPush`, scope `sleeve`.
   Future<GitPushResult> gitPush(GitPushRequest request) =>
@@ -7726,5 +8171,13 @@ final class HubApi {
   /// `POST /api/RunExtension`, scope `sleeve`.
   Future<RunExtensionResult> runExtension(RunExtensionRequest request) =>
       _call('RunExtension', request.toJson(), RunExtensionResult.fromJson);
+
+  /// `POST /api/RebuildHistory`, scope `owner`.
+  Future<RebuildHistoryResult> rebuildHistory([Empty request = const Empty()]) =>
+      _call('RebuildHistory', request.toJson(), RebuildHistoryResult.fromJson);
+
+  /// `POST /api/ListNodeFiles`, scope `sleeve`.
+  Future<NodeFileList> listNodeFiles(ListNodeFilesRequest request) =>
+      _call('ListNodeFiles', request.toJson(), NodeFileList.fromJson);
 
 }

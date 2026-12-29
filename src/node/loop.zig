@@ -558,8 +558,8 @@ pub const Server = struct {
             const quit = self.quitting;
             self.sync.unlock();
             if (!quit) {
-                _ = arena_st.reset(.retain_capacity);
                 self.handle(arena_st.allocator(), &work);
+                _ = arena_st.reset(.{ .retain_with_limit = 256 * 1024 });
             } else work.no_reply = true;
             self.core.finish_work(&work);
             self.backend.wake();
@@ -704,6 +704,15 @@ pub const Server = struct {
                     error.Busy => return fail(w, .busy, "transfer already in progress"),
                     error.FileNotFound => return fail(w, .not_found, "partial upload not found"),
                     else => return err,
+                };
+                reply(w, .response, rep);
+            },
+            .list_files => |lf| {
+                const rep = run_mgr.list_files(arena, lf) catch |err| switch (err) {
+                    error.InvalidPath, error.BadPathName, error.NameTooLong => return fail(w, .invalid, @errorName(err)),
+                    error.FileNotFound, error.NotDir => return fail(w, .not_found, @errorName(err)),
+                    error.AccessDenied, error.PermissionDenied => return fail(w, .forbidden, @errorName(err)),
+                    else => return fail(w, .internal, @errorName(err)),
                 };
                 reply(w, .response, rep);
             },

@@ -28,6 +28,7 @@ enum Glyph {
   download,
   copy,
   previews,
+  extensions,
   external,
 }
 
@@ -213,6 +214,11 @@ class _GlyphPainter extends CustomPainter {
         canvas.drawCircle(const Offset(8, 8), 5.75, s);
         line(2.25, 8, 13.75, 8);
         canvas.drawOval(const Rect.fromLTWH(5.25, 2.25, 5.5, 11.5), s);
+      case Glyph.extensions:
+        canvas.drawRRect(rr(2.25, 2.25, 7, 7, 1.25), s);
+        canvas.drawRRect(rr(2.25, 9, 7, 13.75, 1.25), s);
+        canvas.drawRRect(rr(9, 9, 13.75, 13.75, 1.25), s);
+        canvas.drawRRect(rr(9.75, 1.5, 14.5, 6.25, 1.25), s);
       case Glyph.external:
         poly([
           const Offset(9.5, 2.5),

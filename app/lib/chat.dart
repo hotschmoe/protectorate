@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'icons.dart';
 import 'local.dart';
 import 'model_selection.dart';
 import 'scope.dart';
+import 'terminal_vt.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -52,6 +54,7 @@ class _SleeveViewState extends State<SleeveView> {
   Harness? _resleeveTarget;
   ModelSelection _selection = defaultModelSelection;
   bool _takeover = false;
+  bool _diffOpen = false;
   int _detailLevel = 2;
   bool _childrenExpanded = false;
 
@@ -87,6 +90,7 @@ class _SleeveViewState extends State<SleeveView> {
       _pending = _Pending.none;
       _sendMode = _SendMode.queue;
       _takeover = false;
+      _diffOpen = false;
       _childrenExpanded = false;
       _syncControllerFromStore();
     }
@@ -207,114 +211,192 @@ class _SleeveViewState extends State<SleeveView> {
     final s = app.state.sleeve(widget.sleeveId);
     if (s == null) return EmptyState('No sleeve ${widget.sleeveId}', glyph: Glyph.sleeves);
     if (_takeover) {
-      return _TakeoverPlaceholder(sleeve: s, onBack: () => setState(() => _takeover = false));
+      return _TerminalView(
+        key: ValueKey('term-${s.id}'),
+        sleeve: s,
+        onBack: () => setState(() => _takeover = false),
+      );
     }
-    final running = s.lifecycle == Lifecycle.running;
-    final canStart = s.lifecycle == Lifecycle.stopped || s.lifecycle == Lifecycle.parked;
-    final busy = _activeDrafts().entryFor(s.id).busy;
-    final actions = <_Action>[
-      _Action('Interrupt', Glyph.interrupt, 'Stop the current turn',
-          running && !busy ? () => unawaited(_interrupt(app, s)) : null),
-      if (canStart)
-        _Action('Start', Glyph.power, 'Start this sleeve',
-            () => unawaited(app.act(() => app.hub.start(s.id), done: 'Starting ${s.name}')))
-      else
-        _Action('Stop', Glyph.power, 'Stop this sleeve and its children',
-            () => setState(() => _pending = _Pending.stop)),
-      _Action('Resleeve', Glyph.resleeve, 'Move this sleeve to another harness',
-          () => setState(() {
-            _pending = _Pending.resleeve;
-            _resleeveTarget = null;
-            _selection = defaultModelSelection;
-          })),
-      _Action('Terminal', Glyph.terminal, 'Take over the harness terminal (advanced)',
-          () => setState(() => _takeover = true)),
-    ];
-    final st = sleeveStatus(p, s);
-    final status = Tick(
-      builder: (c, now) => StatusPill(st,
-          suffix: s.incarnation == null ? null : clock(now.difference(s.incarnation!.activity.since))),
-    );
-    final header = phone
-        ? Container(
-            padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-            decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-            child: Row(children: [
-              Flexible(
-                fit: FlexFit.tight,
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
+    return LayoutBuilder(builder: (context, box) {
+      final wideDiff = box.maxWidth >= 1040;
+      final running = s.lifecycle == Lifecycle.running;
+      final canStart = s.lifecycle == Lifecycle.stopped || s.lifecycle == Lifecycle.parked;
+      final busy = _activeDrafts().entryFor(s.id).busy;
+      void onDiffTap() {
+        if (wideDiff) {
+          setState(() => _diffOpen = !_diffOpen);
+        } else {
+          unawaited(showModalBottomSheet<void>(
+            context: context,
+            isScrollControlled: true,
+            backgroundColor: Colors.transparent,
+            builder: (sheetCtx) => Look(
+              p: p,
+              phone: phone,
+              child: AppScope(
+                hub: app.hub,
+                state: app.state,
+                connected: app.connected,
+                hubError: app.hubError,
+                go: app.go,
+                openSleeve: app.openSleeve,
+                openNode: app.openNode,
+                openPreview: app.openPreview,
+                say: app.say,
+                dark: app.dark,
+                setDark: app.setDark,
+                hubUrl: app.hubUrl,
+                hubToken: app.hubToken,
+                connect: app.connect,
+                pair: app.pair,
+                drafts: app.drafts,
+                pendingDenies: app.pendingDenies,
+                child: FractionallySizedBox(
+                  heightFactor: 0.86,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: p.bg,
+                      borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
+                      border: Border(top: BorderSide(color: p.edge)),
+                    ),
+                    child: _SleeveDiffPane(
+                      key: ValueKey('diff-sheet-${s.id}'),
+                      sleeveId: s.id,
+                      sleeveName: s.name,
+                      onClose: () => Navigator.of(sheetCtx).pop(),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ));
+        }
+      }
+      final actions = <_Action>[
+        _Action('Interrupt', Glyph.interrupt, 'Stop the current turn',
+            running && !busy ? () => unawaited(_interrupt(app, s)) : null),
+        if (canStart)
+          _Action('Start', Glyph.power, 'Start this sleeve',
+              () => unawaited(app.act(() => app.hub.start(s.id), done: 'Starting ${s.name}')))
+        else
+          _Action('Stop', Glyph.power, 'Stop this sleeve and its children',
+              () => setState(() => _pending = _Pending.stop)),
+        _Action('Resleeve', Glyph.resleeve, 'Move this sleeve to another harness',
+            () => setState(() {
+              _pending = _Pending.resleeve;
+              _resleeveTarget = null;
+              _selection = defaultModelSelection;
+            })),
+        _Action('Diff', Glyph.branch, 'Inspect git status and diff', onDiffTap,
+            active: wideDiff && _diffOpen),
+        _Action('Terminal', Glyph.terminal, 'Take over the harness terminal (advanced)',
+            () => setState(() => _takeover = true)),
+      ];
+      final st = sleeveStatus(p, s);
+      final status = Tick(
+        builder: (c, now) => StatusPill(st,
+            suffix: s.incarnation == null ? null : clock(now.difference(s.incarnation!.activity.since))),
+      );
+      final header = phone
+          ? Container(
+              padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+              decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
+              child: Row(children: [
+                Flexible(
+                  fit: FlexFit.tight,
+                  child: Align(
                     alignment: Alignment.centerLeft,
-                    child: status,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: status,
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              for (final a in actions) IconBtn(a.glyph, tooltip: a.label, onTap: a.onTap, size: 34),
-            ]),
-          )
-        : Container(
-            height: 56,
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Row(children: [
-              Expanded(
-                child: Row(children: [
-                  Flexible(child: T(widget.envoy ? 'Envoy' : s.name, size: kTitle, weight: FontWeight.w600)),
-                  const SizedBox(width: 12),
-                  status,
-                ]),
-              ),
-              for (final a in actions) ...[
-                const SizedBox(width: 4),
-                Btn(a.label, glyph: a.glyph, kind: BtnKind.ghost, tooltip: a.tip, onTap: a.onTap),
+                const SizedBox(width: 8),
+                for (final a in actions) IconBtn(a.glyph, tooltip: a.label, onTap: a.onTap, size: 34,
+                    color: a.active ? p.accent : null),
+              ]),
+            )
+          : Container(
+              height: 56,
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Row(children: [
+                Expanded(
+                  child: Row(children: [
+                    Flexible(child: T(widget.envoy ? 'Envoy' : s.name, size: kTitle, weight: FontWeight.w600)),
+                    const SizedBox(width: 12),
+                    status,
+                  ]),
+                ),
+                for (final a in actions) ...[
+                  const SizedBox(width: 4),
+                  Btn(a.label, glyph: a.glyph, kind: BtnKind.ghost, tooltip: a.tip,
+                      active: a.active, onTap: a.onTap),
+                ],
+              ]),
+            );
+      final children = app.state.sleeves.where((c) => c.parentId == s.id).toList();
+      final main = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          header,
+          Container(
+            padding: EdgeInsets.fromLTRB(phone ? 12 : 24, phone ? 8 : 0, phone ? 12 : 24, 10),
+            decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
+            child: _Stats(
+              sleeve: s,
+              detailLevel: _detailLevel,
+              onDetailLevel: _setDetailLevel,
+            ),
+          ),
+          Expanded(
+            child: TranscriptView(
+              sleeveId: s.id,
+              envoy: widget.envoy,
+              detailLevel: _detailLevel,
+            ),
+          ),
+          Padding(
+            padding: EdgeInsets.fromLTRB(phone ? 8 : 24, 0, phone ? 8 : 24, phone ? 8 : 16),
+            child: _column(Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (children.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: _ChildrenBar(
+                      children: children,
+                      expanded: _childrenExpanded,
+                      onToggle: () => setState(() => _childrenExpanded = !_childrenExpanded),
+                    ),
+                  ),
+                if (_pending != _Pending.none)
+                  Padding(padding: const EdgeInsets.only(bottom: 8), child: _pendingBar(app, s, p)),
+                _composer(app, s, p, running, phone),
               ],
-            ]),
-          );
-    final children = app.state.sleeves.where((c) => c.parentId == s.id).toList();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        header,
-        Container(
-          padding: EdgeInsets.fromLTRB(phone ? 12 : 24, phone ? 8 : 0, phone ? 12 : 24, 10),
-          decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-          child: _Stats(
-            sleeve: s,
-            detailLevel: _detailLevel,
-            onDetailLevel: _setDetailLevel,
+            )),
           ),
-        ),
-        Expanded(
-          child: TranscriptView(
-            sleeveId: s.id,
-            envoy: widget.envoy,
-            detailLevel: _detailLevel,
+        ],
+      );
+      if (!wideDiff || !_diffOpen) return main;
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(child: main),
+          Container(width: 1, color: p.line),
+          SizedBox(
+            width: 440,
+            child: _SleeveDiffPane(
+              key: ValueKey('diff-${s.id}'),
+              sleeveId: s.id,
+              sleeveName: s.name,
+              onClose: () => setState(() => _diffOpen = false),
+            ),
           ),
-        ),
-        Padding(
-          padding: EdgeInsets.fromLTRB(phone ? 8 : 24, 0, phone ? 8 : 24, phone ? 8 : 16),
-          child: _column(Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (children.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: _ChildrenBar(
-                    children: children,
-                    expanded: _childrenExpanded,
-                    onToggle: () => setState(() => _childrenExpanded = !_childrenExpanded),
-                  ),
-                ),
-              if (_pending != _Pending.none)
-                Padding(padding: const EdgeInsets.only(bottom: 8), child: _pendingBar(app, s, p)),
-              _composer(app, s, p, running, phone),
-            ],
-          )),
-        ),
-      ],
-    );
+        ],
+      );
+    });
   }
 
   Widget _composer(AppScope app, Sleeve s, Palette p, bool running, bool phone) {
@@ -468,12 +550,13 @@ class _SleeveViewState extends State<SleeveView> {
 }
 
 class _Action {
-  const _Action(this.label, this.glyph, this.tip, this.onTap);
+  const _Action(this.label, this.glyph, this.tip, this.onTap, {this.active = false});
 
   final String label;
   final Glyph glyph;
   final String tip;
   final VoidCallback? onTap;
+  final bool active;
 }
 
 /// The incarnation at a glance: harness and model, generation, turn, context, cache, budget,
@@ -631,59 +714,885 @@ class _Stats extends StatelessWidget {
   ]);
 }
 
-class _TakeoverPlaceholder extends StatelessWidget {
-  const _TakeoverPlaceholder({required this.sleeve, required this.onBack});
+class _SleeveDiffPane extends StatefulWidget {
+  const _SleeveDiffPane({
+    super.key,
+    required this.sleeveId,
+    required this.sleeveName,
+    required this.onClose,
+  });
+
+  final String sleeveId;
+  final String sleeveName;
+  final VoidCallback onClose;
+
+  @override
+  State<_SleeveDiffPane> createState() => _SleeveDiffPaneState();
+}
+
+class _SleeveDiffPaneState extends State<_SleeveDiffPane> {
+  bool _statOnly = false;
+  bool _loading = false;
+  SleeveDiff? _diff;
+  String? _diffSleeveId;
+  bool? _diffStatOnly;
+  String? _error;
+  int _gen = 0;
+
+  SleeveDiff? get _currentDiff =>
+      (_diffSleeveId == widget.sleeveId && _diffStatOnly == _statOnly) ? _diff : null;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_load());
+    });
+  }
+
+  @override
+  void didUpdateWidget(_SleeveDiffPane old) {
+    super.didUpdateWidget(old);
+    if (old.sleeveId != widget.sleeveId) {
+      _gen++;
+      _diff = null;
+      _diffSleeveId = null;
+      _diffStatOnly = null;
+      _error = null;
+      _loading = true;
+      final sleeveId = widget.sleeveId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.sleeveId == sleeveId) {
+          unawaited(_load());
+        }
+      });
+    }
+  }
+
+  Future<void> _load() async {
+    final app = AppScope.of(context);
+    final gen = ++_gen;
+    final sleeveId = widget.sleeveId;
+    final statOnly = _statOnly;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final d = await app.hub.getSleeveDiff(sleeveId, statOnly: statOnly);
+      if (!mounted || gen != _gen || sleeveId != widget.sleeveId || statOnly != _statOnly) return;
+      setState(() {
+        _diff = d;
+        _diffSleeveId = sleeveId;
+        _diffStatOnly = statOnly;
+        _error = null;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || gen != _gen) return;
+      setState(() {
+        _error = e is StateError ? e.message : '$e';
+        _loading = false;
+      });
+    }
+  }
+
+  void _toggleStatOnly() {
+    setState(() {
+      _statOnly = !_statOnly;
+      _diff = null;
+      _diffSleeveId = null;
+      _diffStatOnly = null;
+      _error = null;
+    });
+    unawaited(_load());
+  }
+
+  Widget _monoBox(Palette p, String text) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+    decoration: BoxDecoration(
+      color: p.dark ? p.side : p.raised,
+      borderRadius: BorderRadius.circular(kRadius),
+      border: Border.all(color: p.line),
+    ),
+    child: T(text, mono: true, size: 12, maxLines: null, height: 1.45),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pal(context);
+    final d = _currentDiff;
+    return ColoredBox(
+      color: p.bg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            height: 48,
+            padding: const EdgeInsets.fromLTRB(14, 0, 8, 0),
+            decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
+            child: Row(
+              children: [
+                Icon16(Glyph.branch, color: p.dim, size: 14),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: T('Diff: ${widget.sleeveName}', weight: FontWeight.w600, size: kBase),
+                ),
+                Btn(
+                  'Stat only',
+                  dense: true,
+                  active: _statOnly,
+                  onTap: _toggleStatOnly,
+                ),
+                const SizedBox(width: 4),
+                Btn(
+                  _loading ? '...' : 'Refresh',
+                  dense: true,
+                  onTap: _loading ? null : () => unawaited(_load()),
+                ),
+                const SizedBox(width: 2),
+                IconBtn(Glyph.close, tooltip: 'Close diff', onTap: widget.onClose, size: 28),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.all(14),
+              children: [
+                if (_error != null) ...[
+                  Panel(
+                    accent: p.alarm,
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        T('Could not load diff: $_error', color: p.alarm, size: kSmall, maxLines: 4),
+                        const SizedBox(height: 8),
+                        Btn('Retry', dense: true, onTap: () => unawaited(_load())),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (d == null && _error == null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 20),
+                    child: T('Loading diff...', color: p.faint),
+                  ),
+                if (d != null) ...[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (d.branch.isNotEmpty)
+                        Pill(d.branch, color: p.accent, mono: true),
+                      if (d.head.isNotEmpty)
+                        Hover(
+                          onTap: () {
+                            unawaited(Clipboard.setData(ClipboardData(text: d.head)));
+                            AppScope.of(context).say('Copied HEAD commit');
+                          },
+                          tooltip: 'Copy HEAD:\n${d.head}',
+                          builder: (c, hot, down, focus) => Pill(
+                            d.head.length > 10 ? d.head.substring(0, 10) : d.head,
+                            color: hot ? p.fg : p.dim,
+                            mono: true,
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  const Label('Status'),
+                  const SizedBox(height: 4),
+                  _monoBox(p, d.status.trim().isEmpty ? 'Working tree clean' : d.status.trimRight()),
+                  if (d.recentCommits.trim().isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Label('Recent commits'),
+                    const SizedBox(height: 4),
+                    _monoBox(p, d.recentCommits.trimRight()),
+                  ],
+                  if (d.diffStat.trim().isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Label('Diff stat'),
+                    const SizedBox(height: 4),
+                    _monoBox(p, d.diffStat.trimRight()),
+                  ],
+                  if (d.truncated) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: Color.alphaBlend(p.tint(p.warn, 0.08), p.surface),
+                        borderRadius: BorderRadius.circular(kRadius),
+                        border: Border.all(color: p.warn.withValues(alpha: 0.35)),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon16(Glyph.alert, color: p.warn, size: 13),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: T('Diff output truncated by the hub.', color: p.warn, size: kSmall, maxLines: 2),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (!_statOnly && d.diff.trim().isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Label('Patch'),
+                    const SizedBox(height: 4),
+                    CodeBlock(text: d.diff, lang: 'diff'),
+                  ] else if (!_statOnly && d.diff.trim().isEmpty) ...[
+                    const SizedBox(height: 12),
+                    T('No uncommitted patch diff.', color: p.faint, size: kSmall),
+                  ],
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+enum _TerminalOp { idle, connecting, switching, closing }
+
+class _TerminalView extends StatefulWidget {
+  const _TerminalView({super.key, required this.sleeve, required this.onBack});
 
   final Sleeve sleeve;
   final VoidCallback onBack;
 
   @override
+  State<_TerminalView> createState() => _TerminalViewState();
+}
+
+class _TerminalViewState extends State<_TerminalView> {
+  static const int _maxWriteBytes = 16384;
+
+  final _input = TextEditingController();
+  final _inputFocus = FocusNode();
+  final _scroll = ScrollController();
+  final VtTerminalBuffer _vt = VtTerminalBuffer();
+
+  final List<String> _writeQueue = [];
+  bool _writing = false;
+  String? _pendingInputClear;
+
+  TerminalStatus? _status;
+  int? _sessionId;
+  int _offset = 0;
+  int _cols = 120;
+  int _rows = 36;
+  int? _lastSentCols;
+  int? _lastSentRows;
+  Timer? _resizeTimer;
+
+  bool _metricsValid = false;
+  double? _metricsFontSize;
+  double? _metricsHeight;
+  String? _metricsFamily;
+  TextScaler? _metricsScaler;
+  double _cellWidth = 7.5;
+  double _cellHeight = 18.0;
+
+  bool _shell = false;
+  _TerminalOp _op = _TerminalOp.idle;
+  bool _active = false;
+  bool _exited = false;
+  int? _exitCode;
+  String? _error;
+  String? _inputError;
+  bool _followTail = true;
+  bool _disposed = false;
+  int _epoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_onScroll);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_disposed && mounted) {
+        unawaited(_connect(resetOffset: false));
+      }
+    });
+  }
+
+  int _nextEpoch() {
+    final next = ++_epoch;
+    _resizeTimer?.cancel();
+    _writeQueue.clear();
+    _pendingInputClear = null;
+    _writing = false;
+    return next;
+  }
+
+  @override
+  void didUpdateWidget(_TerminalView old) {
+    super.didUpdateWidget(old);
+    if (old.sleeve.id != widget.sleeve.id) {
+      _nextEpoch();
+      _sessionId = null;
+      _offset = 0;
+      _vt.clear();
+      _active = false;
+      _exited = false;
+      _exitCode = null;
+      _error = null;
+      _inputError = null;
+      _status = null;
+      _lastSentCols = null;
+      _lastSentRows = null;
+      _followTail = true;
+      _op = _TerminalOp.idle;
+      final sleeveId = widget.sleeve.id;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed && mounted && widget.sleeve.id == sleeveId) {
+          unawaited(_connect(resetOffset: true));
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _nextEpoch();
+    _scroll.removeListener(_onScroll);
+    _scroll.dispose();
+    _input.dispose();
+    _inputFocus.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    final nearBottom = (pos.maxScrollExtent - pos.pixels) < 48;
+    _followTail = nearBottom;
+  }
+
+  void _scrollToBottomIfFollowing() {
+    if (!_followTail || _disposed || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_disposed || !mounted || !_followTail || !_scroll.hasClients) return;
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    });
+  }
+
+  void _measureAndResize(
+    AppScope app,
+    BoxConstraints constraints,
+    TextStyle base,
+    double pad,
+    TextScaler scaler,
+  ) {
+    if (!_metricsValid ||
+        _metricsFontSize != base.fontSize ||
+        _metricsHeight != base.height ||
+        _metricsFamily != base.fontFamily ||
+        _metricsScaler != scaler) {
+      final tp = TextPainter(
+        text: TextSpan(text: 'M', style: base),
+        textDirection: TextDirection.ltr,
+        textScaler: scaler,
+      )..layout();
+      final fallbackSize = base.fontSize ?? 12.5;
+      _cellWidth = tp.width > 0 ? tp.width : fallbackSize * 0.6;
+      _cellHeight = tp.height > 0 ? tp.height : fallbackSize * (base.height ?? 1.45);
+      tp.dispose();
+      _metricsFontSize = base.fontSize;
+      _metricsHeight = base.height;
+      _metricsFamily = base.fontFamily;
+      _metricsScaler = scaler;
+      _metricsValid = true;
+    }
+
+    final availW = math.max(0.0, constraints.maxWidth - pad * 2);
+    final availH = math.max(0.0, constraints.maxHeight - pad * 2);
+    final cols = (availW / _cellWidth).floor().clamp(VtTerminalBuffer.minCols, VtTerminalBuffer.maxCols);
+    final rows = (availH / _cellHeight).floor().clamp(VtTerminalBuffer.minRows, VtTerminalBuffer.maxRows);
+    if (cols != _cols || rows != _rows) {
+      _cols = cols;
+      _rows = rows;
+      _vt.resize(cols, rows);
+    }
+    if (app.connected &&
+        _active &&
+        !_exited &&
+        _op == _TerminalOp.idle &&
+        (cols != _lastSentCols || rows != _lastSentRows)) {
+      _resizeTimer?.cancel();
+      final sleeveId = widget.sleeve.id;
+      final targetCols = cols;
+      final targetRows = rows;
+      _resizeTimer = Timer(const Duration(milliseconds: 150), () {
+        if (_disposed || !mounted) return;
+        if (!app.connected || !_active || _exited || _op != _TerminalOp.idle) return;
+        if (targetCols == _lastSentCols && targetRows == _lastSentRows) return;
+        _lastSentCols = targetCols;
+        _lastSentRows = targetRows;
+        unawaited(
+          app.hub.resizeTerminal(sleeveId, targetCols, targetRows).catchError((_) {
+            if (_lastSentCols == targetCols && _lastSentRows == targetRows) {
+              _lastSentCols = null;
+              _lastSentRows = null;
+            }
+          }),
+        );
+      });
+    }
+  }
+
+  Future<void> _connect({required bool resetOffset}) async {
+    if (_op != _TerminalOp.idle) return;
+    final app = AppScope.of(context);
+    final wasExited = _exited;
+    final epoch = _nextEpoch();
+    final shouldReset = resetOffset || wasExited;
+    setState(() {
+      _op = _TerminalOp.connecting;
+      _error = null;
+      _inputError = null;
+      if (shouldReset) {
+        _sessionId = null;
+        _offset = 0;
+        _vt.clear();
+        _active = false;
+        _exited = false;
+        _exitCode = null;
+        _lastSentCols = null;
+        _lastSentRows = null;
+      }
+    });
+    try {
+      await _connectInner(
+        app,
+        shell: _shell,
+        epoch: epoch,
+        replace: false,
+        forceReset: shouldReset,
+      );
+    } catch (e) {
+      if (_disposed || !mounted || epoch != _epoch) return;
+      setState(() {
+        _active = false;
+        _error = e is StateError ? e.message : '$e';
+      });
+    } finally {
+      if (mounted && epoch == _epoch) {
+        setState(() => _op = _TerminalOp.idle);
+      }
+    }
+  }
+
+  Future<void> _connectInner(
+    AppScope app, {
+    required bool shell,
+    required int epoch,
+    bool replace = false,
+    bool forceReset = false,
+  }) async {
+    final sleeveId = widget.sleeve.id;
+    final cols = _cols;
+    final rows = _rows;
+    final wasExited = _exited;
+    final st = await app.hub.takeoverTerminal(
+      sleeveId,
+      cols: cols,
+      rows: rows,
+      shell: shell,
+      replace: replace,
+    );
+    if (_disposed || !mounted || epoch != _epoch) return;
+    setState(() {
+      final sessionChanged =
+          st.sessionId != 0 && _sessionId != null && st.sessionId != _sessionId;
+      final shouldReset =
+          forceReset || wasExited || sessionChanged || st.tailOffset < _offset;
+      if (shouldReset) {
+        _vt.clear();
+        _offset = 0;
+        _sessionId = null;
+      }
+      if (st.headOffset > _offset) {
+        _vt.addDroppedBytes(st.headOffset - _offset);
+        _offset = st.headOffset;
+      }
+      _status = st;
+      if (st.active) _shell = st.shell;
+      if (st.sessionId != 0) _sessionId = st.sessionId;
+      _active = st.active;
+      _exited = st.exited;
+      _exitCode = st.exitCode;
+      _lastSentCols = cols;
+      _lastSentRows = rows;
+    });
+    unawaited(_pollLoop(app, sleeveId, epoch));
+  }
+
+  Future<void> _pollLoop(AppScope app, String sleeveId, int epoch) async {
+    while (!_disposed && mounted && epoch == _epoch) {
+      try {
+        final chunk = await app.hub.readTerminal(
+          sleeveId,
+          offset: _offset,
+          waitMs: 1200,
+        );
+        if (_disposed || !mounted || epoch != _epoch) return;
+        Uint8List? rawBytes;
+        if (chunk.dataB64.isNotEmpty) {
+          try {
+            rawBytes = base64Decode(chunk.dataB64);
+          } on FormatException catch (e) {
+            setState(() {
+              _error = 'Invalid base64 terminal data: ${e.message}';
+            });
+            break;
+          }
+        }
+        final hasData = rawBytes != null && rawBytes.isNotEmpty;
+        setState(() {
+          if (chunk.dropped > 0) _vt.addDroppedBytes(chunk.dropped);
+          _offset = chunk.nextOffset;
+          if (rawBytes != null && rawBytes.isNotEmpty) {
+            _vt.addBytes(rawBytes);
+          }
+          _active = chunk.active;
+          _exited = chunk.exited;
+          _exitCode = chunk.exitCode;
+          _error = null;
+        });
+        if (hasData) _scrollToBottomIfFollowing();
+        if (chunk.exited || !chunk.active) break;
+      } catch (e) {
+        if (_disposed || !mounted || epoch != _epoch) return;
+        setState(() {
+          _active = false;
+          _error = e is StateError ? e.message : '$e';
+        });
+        break;
+      }
+    }
+  }
+
+  void _enqueueWrite(String text, {String? fromInputText}) {
+    final app = AppScope.of(context);
+    if (!app.connected || !_active || _exited || _op != _TerminalOp.idle) return;
+    final encodedLen = utf8.encode(text).length;
+    if (encodedLen > _maxWriteBytes) {
+      setState(() {
+        _inputError = 'Input exceeds $_maxWriteBytes bytes ($encodedLen bytes).';
+      });
+      return;
+    }
+    if (_inputError != null) {
+      setState(() => _inputError = null);
+    }
+    _writeQueue.add(text);
+    if (fromInputText != null) {
+      _pendingInputClear = fromInputText;
+    }
+    if (!_writing) {
+      unawaited(_drainWrites(app, widget.sleeve.id, _epoch));
+    }
+  }
+
+  Future<void> _drainWrites(AppScope app, String sleeveId, int epoch) async {
+    final opEpoch = _epoch;
+    if (_writing || opEpoch != epoch) return;
+    _writing = true;
+    try {
+      while (!_disposed && mounted && opEpoch == _epoch && _writeQueue.isNotEmpty) {
+        final chunk = _writeQueue.removeAt(0);
+        final raw = utf8.encode(chunk);
+        await app.hub.writeTerminal(sleeveId, base64Encode(raw));
+        if (_disposed || !mounted || opEpoch != _epoch) return;
+        final pending = _pendingInputClear;
+        if (pending != null && chunk == '$pending\r') {
+          if (_input.text == pending) _input.clear();
+          _pendingInputClear = null;
+        }
+        if (_inputError != null) {
+          setState(() => _inputError = null);
+        }
+      }
+    } catch (e) {
+      if (!_disposed && mounted && opEpoch == _epoch) {
+        _writeQueue.clear();
+        _pendingInputClear = null;
+        final msg = e is StateError ? e.message : '$e';
+        setState(() => _inputError = 'Write failed: $msg');
+        app.say(msg, level: Level.alarm);
+      }
+    } finally {
+      if (opEpoch == _epoch) _writing = false;
+    }
+  }
+
+  void _sendBytes(List<int> raw) {
+    _enqueueWrite(String.fromCharCodes(raw));
+  }
+
+  void _sendLine() {
+    final text = _input.text;
+    _followTail = true;
+    _enqueueWrite('$text\r', fromInputText: text);
+    if (!_disposed && mounted) _inputFocus.requestFocus();
+  }
+
+  Future<void> _toggleShell() async {
+    if (_op != _TerminalOp.idle) return;
+    final app = AppScope.of(context);
+    final epoch = _nextEpoch();
+    final nextShell = !_shell;
+    setState(() {
+      _op = _TerminalOp.switching;
+      _error = null;
+      _inputError = null;
+    });
+    try {
+      await _connectInner(
+        app,
+        shell: nextShell,
+        epoch: epoch,
+        replace: true,
+        forceReset: true,
+      );
+    } catch (e) {
+      if (_disposed || !mounted || epoch != _epoch) return;
+      setState(() {
+        _active = false;
+        _error = e is StateError ? e.message : '$e';
+      });
+    } finally {
+      if (mounted && epoch == _epoch) {
+        setState(() => _op = _TerminalOp.idle);
+      }
+    }
+  }
+
+  Future<void> _closeAndResume() async {
+    if (_op != _TerminalOp.idle) return;
+    final app = AppScope.of(context);
+    final epoch = _nextEpoch();
+    setState(() {
+      _op = _TerminalOp.closing;
+      _error = null;
+    });
+    try {
+      await app.hub.closeTerminal(widget.sleeve.id, resumeHeadless: true);
+      if (_disposed || !mounted || epoch != _epoch) return;
+      widget.onBack();
+    } catch (e) {
+      if (_disposed || !mounted || epoch != _epoch) return;
+      setState(() {
+        _active = false;
+        _error = e is StateError ? e.message : '$e';
+      });
+    } finally {
+      if (mounted && epoch == _epoch) {
+        setState(() => _op = _TerminalOp.idle);
+      }
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final app = AppScope.of(context);
     final p = pal(context);
+    final phone = Look.of(context).phone;
+    final base = monoStyle(p, size: 12.5, height: 1.45);
+    final defaultBg = p.dark ? const Color(0xFF0A0B0D) : p.raised;
+    final defaultFg = base.color ?? p.fg;
+    final busy = _op != _TerminalOp.idle;
+    final connecting = _op == _TerminalOp.connecting;
+    final switching = _op == _TerminalOp.switching;
+    final closing = _op == _TerminalOp.closing;
+    final canWrite = app.connected && _active && !_exited && !busy;
+    final pad = phone ? 12.0 : 16.0;
+    final scaler = MediaQuery.textScalerOf(context);
+    final span = _vt.isEmpty
+        ? TextSpan(
+            text: connecting
+                ? 'Connecting to terminal...\n'
+                : (switching ? 'Switching terminal...\n' : ''),
+            style: base.copyWith(color: defaultFg),
+          )
+        : _vt.buildTextSpan(base, defaultFg, defaultBg);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Container(
-          height: 56,
-          padding: const EdgeInsets.symmetric(horizontal: 24),
+          padding: EdgeInsets.symmetric(horizontal: phone ? 12 : 20, vertical: 10),
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-          child: Row(children: [
-            IconBtn(Glyph.back, tooltip: 'Back to chat', onTap: onBack),
-            const SizedBox(width: 8),
-            Flexible(child: T('Terminal: ${sleeve.name}', size: kTitle, weight: FontWeight.w600)),
-            const SizedBox(width: 12),
-            Pill('Takeover', color: p.warn, dot: true),
-          ]),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              IconBtn(Glyph.back, tooltip: 'Detach UI (keep hub PTY open)', onTap: widget.onBack),
+              T('Terminal: ${widget.sleeve.name}', size: kTitle, weight: FontWeight.w600),
+              Pill(
+                _exited
+                    ? 'Exited (${_exitCode ?? '?'})'
+                    : (connecting
+                          ? 'Connecting'
+                          : (switching
+                                ? 'Switching'
+                                : (closing ? 'Closing' : (_shell ? 'Shell' : 'Takeover')))),
+                color: _exited ? p.dim : (busy ? p.info : p.warn),
+                dot: true,
+              ),
+              if (_status?.command case final cmd? when cmd.isNotEmpty)
+                T(cmd, mono: true, size: kSmall, color: p.faint),
+              Btn(
+                'Reconnect',
+                dense: true,
+                onTap: busy ? null : () => unawaited(_connect(resetOffset: false)),
+              ),
+              Btn(
+                switching ? 'Switching...' : (_shell ? 'Shell: on' : 'Shell'),
+                dense: true,
+                active: _shell,
+                tooltip: 'Switch between harness and shell terminal',
+                onTap: busy ? null : () => unawaited(_toggleShell()),
+              ),
+              Btn(
+                closing ? 'Closing...' : 'Close & resume chat',
+                dense: true,
+                kind: BtnKind.danger,
+                onTap: busy ? null : () => unawaited(_closeAndResume()),
+              ),
+              Btn(
+                'Back to chat',
+                dense: true,
+                kind: BtnKind.ghost,
+                tooltip: 'Detach UI without closing the hub PTY',
+                onTap: widget.onBack,
+              ),
+            ],
+          ),
         ),
+        if (_vt.droppedBytes > 0)
+          Container(
+            padding: EdgeInsets.symmetric(horizontal: phone ? 12 : 20, vertical: 6),
+            decoration: BoxDecoration(
+              color: Color.alphaBlend(p.tint(p.warn, 0.08), p.bg),
+              border: Border(bottom: BorderSide(color: p.warn.withValues(alpha: 0.35))),
+            ),
+            child: Row(
+              children: [
+                Icon16(Glyph.alert, color: p.warn, size: 13),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: T('Dropped ${_vt.droppedBytes} bytes from terminal ring buffer.',
+                      color: p.warn, size: kSmall, maxLines: 2),
+                ),
+              ],
+            ),
+          ),
+        if (_error != null)
+          Container(
+            padding: EdgeInsets.symmetric(horizontal: phone ? 12 : 20, vertical: 6),
+            decoration: BoxDecoration(
+              color: Color.alphaBlend(p.tint(p.alarm, 0.08), p.bg),
+              border: Border(bottom: BorderSide(color: p.alarm.withValues(alpha: 0.35))),
+            ),
+            child: Row(
+              children: [
+                Icon16(Glyph.alert, color: p.alarm, size: 13),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: T('Terminal error: $_error', color: p.alarm, size: kSmall, maxLines: 2),
+                ),
+                const SizedBox(width: 8),
+                Btn('Reconnect', dense: true, onTap: busy ? null : () => unawaited(_connect(resetOffset: false))),
+              ],
+            ),
+          ),
+        if (_exited)
+          Container(
+            padding: EdgeInsets.symmetric(horizontal: phone ? 12 : 20, vertical: 6),
+            decoration: BoxDecoration(
+              color: p.surface,
+              border: Border(bottom: BorderSide(color: p.line)),
+            ),
+            child: T(
+              'Terminal process exited with code ${_exitCode ?? '?'}. Use Reconnect or Close & resume chat.',
+              color: p.dim,
+              size: kSmall,
+              maxLines: 2,
+            ),
+          ),
         Expanded(
-          child: _column(Padding(
-            padding: const EdgeInsets.all(24),
-            child: Panel(
-              accent: p.warn,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(children: [
-                    Icon16(Glyph.terminal, color: p.warn),
-                    const SizedBox(width: 10),
-                    T('Terminal takeover is not built yet', weight: FontWeight.w600, color: p.warn),
-                  ]),
-                  const SizedBox(height: 12),
-                  T(
-                    'This is the advanced, last-resort view. At a turn boundary the hub ends the headless '
-                    'incarnation of ${sleeve.name} and starts the harness TUI in a hub-owned PTY with the '
-                    "harness's own resume flag on the same session. Handing back works the same way in "
-                    'reverse. The chat stays the normal way to work with a sleeve.',
-                    maxLines: null,
-                    color: p.dim,
-                    height: 1.6,
+          child: ColoredBox(
+            color: defaultBg,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                _measureAndResize(app, constraints, base, pad, scaler);
+                return SingleChildScrollView(
+                  controller: _scroll,
+                  padding: EdgeInsets.all(pad),
+                  child: Text.rich(
+                    span,
+                    style: base,
+                    softWrap: true,
                   ),
-                  const SizedBox(height: 16),
-                  Btn('Back to chat', glyph: Glyph.back, onTap: onBack),
+                );
+              },
+            ),
+          ),
+        ),
+        Container(
+          padding: EdgeInsets.fromLTRB(phone ? 10 : 20, 10, phone ? 10 : 20, phone ? 10 : 14),
+          decoration: BoxDecoration(
+            color: p.surface,
+            border: Border(top: BorderSide(color: p.line)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Field(
+                      controller: _input,
+                      focusNode: _inputFocus,
+                      mono: true,
+                      enabled: canWrite,
+                      hint: 'Send input to PTY (Enter appends CR)',
+                      onSubmit: (_) => _sendLine(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Btn(
+                    'Send + Enter',
+                    kind: BtnKind.primary,
+                    dense: true,
+                    onTap: canWrite ? _sendLine : null,
+                  ),
                 ],
               ),
-            ),
-          )),
+              if (_inputError != null) ...[
+                const SizedBox(height: 6),
+                T(_inputError!, color: p.alarm, size: kSmall, maxLines: 2),
+              ],
+              const SizedBox(height: 8),
+              Buttons([
+                Btn('Ctrl+C', dense: true, onTap: canWrite ? () => _sendBytes(const [0x03]) : null),
+                Btn('Ctrl+D', dense: true, onTap: canWrite ? () => _sendBytes(const [0x04]) : null),
+                Btn('Esc', dense: true, onTap: canWrite ? () => _sendBytes(const [0x1b]) : null),
+                Btn('Tab', dense: true, onTap: canWrite ? () => _sendBytes(const [0x09]) : null),
+                Btn('Up', dense: true, onTap: canWrite ? () => _sendBytes(const [0x1b, 0x5b, 0x41]) : null),
+                Btn('Down', dense: true, onTap: canWrite ? () => _sendBytes(const [0x1b, 0x5b, 0x42]) : null),
+                T('offset $_offset  ${_cols}x$_rows', mono: true, size: kSmall, color: p.faint),
+              ], spacing: 6),
+            ],
+          ),
         ),
       ],
     );
@@ -978,8 +1887,8 @@ class _TranscriptViewState extends State<TranscriptView> {
             final r = rows[rows.length - 1 - i];
             final prev = rows.length - 2 - i >= 0 ? rows[rows.length - 2 - i] : null;
             final key = switch (r) {
-              ToolRow(:final call) => 't:${call.id}',
-              TextRow(thinking: true, :final id) => 'r:$id',
+              ToolRow(:final seq) => 't:$seq',
+              TextRow(thinking: true, :final seq) => 'r:$seq',
               _ => '',
             };
             final isOpen = defaultOpen ? !_toggled.contains(key) : _toggled.contains(key);
@@ -1501,7 +2410,7 @@ class _RunStepsPanelState extends State<_RunStepsPanel> {
             itemBuilder: (c, i) {
               final step = r.steps[i];
               if (step is ToolRow) {
-                final key = 't:${step.call.id}';
+                final key = 't:${step.seq}';
                 return _ToolBody(
                   row: step,
                   open: _open.contains(key),
@@ -1511,7 +2420,7 @@ class _RunStepsPanelState extends State<_RunStepsPanel> {
                 );
               }
               if (step is TextRow && step.thinking) {
-                final key = 'r:${step.id}';
+                final key = 'r:${step.seq}';
                 return _Thinking(
                   row: step,
                   open: _open.contains(key),

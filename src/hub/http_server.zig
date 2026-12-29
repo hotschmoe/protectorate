@@ -80,10 +80,11 @@ const dispatch_failed_body = "{\"error\":{\"code\":\"internal\",\"message\":\"di
 const cors_preflight = "access-control-allow-methods: GET, POST, OPTIONS\r\naccess-control-allow-headers: Authorization, Content-Type\r\n";
 
 const long_methods = [_][]const u8{
-    "Wait",            "EnvoyWait",     "AcquireLease", "UpdateNodes", "UpdateHub",
-    "UpdateHarnesses", "SpawnSleeve",   "RemoveSleeve", "GitPush",     "RunJob",
-    "PushNodeFile",    "HubPrune",      "GetSleeveDiff", "CheckPreviews",
-    "InstallExtension", "RemoveExtension", "RunExtension",
+    "Wait",            "EnvoyWait",     "AcquireLease",     "UpdateNodes",   "UpdateHub",
+    "UpdateHarnesses", "SpawnSleeve",   "RemoveSleeve",     "GitPush",       "RunJob",
+    "PushNodeFile",    "HubPrune",      "GetSleeveDiff",    "CheckPreviews", "InstallExtension",
+    "RemoveExtension", "RunExtension",  "TakeoverTerminal", "ReadTerminal",  "CloseTerminal",
+    "RebuildHistory",  "ListNodeFiles",
 };
 
 fn is_long_method(name: []const u8) bool {
@@ -483,6 +484,7 @@ pub const HttpServer = struct {
     pub fn stop_and_destroy(self: *HttpServer) bool {
         self.stopping.store(true, .release);
         self.rt.stream_hub.wake_all();
+        self.rt.pty.begin_shutdown();
         self.stop_requested.store(true, .release);
         self.backend.wake();
         if (self.loop_thread) |t| t.join();
@@ -1200,7 +1202,7 @@ pub const HttpServer = struct {
         const p = self.principal_of(slot, arena) orelse return canned(401, json_type, unauthorized_body);
         switch (p) {
             .owner, .device => {},
-            .sleeve, .envoy => return canned(403, json_type, forbidden_body),
+            .sleeve, .envoy, .extension => return canned(403, json_type, forbidden_body),
         }
         if (slot.req.websocket_key() == null) return canned(400, text_type, "upgrade required");
         if (slot.req.origin) |origin| {

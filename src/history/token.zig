@@ -1,6 +1,7 @@
 const std = @import("std");
 const tiger = @import("../tiger.zig");
 
+pub const tokenizer_version: u32 = 2;
 pub const max_run: usize = 200;
 pub const max_part: usize = 48;
 pub const max_humps: usize = 6;
@@ -30,6 +31,14 @@ fn is_ascii_upper(c: u8) bool {
 
 fn is_ascii_lower(c: u8) bool {
     return c >= 'a' and c <= 'z';
+}
+
+fn is_cjk(cp: u21) bool {
+    return (cp >= 0x3400 and cp <= 0x4DBF) or
+        (cp >= 0x4E00 and cp <= 0x9FFF) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0x3040 and cp <= 0x30FF) or
+        (cp >= 0xAC00 and cp <= 0xD7AF);
 }
 
 fn is_word_cp(cp: u21) bool {
@@ -119,14 +128,17 @@ pub fn tokenize(text: []const u8, ctx: anytype, comptime cb: fn (@TypeOf(ctx), T
             continue;
         }
         const run_start = i;
-        var run_end = i;
+        var run_end = i + first.len;
+        var has_cjk = is_cjk(first.cp);
         while (run_end < text.len) {
             const cur = next_cp(text, run_end) orelse break;
             if (!is_word_cp(cur.cp)) break;
+            if (is_cjk(cur.cp)) has_cjk = true;
             run_end += cur.len;
         }
         i = run_end;
-        if (run_end - run_start <= max_run) {
+        // Skip only pure non-CJK long runs (base64/hex blobs) so CJK paragraphs stream completely.
+        if (has_cjk or run_end - run_start <= max_run) {
             var seg_start: ?usize = null;
             var j = run_start;
             while (j <= run_end) {
@@ -152,7 +164,83 @@ pub fn tokenize(text: []const u8, ctx: anytype, comptime cb: fn (@TypeOf(ctx), T
     return pos;
 }
 
-fn emit_segment(
+fn emit_cjk_subrun(
+    text: []const u8,
+    a: usize,
+    b: usize,
+    run: u32,
+    pos: *u32,
+    ctx: anytype,
+    comptime cb: fn (@TypeOf(ctx), Tok) anyerror!void,
+) !void {
+    tiger.assert(a < b and b <= text.len);
+    const first = next_cp(text, a) orelse return;
+    const first_end = a + first.len;
+    if (first_end >= b) {
+        const term = text[a..b];
+        if (term.len <= max_part) {
+            try cb(ctx, .{
+                .term = term,
+                .pos = pos.*,
+                .start = a,
+                .end = b,
+                .whole = false,
+                .run = run,
+            });
+            pos.* += 1;
+        }
+        return;
+    }
+    var cur_start = a;
+    var cur_end = first_end;
+    while (cur_end < b) {
+        const nxt = next_cp(text, cur_end) orelse break;
+        const nxt_end = cur_end + nxt.len;
+        if (nxt_end > b) break;
+        const bigram = text[cur_start..nxt_end];
+        const unigram = text[cur_start..cur_end];
+        var emitted = false;
+        if (bigram.len <= max_part) {
+            try cb(ctx, .{
+                .term = bigram,
+                .pos = pos.*,
+                .start = cur_start,
+                .end = nxt_end,
+                .whole = false,
+                .run = run,
+            });
+            emitted = true;
+        }
+        if (unigram.len <= max_part) {
+            try cb(ctx, .{
+                .term = unigram,
+                .pos = pos.*,
+                .start = cur_start,
+                .end = cur_end,
+                .whole = true,
+                .run = run,
+            });
+            emitted = true;
+        }
+        if (emitted) pos.* += 1;
+        cur_start = cur_end;
+        cur_end = nxt_end;
+    }
+    const tail = text[cur_start..cur_end];
+    if (tail.len <= max_part) {
+        try cb(ctx, .{
+            .term = tail,
+            .pos = pos.*,
+            .start = cur_start,
+            .end = cur_end,
+            .whole = true,
+            .run = run,
+        });
+        pos.* += 1;
+    }
+}
+
+fn emit_non_cjk_subrun(
     text: []const u8,
     a: usize,
     b: usize,
@@ -191,5 +279,44 @@ fn emit_segment(
             .whole = true,
             .run = run,
         });
+    }
+}
+
+fn emit_segment(
+    text: []const u8,
+    a: usize,
+    b: usize,
+    run: u32,
+    pos: *u32,
+    lower_buf: []u8,
+    parts: *[max_humps]Span,
+    ctx: anytype,
+    comptime cb: fn (@TypeOf(ctx), Tok) anyerror!void,
+) !void {
+    if (a >= b) return;
+    const first = next_cp(text, a) orelse return;
+    var sub_start = a;
+    var cur_is_cjk = is_cjk(first.cp);
+    var idx = a + first.len;
+    while (idx < b) {
+        const ch = next_cp(text, idx) orelse break;
+        const ch_cjk = is_cjk(ch.cp);
+        if (ch_cjk != cur_is_cjk) {
+            if (cur_is_cjk) {
+                try emit_cjk_subrun(text, sub_start, idx, run, pos, ctx, cb);
+            } else {
+                try emit_non_cjk_subrun(text, sub_start, idx, run, pos, lower_buf, parts, ctx, cb);
+            }
+            sub_start = idx;
+            cur_is_cjk = ch_cjk;
+        }
+        idx += ch.len;
+    }
+    if (sub_start < b) {
+        if (cur_is_cjk) {
+            try emit_cjk_subrun(text, sub_start, b, run, pos, ctx, cb);
+        } else {
+            try emit_non_cjk_subrun(text, sub_start, b, run, pos, lower_buf, parts, ctx, cb);
+        }
     }
 }

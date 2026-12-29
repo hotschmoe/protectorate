@@ -274,3 +274,129 @@ pub fn run_storage_sim(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
         tiger.assert(false);
     } else |_| {}
 }
+
+pub fn full_decode_filtered_oracle(
+    gpa: std.mem.Allocator,
+    qa: std.mem.Allocator,
+    segs: []const hseg.Segment,
+    query_text: []const u8,
+    mode: hseg.QueryMode,
+    filters: hseg.Filters,
+    limit: usize,
+) ![]hseg.SearchHit {
+    if (limit == 0 or segs.len == 0) return &.{};
+    const qterms = try hseg.parse_query_terms(qa, query_text, mode);
+    if (qterms.len == 0) return &.{};
+
+    var words: std.ArrayList([]const u8) = .empty;
+    for (qterms) |qt| {
+        for (qt) |qw| try words.append(qa, qw.term);
+    }
+
+    const Cand = struct {
+        si: usize,
+        di: u32,
+        doc_id: u64,
+        doc_len: u32,
+        score: f64 = 0,
+        tfs: []u32,
+    };
+    var cands: std.ArrayList(Cand) = .empty;
+    const dfs = try qa.alloc(u64, qterms.len);
+    @memset(dfs, 0);
+    const need: usize = if (mode == .any) 1 else qterms.len;
+
+    var total_docs: u64 = 0;
+    var total_len: u64 = 0;
+    var seg_arena_st = std.heap.ArenaAllocator.init(gpa);
+    defer seg_arena_st.deinit();
+
+    for (segs, 0..) |*s, si| {
+        _ = seg_arena_st.reset(.retain_capacity);
+        const sa = seg_arena_st.allocator();
+
+        const doc_pass = try sa.alloc(bool, s.docs.len);
+        var seg_pass_count: u64 = 0;
+        for (s.docs, 0..) |dm, di| {
+            const ok = hseg.pass_filters(s, dm, filters);
+            doc_pass[di] = ok;
+            if (ok) {
+                seg_pass_count += 1;
+                total_docs += 1;
+                total_len += dm.len;
+            }
+        }
+        if (seg_pass_count == 0) continue;
+
+        const Acc = struct { tfs: []u32, matched: usize };
+        var acc: std.AutoHashMapUnmanaged(u32, Acc) = .empty;
+        for (qterms, 0..) |qt, qi| {
+            const matches = try hseg.match_qterm_in_seg(sa, s, qt);
+            for (matches) |m| {
+                if (!doc_pass[m.doc_idx]) continue;
+                dfs[qi] += 1;
+                const gop = try acc.getOrPut(sa, m.doc_idx);
+                if (!gop.found_existing) {
+                    const tf_buf = try sa.alloc(u32, qterms.len);
+                    @memset(tf_buf, 0);
+                    gop.value_ptr.* = .{ .tfs = tf_buf, .matched = 0 };
+                }
+                if (gop.value_ptr.tfs[qi] == 0) gop.value_ptr.matched += 1;
+                gop.value_ptr.tfs[qi] += m.tf;
+            }
+        }
+        var it = acc.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.matched < need) continue;
+            const d = s.docs[e.key_ptr.*];
+            try cands.append(qa, .{
+                .si = si,
+                .di = e.key_ptr.*,
+                .doc_id = d.id,
+                .doc_len = d.len,
+                .tfs = try qa.dupe(u32, e.value_ptr.tfs),
+            });
+        }
+    }
+
+    if (total_docs == 0 or cands.items.len == 0) return &.{};
+    const n_f: f64 = @floatFromInt(total_docs);
+    const avgdl: f64 = @max(@as(f64, @floatFromInt(total_len)) / n_f, 1.0);
+    for (cands.items) |*c| {
+        var score: f64 = 0;
+        const dl_f: f64 = @floatFromInt(c.doc_len);
+        const norm = hseg.bm25_k1 * (1.0 - hseg.bm25_b + hseg.bm25_b * dl_f / avgdl);
+        for (0..qterms.len) |qi| {
+            const tf = c.tfs[qi];
+            if (tf == 0) continue;
+            const df_f: f64 = @floatFromInt(dfs[qi]);
+            const idf = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+            const tf_f: f64 = @floatFromInt(tf);
+            score += idf * tf_f * (hseg.bm25_k1 + 1.0) / (tf_f + norm);
+        }
+        c.score = score;
+    }
+
+    std.mem.sort(Cand, cands.items, {}, struct {
+        fn less(_: void, a: Cand, b: Cand) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return a.doc_id > b.doc_id;
+        }
+    }.less);
+
+    const out_n = @min(limit, cands.items.len);
+    const out = try qa.alloc(hseg.SearchHit, out_n);
+    for (cands.items[0..out_n], 0..) |c, idx| {
+        const d = segs[c.si].docs[c.di];
+        const snip = try hseg.build_snippet(qa, segs[c.si].doc_text(d), words.items);
+        out[idx] = .{
+            .doc_id = d.id,
+            .seg_idx = c.si,
+            .doc_idx = c.di,
+            .score = c.score,
+            .snippet_text = snip.text,
+            .highlights = snip.highlights,
+        };
+    }
+    return out;
+}
